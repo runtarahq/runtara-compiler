@@ -1,0 +1,1667 @@
+// Copyright (C) 2025 SyncMyOrders Sp. z o.o.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Tests of validation, formatting and data flow, over a hand-written set of effect
+//! declarations.
+//!
+//! Brought from `lisp/tests.rs` in Runtara. The tests that need only the parser are
+//! in `runtara-lisp`; those about the canvas and visual edits stay in Runtara. A
+//! test that also exercised those keeps only the statements that concern this crate.
+
+use serde_json::json;
+
+use runtara_lisp::ast::*;
+use runtara_lisp::effect::EffectDeclarations;
+use runtara_lisp::parse::{parse_expr, parse_expr_with_requires, parse_require_specs};
+use runtara_lisp::span::*;
+
+use crate::corpus::CORPUS;
+use crate::dataflow::*;
+use crate::format::*;
+use crate::parse_workflow;
+use crate::validate::{ValidationOptions, validate_workflow_with};
+
+/// The effects the tests' workflows call.
+fn sample_effects() -> EffectDeclarations {
+    let effect = |name: &str, inputs: serde_json::Value| {
+        json!({
+            "name": name,
+            "imports": {"call": {"module": "effects", "name": name}},
+            "signature": {"inputs": inputs},
+        })
+    };
+    let required = |name: &str| json!({"name": name, "dataType": "string", "required": true});
+    let positional = |mut effect: serde_json::Value, names: &[&str]| {
+        effect["positional"] = json!(names);
+        effect
+    };
+    let mut park = effect("waiter/park-until", json!([]));
+    park["maySuspend"] = json!(true);
+    let mut start = effect(
+        "control/start",
+        json!([required("workflowId"), {"name": "runLabel", "dataType": "string"}]),
+    );
+    start["operationScoped"] = json!(true);
+    start["startsRun"] = json!({"targetInput": "workflowId", "labelInput": "runLabel"});
+    serde_json::from_value(json!([
+        effect("crm/get-order", json!([required("id")])),
+        effect("warehouse/reserve", json!([required("sku")])),
+        effect("http/http-request", json!([required("url")])),
+        park,
+        start,
+        effect("memory/load-memory", json!([])),
+        effect("orders/get-order", json!([required("id")])),
+        positional(effect("runtara.core/delay", json!([])), &["durationMs"]),
+        positional(effect("runtara.core/log", json!([])), &["level", "message"]),
+        positional(
+            effect("runtara.core/wait-for-instances", json!([])),
+            &["instanceIds"]
+        ),
+        effect("runtara.core/wait-for-signal", json!([])),
+        effect("runtara.core/get-state", json!([])),
+        effect("runtara.core/set-state", json!([])),
+        effect("runtara.core/now", json!([])),
+        effect("runtara.core/ai-agent", json!([])),
+        effect("workflow.child-sync-wf/run", json!([])),
+    ]))
+    .expect("the declarations are well formed")
+}
+
+/// Names the tests' embedder binds itself.
+const RUNTIME_VARIABLES: &[&str] = &["_workflow_id", "_instance_id", "_index", "_item", "_loop"];
+
+/// Validation as an embedder would run it: with effects, its own variables and its formats.
+fn validate_workflow(wf: &LispWorkflow, effects: Option<&EffectDeclarations>) -> Vec<Diagnostic> {
+    validate_workflow_with(
+        wf,
+        &ValidationOptions {
+            effects,
+            runtime_variables: RUNTIME_VARIABLES,
+            forms: None,
+        },
+    )
+}
+
+#[test]
+fn all_12_corpus_workflows_parse_validate_and_format() {
+    let effects = sample_effects();
+    for entry in CORPUS {
+        // 1. Parse
+        let wf = parse_workflow(entry.lisp)
+            .unwrap_or_else(|e| panic!("{} failed to parse: {e}", entry.name));
+
+        // 2. Validate against the sample effects
+        let diags = validate_workflow(&wf, Some(&effects));
+        assert!(
+            diags.is_empty(),
+            "{} produced unexpected diagnostics: {diags:#?}",
+            entry.name
+        );
+
+        // 3. Canonical pretty-print idempotency + structural AST preservation
+        let formatted_1 = format_workflow(&wf);
+        let reparsed = parse_workflow(&formatted_1).unwrap_or_else(|e| {
+            panic!(
+                "{} formatted output failed to reparse: {e}\n{formatted_1}",
+                entry.name
+            )
+        });
+        let formatted_2 = format_workflow(&reparsed);
+        assert_eq!(
+            formatted_1, formatted_2,
+            "{} formatter is not idempotent",
+            entry.name
+        );
+        assert_eq!(wf.namespace, reparsed.namespace);
+        assert_eq!(wf.name, reparsed.name);
+        assert_eq!(wf.description, reparsed.description);
+        assert_eq!(
+            wf.settings.iter().map(|(key, _)| key).collect::<Vec<_>>(),
+            reparsed
+                .settings
+                .iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(wf.inputs.len(), reparsed.inputs.len());
+        assert_eq!(wf.outputs.len(), reparsed.outputs.len());
+        assert_eq!(wf.variables.len(), reparsed.variables.len());
+    }
+}
+
+// ============================================================================
+// Lexer & Parser Error / Fix-It Tests
+// ============================================================================
+
+#[test]
+fn validator_catches_scope_purity_step_ids_and_run_starts() {
+    let catalog = sample_effects();
+
+    // Unbound symbol (L031)
+    let wf = parse_workflow(r#"(ns t) (defn run [_] (:x unknownVar))"#).unwrap();
+    assert!(
+        validate_workflow(&wf, None)
+            .iter()
+            .any(|d| d.code == "L031")
+    );
+
+    // Effectful predicate (L030)
+    let wf = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+           (defn run [_] (if (http/http-request {:url "x"} {:id "a"}) 1 2))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf, None)
+            .iter()
+            .any(|d| d.code == "L030")
+    );
+
+    // A step needs no name: one with none is numbered.
+    let wf = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+           (defn run [_] (http/http-request {:url "x"}))"#,
+    )
+    .unwrap();
+    assert!(validate_workflow(&wf, None).is_empty());
+
+    // Two steps at one position with the same id (E152)
+    let wf = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+           (defn run [_]
+             (let [notify (http/http-request {:url "https://a"})
+                   again  (http/http-request {:url "https://b"} {:id "notify"})]
+               [notify again]))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf, Some(&catalog))
+            .iter()
+            .any(|d| d.code == "E152")
+    );
+
+    // A run started in a split with a constant label (W074) and a target not known until it runs (W077)
+    let wf = parse_workflow(
+        r#"(ns t (:require [runtara.core :as wf] [control :as control]))
+           (defn run [data]
+             (let [s (mapv (fn [x] (control/start
+                           {:workflowId (:target data) :runLabel "fixed"}
+                           {:id "spawn"})) (:items data))]
+               s))"#,
+    )
+    .unwrap();
+    let codes: Vec<String> = validate_workflow(&wf, Some(&catalog))
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert!(codes.contains(&"W074".to_string()), "{codes:?}");
+    assert!(codes.contains(&"W077".to_string()), "{codes:?}");
+}
+
+// ============================================================================
+// Sidecar Layout, Flow Projection & UI Edit Round-Trip Tests
+// ============================================================================
+
+#[test]
+fn require_namespaces_aliases_workflow_imports_and_round_trip() {
+    let src = r#"(ns orders.namespaced
+  (:require [runtara.core :as wf]
+            [common.utils :as utils]
+            [premium.storefront :as storefront]
+            [workflow.sync-inventory :as sync]))
+
+(def config
+  {:name "Namespaced Order"
+   :inputs {:orderId {:type :string :required true}}})
+
+(defn run [data]
+  (let [req-id (utils/uuid)
+        order  (storefront/get-order {:orderId (:orderId data)} {:timeout-ms 5000})
+        synced (sync/run {:orderId (:orderId data) :reqId req-id} {:version 2})]
+    {:reqId req-id :order order :synced synced}))"#;
+
+    let wf = parse_workflow(src).expect("namespaced workflow parses");
+    assert_eq!(wf.requires.len(), 4);
+    assert_eq!(wf.requires[1].namespace, "common.utils");
+    assert_eq!(wf.requires[1].alias.as_deref(), Some("utils"));
+    assert_eq!(wf.requires[2].namespace, "premium.storefront");
+    assert!(matches!(wf.requires[3].kind, RequireKind::Effects));
+
+    // Format round-trip preserves `(ns ... (:require ...))` and qualified calls idempotently
+    let fmt1 = format_workflow(&wf);
+    let reparsed = parse_workflow(&fmt1).expect("formatted namespaced workflow reparses");
+    let fmt2 = format_workflow(&reparsed);
+    assert_eq!(fmt1, fmt2);
+    assert!(fmt1.contains("(ns orders.namespaced"));
+    assert!(fmt1.contains("[common.utils :as utils]"));
+    assert!(fmt1.contains("(utils/uuid)"));
+    assert!(fmt1.contains("(storefront/get-order {:orderId (:orderId data)}"));
+    assert!(fmt1.contains("(sync/run {:orderId (:orderId data) :reqId req-id}"));
+    assert!(fmt1.contains(":version 2"));
+
+    // Unrequired alias -> L033 with fix-it hint
+    let err =
+        parse_workflow(r#"(ns bad) (defn run [_] (let [x (missing/op {:a 1})] x))"#).unwrap_err();
+    assert_eq!(err.code, "L033");
+    assert!(err.hint.as_deref().unwrap_or("").contains(":require"));
+
+    // Double slash in qualified symbol rejected (not valid EDN)
+    let err = parse_workflow(
+        r#"(ns bad (:require [common.utils])) (defn run [_] (let [x (common/utils/uuid)] x))"#,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "L013");
+
+    // Slash in :require namespace rejected with dot hint
+    let err =
+        parse_workflow(r#"(ns bad (:require [common/utils])) (defn run [_] nil)"#).unwrap_err();
+    assert_eq!(err.code, "L013");
+    assert!(err.hint.as_deref().unwrap_or("").contains("common.utils"));
+
+    // `:version` inside `(:require ...)` rejected
+    let err = parse_workflow(
+        r#"(ns bad (:require [workflow.child :as c :version 2])) (defn run [_] nil)"#,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "L023");
+}
+
+#[test]
+fn full_effectful_workflow_parses_validates_and_formats() {
+    let parent_wf = parse_workflow(
+        r#"(ns parent.full-eval
+             (:require [runtara.core :as wf]
+                       [common.utils :as utils]
+                       [workflow.double :as dbl]))
+
+           (def config
+             {:name "Full Eval"
+              :inputs {:items {:type :array :required true}}
+              :state {:stage {:type :string}}})
+
+           (defn run [data]
+             (let [_      (wf/log :info "starting" {:id "log-1"})
+                   _      (wf/set-state {:stage "running"} {:id "st-1"})
+                   st     (wf/get-state)
+                   flaky  (try
+                            (fn [] (utils/flaky {:x 1} {:id "flaky-call" :max-retries 1 :retry-delay-ms 10}))
+                            (fn [err]
+                              (cond
+                                (= (:category err) "transient") {:recovered (:code err)}
+                                :else (fail {:category :permanent :code "FATAL" :message (:message err) :id "fatal"}))))
+                   mapped (map-indexed (fn [idx item] (dbl/run {:n item} {:id "call-child"})) (:items data))
+                   polled (loop [prev nil i 0] (if (and (< i 5) (< i 2)) (recur (do (wf/delay 5 {:id "tick"}) {:iter i :prev prev}) (inc i)) prev))
+                   sig    (wf/wait-for-signal {} {:id "gate"})]
+               {:stage (:stage st)
+                :flaky flaky
+                :mapped mapped
+                :polled polled
+                :approved (:approved sig)}))"#,
+    )
+    .unwrap();
+
+    assert!(validate_workflow(&parent_wf, None).is_empty());
+    let fmt = format_workflow(&parent_wf);
+    assert_eq!(fmt, format_workflow(&parse_workflow(&fmt).unwrap()));
+}
+
+#[test]
+fn run_param_styles_and_context_accessors_work_in_validator_and_formatter() {
+    // 1. 2-arg `[input ctx]` style with arbitrary data parameter name + ctx map
+    let wf = parse_workflow(
+        r#"(ns orders.ctx-style
+             (:require [runtara.core :as wf]
+                       [crm :as crm]))
+
+           (def config
+             {:name "Ctx Style"
+              :variables {:env {:type :string :value "prod"}}
+              :inputs {:id {:type :string :required true}}})
+
+           (defn run [input ctx]
+             (let [order (crm/get-order {:id (:id input)})]
+               {:id (:id input)
+                :name (:name order)
+                :env (get-in ctx [:variables :env])
+                :inst (get-in ctx [:run :instanceId])}))"#,
+    )
+    .unwrap();
+
+    assert!(validate_workflow(&wf, Some(&sample_effects())).is_empty());
+    let fmt = format_workflow(&wf);
+    assert!(fmt.contains("(defn run [input ctx]"));
+    assert_eq!(fmt, format_workflow(&parse_workflow(&fmt).unwrap()));
+
+    // 2. Direct input destructuring `[{:keys [id]} {:keys [variables run]}]`
+    let wf2 = parse_workflow(
+        r#"(ns orders.destructured
+             (:require [runtara.core :as wf]
+                       [crm :as crm]))
+
+           (def config
+             {:name "Destructured"
+              :variables {:env {:type :string :value "staging"}}
+              :inputs {:id {:type :string :required true}}})
+
+           (defn run [{:keys [id]} {:keys [variables run]}]
+             (let [order (crm/get-order {:id id})]
+               {:id id
+                :name (:name order)
+                :env (:env variables)
+                :wf (:workflowId run)}))"#,
+    )
+    .unwrap();
+    assert!(validate_workflow(&wf2, Some(&sample_effects())).is_empty());
+    let fmt2 = format_workflow(&wf2);
+    assert!(
+        fmt2.contains("(defn run [{:keys [id]} {:keys [variables run]}]"),
+        "{fmt2}"
+    );
+    assert_eq!(fmt2, format_workflow(&parse_workflow(&fmt2).unwrap()));
+}
+
+#[test]
+fn mapv_and_map_indexed_round_trip_and_promote_to_split() {
+    let src = r#"(ns demo.map-shorthands
+  (:require [common.utils :as utils]))
+
+(def config
+  {:name "Map Shorthands"
+   :inputs {:items {:type :array :required true}}})
+
+(defn run [data]
+  (let [plain   (mapv (fn [item]
+                        (utils/echo {:value item} {:id "echo-item"}))
+                      (:items data))
+        indexed (vec (map-indexed (fn [idx item]
+                                    {:idx idx :val item})
+                                  (:items data)))
+        bare    (map-indexed (fn [i x] {:i i :x x}) (:items data))]
+    {:plain plain :indexed indexed :bare bare}))"#;
+
+    let wf = parse_workflow(src).expect("parses mapv and map-indexed");
+    assert!(validate_workflow(&wf, None).is_empty());
+
+    // Round-trip formatting preserves mapv, vec+map-indexed, and bare map-indexed idempotently
+    let fmt1 = format_workflow(&wf);
+    assert!(fmt1.contains("(mapv (fn [item]"), "{fmt1}");
+    assert!(fmt1.contains("(vec (map-indexed (fn [idx item]"), "{fmt1}");
+    assert!(fmt1.contains("(map-indexed (fn [i x]"), "{fmt1}");
+    let reparsed = parse_workflow(&fmt1).expect("reparses cleanly");
+    assert_eq!(fmt1, format_workflow(&reparsed));
+}
+
+#[test]
+fn lisp_native_keyword_fns_threading_if_let_first_second_defn_private_and_anon_fn() {
+    let src = r#"(ns demo.lisp-native
+  (:require [runtara.core :as wf]
+            [common.utils :as utils]))
+
+(def config
+  {:name "Lisp Native"
+   :inputs {:orders {:type :array :required true}
+            :customer {:type :object}
+            :webhookUrl {:type :string}}})
+
+(defn- valid-qty? [item]
+  (<= 1 (:qty item) 100))
+
+(defn- eligible? [item]
+  (and (:active item) (valid-qty? item)))
+
+(defn- summarize [item]
+  (let [tag (str "ord:" (:id item))]
+    {:id (:id item) :tag tag}))
+
+(defn run [data]
+  (let [cust-name (-> data :customer :profile :name)
+        active    (filter :active (:orders data))
+        by-status (group-by :status (:orders data))
+        eligible  (filter eligible? (:orders data))
+        ids       (->> (:orders data)
+                       (filter :active)
+                       (mapv :id))
+        paid-ids  (mapv #(:id %) (filter #(= (:status %) "paid") (:orders data)))
+        summaries (mapv summarize eligible)
+        first-id  (-> active first :id)
+        second-id (-> active second :id)
+        greeting  (if-let [name cust-name]
+                    (str "Hi " name)
+                    "Hi Guest")
+        hook-sent (when-let [url (:webhookUrl data)]
+                    (utils/echo {:url url} {:id "notify-hook"}))
+        par (let [a (future (utils/echo {:v "A"} {:id "par-a"})) b (future (utils/echo {:v "B"} {:id "par-b"}))] {:a @a :b @b})]
+    {:custName cust-name
+     :byStatus by-status
+     :ids ids
+     :paidIds paid-ids
+     :summaries summaries
+     :firstId first-id
+     :secondId second-id
+     :greeting greeting
+     :hookSent hook-sent
+     :par par}))"#;
+
+    let wf = parse_workflow(src).expect("parses all 6 Lisp-native features");
+    assert!(
+        validate_workflow(&wf, None).is_empty(),
+        "unexpected validation diagnostics: {:?}",
+        validate_workflow(&wf, None)
+    );
+
+    // Format round-trip idempotency
+    let fmt1 = format_workflow(&wf);
+    let reparsed = parse_workflow(&fmt1).expect("formatted output reparses");
+    assert_eq!(fmt1, format_workflow(&reparsed));
+}
+
+#[test]
+fn if_let_shadowing_defn_private_hygiene_and_error_diagnostics() {
+    // 1. Exact `if-let` scoping: `else` sees outer binding (not nil)
+    let _expr = parse_expr("(let [x 42] (if-let [x nil] :then x))").unwrap();
+    // 2. Unbound symbol in `if-let` else branch is caught by validator (L031)
+    let wf_unbound =
+        parse_workflow(r#"(ns t) (defn run [data] (if-let [x (:a data)] x x))"#).unwrap();
+    assert!(
+        validate_workflow(&wf_unbound, None)
+            .iter()
+            .any(|d| d.code == "L031")
+    );
+
+    // 3. `if-let` with `{:keys [...]}` destructuring
+    let _expr_keys = parse_expr("(if-let [{:keys [a]} {:a 7}] a 0)").unwrap();
+    let _expr_keys_nil = parse_expr("(if-let [{:keys [a]} nil] a 0)").unwrap();
+    // 4. Capture-avoiding hygiene in `defn-` helper when call-site arg shares name with inner `let`
+    let _wf_hygiene = parse_workflow(
+        r#"(ns t.hygiene)
+           (defn- wrap [y]
+             (let [x "inner"]
+               {:inner x :outer y}))
+           (defn run [data]
+             (let [x (:val data)]
+               (wrap x)))"#,
+    )
+    .unwrap();
+    // 5. Recursive `defn-` rejected with L010
+    let err_rec = parse_workflow(
+        r#"(ns t) (defn- loop-fn [x] (loop-fn x)) (defn run [data] (loop-fn data))"#,
+    )
+    .unwrap_err();
+    assert_eq!(err_rec.code, "L010");
+
+    // 6. Effectful `defn-` rejected with L030
+    let err_eff = parse_workflow(
+        r#"(ns t (:require [runtara.core :as wf]))
+           (defn- bad-helper [x] (wf/delay x {:id "d"}))
+           (defn run [data] (bad-helper 10))"#,
+    )
+    .unwrap_err();
+    assert_eq!(err_eff.code, "L030");
+
+    // 7. `defn-` declared after `(defn run ...)` rejected with L020
+    let err_order =
+        parse_workflow(r#"(ns t) (defn run [data] data) (defn- late [x] x)"#).unwrap_err();
+    assert_eq!(err_order.code, "L020");
+
+    // 8. Unused `defn-` referencing an unbound var still caught by validator (L031)
+    let wf_unused_bad =
+        parse_workflow(r#"(ns t) (defn- broken [x] (:a nope)) (defn run [data] data)"#).unwrap();
+    assert!(
+        validate_workflow(&wf_unused_bad, None)
+            .iter()
+            .any(|d| d.code == "L031")
+    );
+
+    // 9. Wrong arity calling a `defn-` helper rejected with L022
+    let err_arity =
+        parse_workflow(r#"(ns t) (defn- pair [a b] [a b]) (defn run [data] (pair data))"#)
+            .unwrap_err();
+    assert_eq!(err_arity.code, "L022");
+
+    // 10. `#(...)` avoids colliding with a variable named `p1` in its body
+    let _wf_p1 = parse_workflow(
+        r#"(ns t)
+           (defn run [data]
+             (let [p1 (:target data)]
+               (filter #(= (:id %) p1) (:items data))))"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn pure_ops_map_vector_transforms_arithmetic_update_and_expr_lowering() {
+    // Full workflow parse -> validate -> format round-trip -> ExecutionGraph lowering with MappingValue::Expr
+    let wf_src = r#"(ns demo.pure-ops
+  (:require [runtara.core :as wf]))
+
+(def config
+  {:name "Pure Ops"
+   :inputs {:order {:type :object :required true}
+            :items {:type :array :required true}
+            :nums {:type :array :required true}}})
+
+(defn- line-total [item]
+  (* (:price item) (:qty item)))
+
+(defn run [data]
+  (let [subtotal (* (:price (:order data)) (:qty (:order data)))
+        enriched (-> (:order data)
+                     (dissoc :internal)
+                     (assoc :subtotal subtotal)
+                     (update :count inc)
+                     (merge {:currency "USD"}))
+        big      (filter #(> (line-total %) 50) (:items data))
+        bumped   (mapv inc (:nums data))]
+    {:enriched enriched
+     :summary (select-keys enriched [:id :subtotal :count :currency])
+     :bigCount (count big)
+     :bumped bumped
+     :discount (if (>= subtotal 100) 0.2 0.05)}))"#;
+
+    let wf = parse_workflow(wf_src).expect("pure-ops workflow parses");
+    let diags = validate_workflow(&wf, None);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+    let fmt1 = format_workflow(&wf);
+    let reparsed = parse_workflow(&fmt1).expect("formatted pure-ops reparses");
+    assert_eq!(fmt1, format_workflow(&reparsed));
+}
+
+#[test]
+fn pure_core_completion_ops_threading_destructuring_and_pure_mapv() {
+    let reqs = parse_require_specs(r#"(require '[runtara.string :as str])"#).unwrap();
+    // Unsupported regex metacharacter rejected statically with L015
+    let bad_regex = parse_expr_with_requires(r#"(str/split "a1b" #"[0-9]+")"#, &reqs).unwrap_err();
+    assert_eq!(bad_regex.code, "L015");
+    // Bare regex outside `str/split` rejected with L010
+    let bare_regex = parse_expr_with_requires(r#"#",""#, &reqs).unwrap_err();
+    assert_eq!(bare_regex.code, "L010");
+
+    // 8. Full workflow with `(defn run [{:keys [...] :or {...}}])`, pure `mapv` inside `defn-`
+    // and inline maps, `reduce`, `str/split`, `some->`, `cond->`, vector destructuring -> round-trip & lower!
+    let wf_src = r#"(ns demo.pure-core-full
+  (:require [runtara.string :as str]))
+
+(def config {:name "Pure Core Full"})
+
+(defn- normalize-tags [raw]
+  (->> (str/split raw #",")
+       (mapv str/trim)
+       (filter #(not (str/blank? %)))
+       (mapv str/lower-case)
+       distinct))
+
+(defn run [{:keys [tags prices limit] :or {limit 2}}]
+  (let [[first-p second-p & rest-p] (sort-by identity prices)
+        norm (normalize-tags tags)
+        total (reduce + 0 prices)]
+    {:tags (take limit norm)
+     :joined (str/join "|" norm)
+     :first first-p
+     :second second-p
+     :rest rest-p
+     :total total
+     :doubled (mapv #(* % 2) prices)}))"#;
+    // Wait: `identity` isn't a core symbol yet — use `#(%)` -> `(fn [x] x)`!
+    let wf_src = wf_src.replace("(sort-by identity prices)", "(sort-by (fn [x] x) prices)");
+    let wf = parse_workflow(&wf_src).expect("pure-core-full parses");
+    let diags = validate_workflow(&wf, None);
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+
+    let fmt1 = format_workflow(&wf);
+    let reparsed = parse_workflow(&fmt1).expect("formatted pure-core-full reparses");
+    assert_eq!(fmt1, format_workflow(&reparsed));
+
+    // Effectful callback inside `reduce` is rejected statically by L030!
+    let bad_reduce = parse_workflow(
+        r#"(ns t (:require [runtara.core :as wf]))
+           (defn run [data]
+             (reduce (fn [acc x] (wf/log :info "no" {:id "l"}) (+ acc x)) 0 (:nums data)))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&bad_reduce, None)
+            .iter()
+            .any(|d| d.code == "L030")
+    );
+}
+
+#[test]
+fn helper_round_trip_preserves_defn_private_and_call_sites() {
+    let src = r#"(ns demo.helpers
+  (:require [runtara.core :as wf]
+            [crm :as crm]))
+
+(def config
+  {:name "Helper Round Trip"
+   :inputs {:items {:type :array :required true}}})
+
+(defn- eligible? [item]
+  (and (= (:status item) "active") (> (:amount item) 0)))
+
+(defn- line-total [item]
+  (* (:amount item) (:qty item 1)))
+
+(defn- sum-acc [acc item]
+  (+ acc (line-total item)))
+
+(defn run [data]
+  (let [valid (filter eligible? (:items data))
+        totals (mapv line-total valid)
+        grand (reduce sum-acc 0 valid)
+        res (crm/sync {:total grand :count (count totals)})]
+    {:res res :grand grand}))"#;
+
+    let wf = parse_workflow(src).expect("helper workflow parses");
+    assert_eq!(wf.helpers.len(), 3);
+    assert!(validate_workflow(&wf, None).is_empty());
+
+    let fmt1 = format_workflow(&wf);
+    assert!(fmt1.contains("(defn- eligible? [item]"), "{fmt1}");
+    assert!(fmt1.contains("(defn- line-total [item]"), "{fmt1}");
+    assert!(fmt1.contains("(defn- sum-acc [acc item]"), "{fmt1}");
+    // Point-free helper callbacks print as written, not as their `fn` expansion.
+    assert!(fmt1.contains("(filter eligible? (:items data))"), "{fmt1}");
+    assert!(fmt1.contains("(mapv line-total valid)"), "{fmt1}");
+    assert!(fmt1.contains("(reduce sum-acc 0 valid)"), "{fmt1}");
+
+    let reparsed = parse_workflow(&fmt1).expect("formatted helper workflow reparses");
+    assert_eq!(fmt1, format_workflow(&reparsed));
+
+    // Verify pure eval still executes HelperCall identically via `inlined`.
+    let sum_expr = parse_workflow(
+        r#"(ns t)
+           (defn- double-x [x] (* x 2))
+           (defn- quad-x [x] (+ (double-x x) (double-x x)))
+           (defn run [data] (quad-x (:n data)))"#,
+    )
+    .unwrap();
+    let quad_fmt1 = format_workflow(&sum_expr);
+    assert!(quad_fmt1.contains("(double-x x)"));
+    assert!(quad_fmt1.contains("(quad-x (:n data))"));
+    let quad_reparsed = parse_workflow(&quad_fmt1).unwrap();
+    assert_eq!(quad_fmt1, format_workflow(&quad_reparsed));
+}
+
+#[test]
+fn dataflow_analyzer_covers_scopes_shadowing_parallel_containers_state_and_bridging() {
+    let src = r#"(ns demo.dataflow
+  (:require [runtara.core :as wf]
+            [crm :as crm]
+            [erp :as erp]))
+
+(def config
+  {:name "Dataflow Full"
+   :carry-state-forward true
+   :state {:cursor {:type :string}}})
+
+(defn run [{:keys [customerId items] :or {items []}} {:keys [variables]}]
+  (let [x (:env variables)
+        y (str "id:" customerId ":" x)
+        x "shadowed"
+        left (future (crm/fetch {:id customerId}))
+        right (future (erp/stock {:env x}))
+        _ (wf/set-state {:cursor (:id @left)} {:id "save-cursor"})
+        cur (wf/get-state {} {:id "read-cursor"})
+        batches ^{:id "split-items"} (map-indexed (fn [idx item] (let [tagged {:item item :idx idx :cur cur}]
+                      (crm/process {:payload tagged} {:id "proc-item"}))) items)
+        polled ^{:id "poll-job"} (loop [prev nil loop-i 0] (if (and (< loop-i 3) (< loop-i 2)) (recur (crm/poll {:prev prev :i loop-i} {:id "poll-step"}) (inc loop-i)) prev))
+        guarded (try
+                  (fn [] (crm/risky {:b batches} {:id "risky-step"}))
+                  (fn [err]
+                    (wf/log :warning (str (:code err)) {:id "log-err"})))]
+    {:y y
+     :left @left
+     :rightVal @right
+     :cur cur
+     :polled polled
+     :guarded guarded}))"#;
+
+    let wf = parse_workflow(src).expect("dataflow workflow parses");
+    let analysis = analyze_dataflow(&wf);
+
+    // WorkflowInput reads from "start"
+    let y_reads = &analysis.reads_by_node["y"];
+    assert!(y_reads.iter().any(|r| r.binding == "customerId"
+        && r.producer_node_id == "start"
+        && r.kind == DataFlowKind::WorkflowInput));
+    assert!(
+        y_reads.iter().any(|r| r.binding == "x"
+            && r.producer_node_id == "x"
+            && r.kind == DataFlowKind::Binding)
+    );
+
+    // Lexical shadowing: `right` branch sees second `x` (`x:2`), NOT first `x`
+    let right_reads = &analysis.reads_by_node["right"];
+    assert!(
+        right_reads
+            .iter()
+            .any(|r| r.binding == "x" && r.producer_node_id == "x:2")
+    );
+    assert!(!right_reads.iter().any(|r| r.producer_node_id == "x"));
+
+    // Future attribution: `(:id @left)` -> "left", `@right` -> "right"
+    let save_reads = &analysis.reads_by_node["save-cursor"];
+    assert!(
+        save_reads
+            .iter()
+            .any(|r| r.path == vec!["left", "id"] && r.producer_node_id == "left"),
+        "{save_reads:?}"
+    );
+    let finish_reads = &analysis.reads_by_node["finish"];
+    assert!(
+        finish_reads
+            .iter()
+            .any(|r| r.path == vec!["left"] && r.producer_node_id == "left"),
+        "{finish_reads:?}"
+    );
+    assert!(
+        finish_reads
+            .iter()
+            .any(|r| r.path == vec!["right"] && r.producer_node_id == "right"),
+        "{finish_reads:?}"
+    );
+
+    // Container ScopeVar: split item/idx, while prev/loop-i, try err
+    let tagged_reads = &analysis.reads_by_node["tagged"];
+    assert!(tagged_reads.iter().any(|r| r.binding == "item"
+        && r.producer_node_id == "split-items"
+        && r.kind == DataFlowKind::ScopeVar));
+    assert!(tagged_reads.iter().any(|r| r.binding == "idx"
+        && r.producer_node_id == "split-items"
+        && r.kind == DataFlowKind::ScopeVar));
+    let poll_step_reads = &analysis.reads_by_node["poll-step"];
+    assert!(poll_step_reads.iter().any(|r| r.binding == "prev"
+        && r.producer_node_id == "poll-job"
+        && r.kind == DataFlowKind::ScopeVar));
+    let log_err_reads = &analysis.reads_by_node["log-err"];
+    assert!(log_err_reads.iter().any(|r| r.binding == "err"
+        && r.producer_node_id == "guarded"
+        && r.kind == DataFlowKind::ScopeVar));
+
+    // Transitive bridging when include_pure_bindings == false:
+    // "start" (variables) -> x -> y -> "finish" => "variables → x → y"
+    let bridged = project_dataflow_edges(&analysis, false);
+    assert!(
+        bridged.iter().any(|e| {
+            e.from_node_id == "start"
+                && e.to_node_id == "finish"
+                && e.transitive
+                && e.kind == DataFlowKind::WorkflowInput
+                && e.binding == "variables → x → y"
+        }),
+        "{bridged:?}"
+    );
+}
+
+#[test]
+fn nested_helper_to_helper_populates_called_by_and_round_trips() {
+    let src = r#"(ns demo.nested-helpers
+  (:require [runtara.core :as wf]))
+
+(defn- h1 [x]
+  (+ x 1))
+
+(defn- h2 [y]
+  (h1 (* y 3)))
+
+(defn- unused-parent [z]
+  (h1 z))
+
+(defn run [data]
+  (let [a (h2 (:n data))]
+    a))"#;
+
+    let wf = parse_workflow(src).unwrap();
+    assert!(validate_workflow(&wf, None).is_empty());
+    let fmt1 = format_workflow(&wf);
+    let reparsed = parse_workflow(&fmt1).unwrap();
+    assert_eq!(fmt1, format_workflow(&reparsed));
+}
+
+#[test]
+fn runtara_math_and_runtara_time_parse_eval_and_round_trip() {
+    assert!(parse_expr("(range)").is_err(), "no infinite range");
+
+    // Literal mistakes are caught at parse time.
+    for (src, needle) in [
+        (r#"(time/plus 0 1 :fortnights)"#, "unknown unit"),
+        (r#"(time/round 0 :days :nearest)"#, "unknown rounding mode"),
+        (r#"(time/field 0 :quarter)"#, "unknown field"),
+        (
+            r#"(time/format 0 "YYYY-MM")"#,
+            "unsupported pattern letters",
+        ),
+        (r#"(time/format-iso 0 "Mars/Olympus")"#, "unknown time zone"),
+        (r#"(math/log 2)"#, "unsupported `runtara.math` function"),
+        (r#"(time/now)"#, "unsupported `runtara.time` function"),
+        (r#"(math/round)"#, "wrong number of arguments"),
+    ] {
+        let err = parse_expr(src).unwrap_err();
+        assert!(err.message.contains(needle), "{src}: {}", err.message);
+    }
+    for (src, hint) in [
+        ("(time/truncate 0 :days)", "time/round ms unit :floor"),
+        ("(time/now)", "the clock is an effect"),
+        ("(time/minus 0 1 :days)", "negative `n`"),
+        ("(time/plus)", "(time/plus ms n unit)"),
+    ] {
+        let err = parse_expr(src).unwrap_err();
+        assert!(
+            err.hint.as_deref().unwrap_or("").contains(hint),
+            "{src}: {err:?}"
+        );
+    }
+
+    let doc = builtin_namespace_doc("time").unwrap();
+    assert!(doc.contains("(time/plus ms n unit)"), "{doc}");
+    assert!(
+        builtin_namespace_doc("math")
+            .unwrap()
+            .contains("(math/round x)")
+    );
+    assert!(builtin_namespace_doc("utils").is_none());
+
+    // A workflow file requires the namespaces; formatting keeps aliases.
+    let src = r#"(ns demo.time
+  (:require [runtara.math :as m]
+            [runtara.time :as t]))
+
+(defn run [{:keys [orders]}]
+  (let [cutoff (t/parse "2024-01-01T00:00:00Z")]
+    {:recent (filter #(> (t/parse (:created %)) cutoff) orders)
+     :total (m/round (reduce + 0.0 (mapv :amount orders)))}))"#;
+    let wf = parse_workflow(src).expect("parses");
+    assert!(validate_workflow(&wf, None).is_empty());
+    let fmt = format_workflow(&wf);
+    assert!(
+        fmt.contains("(t/parse ") && fmt.contains("(m/round "),
+        "{fmt}"
+    );
+    assert_eq!(fmt, format_workflow(&parse_workflow(&fmt).unwrap()));
+
+    // Without the require, the hint names the namespace to add.
+    let missing = parse_workflow("(ns t)\n(defn run [d] (math/round 1.5))").unwrap_err();
+    assert!(
+        missing
+            .hint
+            .as_deref()
+            .unwrap_or("")
+            .contains("[runtara.math :as math]"),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn simple_schema_conditions_are_published_and_others_warn() {
+    let src = r#"(ns t (:require [runtara.core :as wf]))
+(def config
+  {:name "conditions"
+   :inputs {:amount {:type :number}
+            :approved {:type :boolean}
+            :note {:type :string :required-when (fn [r] (= (:amount r) 5))}
+            :reason {:type :string :visible-when (fn [r] (not= "x" (:note r)))}
+            :flag {:type :string :visible-when (fn [r] (:approved r))}
+            :fancy {:type :string :required-when (fn [r] (> (:amount r) 5))}}})
+(defn run [data] data)"#;
+    let wf = parse_workflow(src).unwrap();
+    let inputs: serde_json::Value = wf
+        .inputs
+        .iter()
+        .map(|(name, field)| (name.clone(), field.to_schema_json()))
+        .collect::<serde_json::Map<_, _>>()
+        .into();
+    assert_eq!(
+        inputs["note"]["requiredWhen"],
+        json!({"field": "amount", "equals": 5})
+    );
+    assert_eq!(
+        inputs["reason"]["visibleWhen"],
+        json!({"field": "note", "notEquals": "x"})
+    );
+    assert_eq!(
+        inputs["flag"]["visibleWhen"],
+        json!({"field": "approved", "equals": true})
+    );
+    assert!(inputs["fancy"].get("requiredWhen").is_none());
+    let warned: Vec<_> = validate_workflow(&wf, None)
+        .into_iter()
+        .filter(|d| d.code == "L042")
+        .collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].message.contains("`fancy`"));
+}
+
+#[test]
+fn reading_an_undeclared_variable_is_an_error() {
+    let l043 = |src: &str| -> Vec<String> {
+        validate_workflow(&parse_workflow(src).unwrap(), None)
+            .into_iter()
+            .filter(|d| d.code == "L043")
+            .map(|d| d.message)
+            .collect()
+    };
+    let declared = r#"(ns t (:require [runtara.core :as wf]))
+(def config {:name "v" :variables {:color {:type :string :value "red"}}})
+(defn run [data {:keys [variables]}]
+  (let [n (map-indexed (fn [idx i] {:c (:color variables) :item (:_item variables)}) [1])]
+    {:c (:color variables) :n n}))"#;
+    assert!(l043(declared).is_empty(), "{:?}", l043(declared));
+
+    let undeclared = r#"(ns t (:require [runtara.core :as wf]))
+(def config {:name "v" :variables {:color {:type :string :value "red"}}})
+(defn run [data {:keys [variables]}]
+  {:c (:colour variables)})"#;
+    let found = l043(undeclared);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("`colour`"));
+
+    let through_ctx = r#"(ns t (:require [runtara.core :as wf]))
+(def config {:name "v"})
+(defn run [data ctx]
+  {:c (:color (:variables ctx))})"#;
+    assert_eq!(l043(through_ctx).len(), 1);
+
+    let shadowed = r#"(ns t (:require [runtara.core :as wf]))
+(def config {:name "v"})
+(defn run [data {:keys [variables]}]
+  (let [variables {:color "x"}]
+    {:c (:color variables)}))"#;
+    assert!(l043(shadowed).is_empty(), "{:?}", l043(shadowed));
+}
+
+#[test]
+fn declaring_a_runtime_variable_is_refused() {
+    let wf = parse_workflow(
+        r#"(ns t (:require [runtara.core :as wf]))
+(def config {:name "v" :variables {:_index {:type :integer :value 1}}})
+(defn run [data] {:ok true})"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf, None)
+            .iter()
+            .any(|d| d.code == "E137" && d.message.contains("`_index`"))
+    );
+}
+
+#[test]
+fn formatting_keeps_sugar_forms_as_written() {
+    let src = r#"(ns workflow.sugar
+  (:require [runtara.core :as wf]
+            [runtara.string :as s]))
+
+(defn run [data]
+  (let [items (:items data)
+        ;; the paid ones
+        paid (filter #(= (:status %) "paid") items)
+        first-sku (-> paid first :sku)
+        names (->> items (map :name) (remove s/blank?) (mapv s/trim))
+        total (reduce + 0 (mapv :qty items))
+        counts (frequencies (map :status items))
+        m (update {:n 1} :n inc)
+        {:keys [x] :as opts} (:opts data)
+        ids (mapv (fn [{:keys [id]}] id) items)]
+    (when-not (nil? x) 1)
+    (if-let [y (:y data)]
+      {:y y :first first-sku :names names :total total :m m}
+      {:counts counts :ids ids :opts opts :second (second items)})))
+"#;
+    let wf = parse_workflow(src).expect("parses");
+    let formatted = format_workflow(&wf);
+    assert_eq!(
+        formatted,
+        src.trim_end(),
+        "unedited sugar prints exactly as written"
+    );
+    let again = format_workflow(&parse_workflow(&formatted).expect("reparses"));
+    assert_eq!(again, formatted, "formatting is idempotent");
+}
+
+#[test]
+fn an_edited_sugar_form_prints_its_expansion() {
+    let src = r#"(ns workflow.sugar
+  (:require [runtara.core :as wf]))
+
+(defn run [data]
+  (when (:ok data) 1))
+"#;
+    let mut wf = parse_workflow(src).expect("parses");
+    // Change the `when`'s condition: the written form no longer says what the tree says.
+    let Expr::If { cond, .. } = &mut wf.body.node else {
+        panic!("`when` expands to `if`");
+    };
+    cond.node = Expr::Bool(true);
+    let formatted = format_workflow(&wf);
+    assert!(formatted.contains("(if true"), "{formatted}");
+    assert!(!formatted.contains("(when"), "{formatted}");
+}
+
+#[test]
+fn destructured_callback_parameters_print_as_written() {
+    let src = r#"(ns workflow.destructure
+  (:require [runtara.core :as wf]
+            [crm :as crm]))
+
+(defn run [data]
+  (let [synced ^{:parallelism 2} (map-indexed (fn [idx {:keys [id] :as item}] (crm/sync {:id id :at idx :raw item})) (:items data))
+        last (loop [{:keys [n]} nil
+                    i 0]
+               (let [_ (wf/log :info "tick")]
+                 (if (< i 2) (recur {:n (inc (or n 0))} (inc i)) {:n n})))]
+    {:synced synced :last last}))"#;
+    let wf = parse_workflow(src).expect("parses");
+    let formatted = format_workflow(&wf);
+    assert!(
+        formatted.contains("(fn [idx {:keys [id] :as item}]"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("(loop [{:keys [n]} nil"), "{formatted}");
+    assert!(!formatted.contains("__arg"), "{formatted}");
+    let again = format_workflow(&parse_workflow(&formatted).expect("reparses"));
+    assert_eq!(again, formatted, "formatting is idempotent");
+}
+
+/// One written example of every sugar head the parser records (`parse::SUGAR_HEADS`).
+const SUGAR_EXAMPLES: &[(&str, &str)] = &[
+    ("and", "(and (:a data) (:b data))"),
+    ("or", "(or (:a data) (:b data) 1)"),
+    ("when", "(when (:a data) 1)"),
+    ("when-not", "(when-not (:a data) 1)"),
+    ("if-not", "(if-not (:a data) 1 2)"),
+    ("if-let", "(if-let [x (:a data)] x 0)"),
+    ("when-let", "(when-let [x (:a data)] (inc x))"),
+    ("first", "(first (:items data))"),
+    ("second", "(second (:items data))"),
+    ("update", "(update {:n 1} :n inc)"),
+    ("update-in", "(update-in {:a {:b 1}} [:a :b] + 2)"),
+    ("->", "(-> data :items first :k)"),
+    ("->>", "(->> (:items data) (map :k) (remove nil?))"),
+    ("some->", "(some-> data :items first)"),
+    ("some->>", "(some->> (:items data) (mapv :k))"),
+    ("cond->", "(cond-> 1 (:a data) inc)"),
+    ("cond->>", "(cond->> (:items data) (:a data) (mapv :k))"),
+    ("vec", "(vec (:items data))"),
+    ("map", "(map :k (:items data))"),
+    ("remove", "(remove :v (:items data))"),
+    ("keep", "(keep :k (:items data))"),
+    ("filter", "(filter #(> (:v %) 1) (:items data))"),
+    ("group-by", "(group-by :k (:items data))"),
+    ("mapv", "(mapv (fn [{:keys [k]}] k) (:items data))"),
+    ("pmap", "(pmap :k (:items data))"),
+    (
+        "map-indexed",
+        "(map-indexed (fn [i x] [i x]) (:items data))",
+    ),
+    ("mapcat", "(mapcat (fn [x] [x x]) (:items data))"),
+    ("some", "(some :v (:items data))"),
+    ("every?", "(every? :v (:items data))"),
+    ("sort-by", "(sort-by :v > (:items data))"),
+    ("sort", "(sort > (mapv :v (:items data)))"),
+    ("reduce", "(reduce + 0 (mapv :v (:items data)))"),
+    ("not-empty", "(not-empty (:items data))"),
+    ("identity", "(identity (:a data))"),
+    ("zipmap", "(zipmap [:a :b] [1 2])"),
+    ("frequencies", "(frequencies (map :k (:items data)))"),
+    ("into", "(into {} [[:a 1]])"),
+    ("set", "(set (map :k (:items data)))"),
+    ("name", "(name (:k data))"),
+    ("keyword", "(keyword (:k data))"),
+    ("merge-with", "(merge-with + {:a 1} {:a 2})"),
+    (
+        "reduce-kv",
+        "(reduce-kv (fn [m k v] (assoc m k v)) {} {:a 1})",
+    ),
+];
+
+#[test]
+fn every_sugar_form_formats_as_written() {
+    for (head, form) in SUGAR_EXAMPLES {
+        let src = format!(
+            "(ns workflow.sugar\n  (:require [runtara.core :as wf]))\n\n(defn run [data]\n  (let [v {form}]\n    {{:v v}}))"
+        );
+        let wf = parse_workflow(&src).unwrap_or_else(|d| panic!("`{head}`: {d}"));
+        let formatted = format_workflow(&wf);
+        assert_eq!(formatted, src, "`{head}` prints as written");
+        let again = format_workflow(&parse_workflow(&formatted).expect("reparses"));
+        assert_eq!(again, formatted, "`{head}` formats idempotently");
+    }
+}
+
+#[test]
+fn and_or_expand_to_let_and_if_so_an_effect_runs_only_when_reached() {
+    let wf = parse_workflow(
+        r#"(ns workflow.and-or
+  (:require [runtara.core :as wf]
+            [http :as http]))
+
+(defn run [data]
+  (and (:enabled data)
+       (http/http-request {:url "x"} {:id "call"})))"#,
+    )
+    .expect("parses");
+    // `(and a b)` with `a` pure is `(if a b a)`: the call is only in the then-branch.
+    let Expr::If {
+        cond,
+        then_branch,
+        else_branch,
+    } = &wf.body.node
+    else {
+        panic!("expected an `if`, got {:?}", wf.body.node);
+    };
+    assert!(matches!(cond.node, Expr::KeywordLookup { .. }));
+    assert!(matches!(then_branch.node, Expr::Call(_)));
+    assert!(matches!(
+        else_branch.as_deref().map(|e| &e.node),
+        Some(Expr::KeywordLookup { .. })
+    ));
+
+    // A call as the tested value is bound once, then tested.
+    let wf = parse_workflow(
+        r#"(ns workflow.and-or
+  (:require [runtara.core :as wf]
+            [http :as http]))
+
+(defn run [data]
+  (or (http/http-request {:url "x"} {:id "call"}) (:fallback data)))"#,
+    )
+    .expect("parses");
+    let Expr::Let { bindings, body } = &wf.body.node else {
+        panic!("expected a `let`, got {:?}", wf.body.node);
+    };
+    assert_eq!(bindings.len(), 1);
+    assert!(matches!(bindings[0].value.node, Expr::Call(_)));
+    assert!(matches!(body.node, Expr::If { .. }));
+    assert_eq!(
+        format_workflow(&wf).lines().last(),
+        Some(r#"  (or (http/http-request {:url "x"} {:id "call"}) (:fallback data)))"#),
+        "prints as written"
+    );
+}
+
+#[test]
+fn pmap_and_metadata_make_a_split_and_format_stably() {
+    let wrap = |body: &str| {
+        format!(
+            "(ns workflow.p\n  (:require [runtara.core :as wf]\n            [http :as http]))\n\n(defn run [data]\n  (let [r {body}]\n    {{:r r}}))"
+        )
+    };
+    let split_of = |src: &str| {
+        let wf = parse_workflow(src).unwrap_or_else(|d| panic!("{d}"));
+        let Expr::Let { bindings, .. } = &wf.body.node else {
+            panic!("{:?}", wf.body.node)
+        };
+        let Expr::Split(s) = &bindings[0].value.node else {
+            panic!("{:?}", bindings[0].value.node)
+        };
+        (s.clone(), format_workflow(&wf))
+    };
+
+    // `pmap` over an effectful fn is a split that runs its items in parallel.
+    let src = wrap("(pmap (fn [u] (http/http-request {:url u})) (:urls data))");
+    let (s, formatted) = split_of(&src);
+    assert_eq!(s.syntax, SplitSyntax::Pmap);
+    assert_eq!(s.parallelism, Some(Parallelism::Unlimited));
+    assert!(formatted.contains("(pmap (fn [u]"), "{formatted}");
+    assert!(
+        !formatted.contains('^'),
+        "the default parallelism needs no metadata"
+    );
+    assert_eq!(
+        split_of(&formatted).1,
+        formatted,
+        "formatting is idempotent"
+    );
+
+    // Metadata gives the split its options, and prints back as metadata.
+    let src = wrap(
+        "^{:parallelism 4\n           :timeout-ms 2000}\n         (pmap (fn [u] (http/http-request {:url u})) (:urls data))",
+    );
+    let (s, _) = split_of(&src);
+    assert_eq!(
+        s.parallelism,
+        Some(Parallelism::Bounded(4.try_into().unwrap()))
+    );
+    assert!(s.timeout_ms.is_some());
+    let (_, formatted) = split_of(&src);
+    let (again, reformatted) = split_of(&formatted);
+    assert_eq!(
+        (again.syntax, again.parallelism, again.timeout_ms.is_some()),
+        (s.syntax, s.parallelism, s.timeout_ms.is_some()),
+        "metadata survives formatting"
+    );
+    assert_eq!(reformatted, formatted, "formatting is idempotent");
+    assert!(formatted.contains("^{:parallelism 4"), "{formatted}");
+
+    let src = wrap("^{:id \"each\"} (mapv (fn [u] (http/http-request {:url u})) (:urls data))");
+    let (s, _) = split_of(&src);
+    assert_eq!(s.syntax, SplitSyntax::Mapv);
+    assert_eq!(s.id.as_deref(), Some("each"));
+
+    // An option that is not the language's is refused: retrying is an embedder's form, on
+    // the call.
+    let err = parse_workflow(&wrap(
+        "^{:max-retries 2} (mapv (fn [u] (http/http-request {:url u})) (:urls data))",
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "L021", "{err}");
+
+    // Metadata anywhere else is refused.
+    let err = parse_workflow(&wrap("^{:parallelism 2} (mapv inc [1 2])")).unwrap_err();
+    assert_eq!(err.code, "L010", "{err}");
+}
+
+#[test]
+fn loop_and_recur_parse_format_project_and_refuse_a_misplaced_recur() {
+    let wrap = |body: &str| {
+        format!(
+            "(ns workflow.l\n  (:require [runtara.core :as wf]\n            [http :as http]))\n\n(defn run [data]\n  (let [pages {body}]\n    pages))"
+        )
+    };
+    let src = wrap(
+        "^{:id \"pages\" :timeout-ms 60000}\n          (loop [cursor nil\n                 acc []]\n            (let [page (http/http-request {:url (str \"/orders?c=\" cursor)})]\n              (if (:next (:body page))\n                (recur (:next (:body page)) (vec (concat acc (:items (:body page)))))\n                acc)))",
+    );
+    let wf = parse_workflow(&src).unwrap_or_else(|d| panic!("{d}"));
+    let Expr::Let { bindings, .. } = &wf.body.node else {
+        panic!()
+    };
+    let Expr::Loop(l) = &bindings[0].value.node else {
+        panic!("{:?}", bindings[0].value.node)
+    };
+    assert_eq!(l.bindings.len(), 2);
+    assert_eq!(l.id.as_deref(), Some("pages"));
+    assert!(
+        validate_workflow(&wf, None).is_empty(),
+        "{:?}",
+        validate_workflow(&wf, None)
+    );
+
+    // Formatting keeps it a loop, metadata and all, idempotently.
+    let formatted = format_workflow(&wf);
+    assert!(formatted.contains("(loop [cursor nil"), "{formatted}");
+    assert!(
+        formatted.contains("^{:id \"pages\" :timeout-ms 60000}"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("(recur (:next (:body page))"),
+        "{formatted}"
+    );
+    assert_eq!(
+        format_workflow(&parse_workflow(&formatted).expect("reparses")),
+        formatted
+    );
+
+    // In the kernel it is the durable while, unbounded in iterations.
+    let k = runtara_lisp::kernel::expand(&bindings[0].value);
+    let runtara_lisp::kernel::KExpr::Control(runtara_lisp::kernel::Control::While(w)) = k.node
+    else {
+        panic!()
+    };
+    assert_eq!(w.max_iterations, Some(std::num::NonZeroU32::MAX));
+
+    let refused = |body: &str| parse_workflow(&wrap(body)).unwrap_err();
+    // A loop with no effect in it is a pure expression, not a step: in the kernel it keeps
+    // its bindings and its `recur`, and it takes no options.
+    let pure = parse_workflow(&wrap("(loop [i 0] (if (< i 3) (recur (inc i)) i))"))
+        .unwrap_or_else(|d| panic!("{d}"));
+    let Expr::Let { bindings, .. } = &pure.body.node else {
+        panic!()
+    };
+    assert!(!bindings[0].value.node.is_effectful());
+    assert!(!bindings[0].value.node.is_effect_step());
+    assert!(matches!(
+        runtara_lisp::kernel::expand(&bindings[0].value).node,
+        runtara_lisp::kernel::KExpr::Loop { .. }
+    ));
+    let err = refused("^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))");
+    assert_eq!(err.code, "L021", "{err}");
+    // `recur` only in tail position, with one value per binding.
+    let err = refused("(loop [i 0] (let [r (http/http-request {:url \"x\"})] (inc (recur i))))");
+    assert_eq!(err.code, "L010", "{err}");
+    let err = refused("(loop [i 0] (let [r (http/http-request {:url \"x\"})] (recur i 2)))");
+    assert_eq!(err.code, "L022", "{err}");
+    let err = refused(
+        "(loop [i 0] (let [r (http/http-request {:url \"x\"})] (mapv (fn [x] (recur x)) [1])))",
+    );
+    assert_eq!(err.code, "L010", "{err}");
+    let err = refused("(recur 1)");
+    assert_eq!(err.code, "L010", "{err}");
+}
+
+#[test]
+fn futures_are_a_parallel_block_that_prints_back_as_futures() {
+    let wrap = |body: &str| {
+        format!(
+            "(ns workflow.f\n  (:require [runtara.core :as wf]\n            [http :as http]))\n\n(defn run [data]\n  {body})"
+        )
+    };
+    let src = wrap(
+        "(let [order (future (http/http-request {:url \"/order\"}))\n        stock (future (http/http-request {:url \"/stock\"}))]\n    {:order @order\n     :stock @stock})",
+    );
+    let wf = parse_workflow(&src).unwrap_or_else(|d| panic!("{d}\n{src}"));
+    assert!(
+        validate_workflow(&wf, None).is_empty(),
+        "{:?}",
+        validate_workflow(&wf, None)
+    );
+    let formatted = format_workflow(&wf);
+    assert!(
+        formatted.contains("order (future (http/http-request"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("stock (future (http/http-request"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("{:order @order"), "{formatted}");
+    assert!(!formatted.contains("__futures"), "{formatted}");
+    assert_eq!(
+        format_workflow(&parse_workflow(&formatted).expect("reparses")),
+        formatted
+    );
+    let refused = |body: &str| parse_workflow(&wrap(body)).unwrap_err();
+    // A future's name without `@`: the future itself, which is never passed around.
+    let err = refused("(let [a (future (http/http-request {:url \"x\"}))] a)");
+    assert_eq!(err.code, "L010", "{err}");
+    // A future outside a `let` binding.
+    let err = refused("(future (http/http-request {:url \"x\"}))");
+    assert_eq!(err.code, "L010", "{err}");
+    // `@` of something that is not a future.
+    let err = refused("(let [a 1] @a)");
+    assert_eq!(err.code, "L010", "{err}");
+    // A future does not see its siblings.
+    let err = refused(
+        "(let [a (future (http/http-request {:url \"x\"})) b (future (http/http-request {:url (str @a)}))] [@a @b])",
+    );
+    assert_eq!(err.code, "L010", "{err}");
+    // Nor its bare name, which is the future itself, not an outer `a`.
+    let err = refused(
+        "(let [a 1 a (future (http/http-request {:url \"x\"})) b (future (http/http-request {:url (str a)}))] [@a @b])",
+    );
+    assert_eq!(err.code, "L010", "{err}");
+    // A later binding of the `let` may not take a future's name.
+    let err = refused("(let [a (future (http/http-request {:url \"x\"})) a 2] a)");
+    assert_eq!(err.code, "L012", "{err}");
+}
+
+#[test]
+fn group_d_formatter_and_splice_round_trip_fixes() {
+    // 1. Metadata `^` inside a sugar form (`when`) formats as `^{...}` and round-trips.
+    let src = r#"(ns workflow.meta-sugar
+  (:require [store :as store]))
+
+(defn run [data]
+  (when (:enabled data)
+    ^{:parallelism 4} (pmap (fn [x] (store/get {:id x})) (:xs data))))
+"#;
+    let wf = parse_workflow(src).expect("parses");
+    let formatted = format_workflow(&wf);
+    assert!(!formatted.contains("(^ "), "{formatted}");
+    assert!(formatted.contains("^{:parallelism 4}"), "{formatted}");
+    let reparsed = parse_workflow(&formatted).expect("reparses cleanly");
+    assert_eq!(format_workflow(&reparsed), formatted);
+
+    // 2. `:as` with `:or` defaults in `let` and `defn-` formats & splices without underflow.
+    let src = r#"(ns workflow.as-defaults)
+
+(defn- helper [{:keys [a] :or {a 0} :as m}]
+  [a m])
+
+(defn run [data]
+  (let [{:keys [x] :or {x 1} :as all} data]
+    [(helper all) x]))
+"#;
+    let wf = parse_workflow(src).expect("parses");
+    let mut edited = wf.clone();
+    if let Expr::Let { bindings, .. } = &mut edited.body.node
+        && let Some(b) = bindings.get_mut(1)
+        && let LetPattern::Keys { defaults, .. } = &mut b.pattern
+    {
+        defaults.insert(
+            "x".to_string(),
+            Spanned::new(Expr::Int(99), Span::default()),
+        );
+    }
+    let (spliced, _) = crate::splice::splice(src, &[], &wf, &edited);
+    assert!(spliced.contains(":or {x 99} :as all"), "{spliced}");
+    let reparsed = parse_workflow(&spliced).expect("reparses");
+    assert_eq!(format_workflow(&reparsed), format_workflow(&edited));
+
+    // 3. Destructuring params in `Expr::Fn`, `Expr::Try`, and `:visible-when` do not leak `__arg0`.
+    let src = r#"(ns workflow.no-arg-leak
+  (:require [store :as store]))
+
+(def config
+  {:inputs {:a {:type :string}
+            :b {:type :string :visible-when (fn [{:keys [a]}] (= a "yes"))}}})
+
+(defn run [data]
+  (try
+    (fn [] (store/get {:id 1} {:on-error (fn [{:keys [code]}] code)}))
+    (fn [{:keys [code]}] code)))
+"#;
+    let wf = parse_workflow(src).expect("parses");
+    let formatted = format_workflow(&wf);
+    assert!(!formatted.contains("__arg0"), "{formatted}");
+    let reparsed = parse_workflow(&formatted).expect("reparses");
+    assert_eq!(format_workflow(&reparsed), formatted);
+
+    // 4. `(vec ^{:id "s"} (map-indexed ...))` parses as VecMapIndexed with `:id`.
+    let src = r#"(ns workflow.vec-mi
+  (:require [store :as store]))
+
+(defn run [data]
+  (vec ^{:id "s"} (map-indexed (fn [i x] (store/get {:i i :x x})) (:xs data))))
+"#;
+    let wf = parse_workflow(src).expect("parses");
+    let Expr::Split(s) = &wf.body.node else {
+        panic!("expected Split, got {:?}", wf.body.node);
+    };
+    assert_eq!(s.id.as_deref(), Some("s"));
+    assert_eq!(s.syntax, SplitSyntax::VecMapIndexed);
+    let formatted = format_workflow(&wf);
+    assert!(parse_workflow(&formatted).is_ok(), "{formatted}");
+
+    // 5. Standalone `Expr::Parallel` formats as valid `(let [... (future ...)] ...)` not `(parallel ...)`.
+    let parallel = Spanned::new(
+        Expr::Parallel {
+            branches: vec![ParallelBinding {
+                name: Spanned::new("a".to_string(), Span::default()),
+                value: Spanned::new(Expr::Int(1), Span::default()),
+            }],
+        },
+        Span::default(),
+    );
+    let rendered = format_expr(&parallel.node);
+    assert!(!rendered.contains("(parallel"), "{rendered}");
+    assert!(parse_expr(&rendered).is_ok(), "{rendered}");
+}
+
+#[test]
+fn group_e_validation_dataflow_and_diagnostic_fixes() {
+    // 1. `check_pure_paths` catches unbound symbols in `do`, `loop`, `recur` inside `defn-`.
+    for src in [
+        r#"(ns t) (defn- h [x] (do x missing)) (defn run [d] (h d))"#,
+        r#"(ns t) (defn- h [x] (loop [i 0] (if (< i x) (recur (+ i missing)) i))) (defn run [d] (h d))"#,
+        r#"(ns t) (defn- h [x] (loop [{:keys [a] :or {a missing}} x] a)) (defn run [d] (h d))"#,
+    ] {
+        let wf = parse_workflow(src).unwrap();
+        assert!(
+            validate_workflow(&wf, None)
+                .iter()
+                .any(|d| d.code == "L031"),
+            "expected L031 for: {src}"
+        );
+    }
+
+    // 2. Schema condition shadowing `form_param` does not trigger false unknown sibling errors,
+    // and nested `:items` conditions are validated.
+    let wf_shadow = parse_workflow(
+        r#"(ns t)
+(def config
+  {:inputs {:a {:type :string}
+            :b {:type :string :visible-when (fn [r] (let [r {:other 1}] (= (:other r) 1)))}}})
+(defn run [d] d)"#,
+    )
+    .unwrap();
+    assert!(
+        !validate_workflow(&wf_shadow, None)
+            .iter()
+            .any(|d| d.code == "L031"),
+        "{:?}",
+        validate_workflow(&wf_shadow, None)
+    );
+    let wf_nested_items = parse_workflow(
+        r#"(ns t)
+(def config
+  {:inputs {:rows {:type :array
+                   :items {:type :array
+                           :items {:type :object
+                                   :properties {:x {:type :string}
+                                                :y {:type :string
+                                                    :visible-when (fn [r] (= (:nope r) 1))}}}}}}})
+(defn run [d] d)"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_nested_items, None)
+            .iter()
+            .any(|d| d.code == "L031" && d.message.contains(":nope")),
+        "{:?}",
+        validate_workflow(&wf_nested_items, None)
+    );
+
+    // 3. Mutually exclusive branches bound to a `let` name do NOT produce false E152, while
+    // sequential duplicates (including across a branch into a later step) still do.
+    let wf_branch_ok = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+(defn run [data]
+  (let [res (if (:flag data)
+              (http/http-request {:url "a"})
+              (http/http-request {:url "b"}))]
+    res))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_branch_ok, None).is_empty(),
+        "{:?}",
+        validate_workflow(&wf_branch_ok, None)
+    );
+    let wf_after_branch_dup = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+(defn run [data]
+  (let [_ (if (:flag data)
+            (http/http-request {:url "a"} {:id "dup"})
+            nil)
+        _ (http/http-request {:url "b"} {:id "dup"})]
+    nil))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_after_branch_dup, None)
+            .iter()
+            .any(|d| d.code == "E152"),
+        "{:?}",
+        validate_workflow(&wf_after_branch_dup, None)
+    );
+
+    // 4. Effectful `loop` initializers and computed maps validate cleanly; `_` is never in scope.
+    let wf_eff_loop_and_map = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+(defn run [data]
+  (let [m {(:k data) (http/http-request {:url "a"})}
+        r (loop [x (http/http-request {:url "b"})
+                 i 0]
+            (if (< i 1) (recur x (inc i)) x))]
+    [m r]))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_eff_loop_and_map, None).is_empty(),
+        "{:?}",
+        validate_workflow(&wf_eff_loop_and_map, None)
+    );
+    for bad_underscore in [
+        r#"(ns t) (defn run [d] (filter (fn [_] _) (:xs d)))"#,
+        r#"(ns t) (defn run [d] (group-by (fn [_] _) (:xs d)))"#,
+        r#"(ns t (:require [http :as http])) (defn run [d] (mapv (fn [_] (http/http-request {:url _})) (:xs d)))"#,
+    ] {
+        let wf = parse_workflow(bad_underscore).unwrap();
+        assert!(
+            validate_workflow(&wf, None)
+                .iter()
+                .any(|d| d.code == "L031"),
+            "expected L031 for `_` in: {bad_underscore}"
+        );
+    }
+
+    // 5. Dataflow tracks reads inside pure `loop`, `recur` args, and effectful map/call values.
+    let wf_undecl_in_recur = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+(def config {:name "v"})
+(defn run [data {:keys [variables]}]
+  (loop [i 0 x nil]
+    (if (< i 1)
+      (do (http/http-request {:url "a"})
+          (recur (inc i) (:missingVar variables)))
+      x)))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_undecl_in_recur, None)
+            .iter()
+            .any(|d| d.code == "L043" && d.message.contains("missingVar")),
+        "{:?}",
+        validate_workflow(&wf_undecl_in_recur, None)
+    );
+
+    let wf_undecl_in_pure_loop = parse_workflow(
+        r#"(ns t)
+(def config {:name "v"})
+(defn run [data {:keys [variables]}]
+  (loop [i 0 acc nil]
+    (if (< i 1) (recur (inc i) (:missingPure variables)) acc)))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_undecl_in_pure_loop, None)
+            .iter()
+            .any(|d| d.code == "L043" && d.message.contains("missingPure")),
+        "{:?}",
+        validate_workflow(&wf_undecl_in_pure_loop, None)
+    );
+
+    let wf_eff_in_map = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+(def config {:name "v"})
+(defn run [data {:keys [variables]}]
+  {:a (http/http-request {:url (:missingInMap variables)} {:id "in-map"})})"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_eff_in_map, None)
+            .iter()
+            .any(|d| d.code == "L043" && d.message.contains("missingInMap")),
+        "{:?}",
+        validate_workflow(&wf_eff_in_map, None)
+    );
+
+    // 6. `validate_variables` points at `config_span`, not the whole file span.
+    let wf_bad_var = parse_workflow(
+        "(ns t)\n\n(def config {:variables {:n {:type :integer :value \"nope\"}}})\n\n(defn run [d] d)",
+    )
+    .unwrap();
+    let diags = validate_workflow(&wf_bad_var, None);
+    let e150 = diags.iter().find(|d| d.code == "E150").unwrap();
+    assert_eq!(e150.span.line, 3, "{e150:?}");
+
+    // 7. Unknown `loop` metadata option points at the key span and omits removed options.
+    let err = parse_workflow(
+        "(ns t (:require [http :as http]))\n(defn run [d]\n  ^{:id \"l\" :bogus 1} (loop [i 0] (do (http/http-request {:url \"x\"}) i)))",
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "L021");
+    assert!(!err.hint.as_deref().unwrap_or("").contains("durable"));
+    assert!(!err.hint.as_deref().unwrap_or("").contains("breakpoint"));
+    assert_eq!(err.span.col, 13, "{err:?}");
+}

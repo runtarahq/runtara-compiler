@@ -1,0 +1,247 @@
+// Copyright (C) 2026 SyncMyOrders Sp. z o.o.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Compiled pure expressions: what the cases file does not say. References into the input,
+//! the reason of a refusal, IR the parser does not write, and what handle scopes release.
+
+mod common;
+
+use std::collections::BTreeMap;
+
+use common::{Ran, run_expression, runtime_bytes};
+use runtara_compiler::link::Runtime;
+use runtara_compiler::pure::{CompileError, compile};
+use runtara_lisp::pure_expr::{PureExprIr, PureExprOp};
+use runtara_lisp::{EvalContext, lower_pure_expr, parse_expr};
+use serde_json::{Value, json};
+use wasmtime::{Engine, Module};
+
+fn runtime() -> Runtime<'static> {
+    Runtime::parse(runtime_bytes()).expect("the runtime module parses")
+}
+
+fn ir(source: &str) -> PureExprIr {
+    let parsed = parse_expr(source).unwrap_or_else(|e| panic!("`{source}` does not parse: {e:?}"));
+    let ctx = EvalContext::workflow(json!({}), json!({}), json!({}));
+    lower_pure_expr(&parsed.node, &ctx).unwrap_or_else(|e| panic!("`{source}` is not pure: {e}"))
+}
+
+fn run_ir(expr: &PureExprIr, input: &Value) -> Ran {
+    let linked = compile(&runtime(), &[("main", expr)]).expect("compiles");
+    wasmparser::Validator::new()
+        .validate_all(&linked.bytes)
+        .unwrap_or_else(|e| panic!("the compiled module is not valid: {e}"));
+    let engine = Engine::default();
+    let module = Module::new(&engine, &linked.bytes).expect("wasmtime compiles the module");
+    run_expression(&engine, &module, "main", &input.to_string())
+}
+
+/// The result of `source` compiled and run against `input`, which holds `data`.
+fn compiled(source: &str, data: Value) -> Result<Value, String> {
+    run_ir(&ir(source), &json!({"data": data}))
+        .outcome
+        .map(|text| serde_json::from_str(&text).expect("the result is JSON"))
+}
+
+/// The compiled result of `source`, which must be a value.
+fn value(source: &str, data: Value) -> Value {
+    compiled(source, data).expect("the compiled expression gives a value")
+}
+
+#[test]
+fn a_reference_reads_a_path_into_the_input() {
+    let data = json!({"order": {"lines": [{"qty": 2, "price": 1.5}, {"qty": 1, "price": 4}]}});
+    assert_eq!(
+        value(
+            "(reduce + 0 (mapv (fn [l] (* (:qty l) (:price l))) (:lines (:order data))))",
+            data.clone()
+        ),
+        json!(7.0)
+    );
+    assert_eq!(value("(:missing data)", data.clone()), json!(null));
+    assert_eq!(value("(:x (:missing data) 5)", data), json!(5));
+
+    // A path of several names, and names the input does not have.
+    let input = json!({"steps": {"fetch": {"outputs": {"total": 12}}}, "data": 3});
+    let path = |path: &str| PureExprIr::Ref {
+        path: path.to_string(),
+    };
+    let read = |path_text: &str| run_ir(&path(path_text), &input).outcome;
+    assert_eq!(read("steps.fetch.outputs.total").unwrap(), "12");
+    assert_eq!(read("steps.fetch.outputs").unwrap(), r#"{"total":12}"#);
+    assert_eq!(read("steps.other.outputs.total").unwrap(), "null");
+    assert_eq!(read("data.total").unwrap(), "null");
+    assert_eq!(read("variables").unwrap(), "null");
+}
+
+#[test]
+fn a_refusal_gives_its_reason_and_no_result() {
+    assert_eq!(
+        compiled("(/ 1 0)", json!({})).unwrap_err(),
+        "division by zero"
+    );
+    let reason = compiled("(inc (:s data))", json!({"s": "x"})).unwrap_err();
+    assert!(reason.contains("inc"), "{reason}");
+    // Inside a loop, inside a call's arguments.
+    let reason = compiled("(str \"a\" (mapv (fn [x] (/ 10 x)) [1 2 0 5]))", json!({})).unwrap_err();
+    assert_eq!(reason, "division by zero");
+    let reason = compiled("(reduce (fn [a b] (str a b)) [])", json!({})).unwrap_err();
+    assert!(reason.contains("reduce"), "{reason}");
+    let reason = compiled("(let [[a b] 5] a)", json!({})).unwrap_err();
+    assert!(reason.contains("let"), "{reason}");
+    // A branch not taken refuses nothing.
+    assert_eq!(
+        compiled("(if true 1 (/ 1 0))", json!({})).unwrap(),
+        json!(1)
+    );
+}
+
+#[test]
+fn input_that_is_not_json_is_refused() {
+    let linked = compile(&runtime(), &[("main", &ir("1"))]).unwrap();
+    let engine = Engine::default();
+    let module = Module::new(&engine, &linked.bytes).unwrap();
+    let reason = run_expression(&engine, &module, "main", "{")
+        .outcome
+        .unwrap_err();
+    assert!(reason.starts_with("invalid JSON"), "{reason}");
+}
+
+#[test]
+fn a_map_key_that_is_a_number_is_written_as_its_text() {
+    // JSON has no key but a string.
+    assert_eq!(compiled("(assoc {} 1 2)", json!({})), Ok(json!({"1": 2})));
+}
+
+#[test]
+fn ir_the_parser_does_not_write_compiles_too() {
+    let lit = |value: Value| PureExprIr::Lit { value };
+    let input = json!({});
+    let run = |expr: &PureExprIr| run_ir(expr, &input).outcome.unwrap();
+
+    // A map with string keys, a literal that is a collection, an integer past a long.
+    let map = PureExprIr::Map {
+        entries: BTreeMap::from([
+            ("b".to_string(), lit(json!([1, 2.0, {"k": null}]))),
+            ("a".to_string(), lit(json!(18_446_744_073_709_551_615_u64))),
+        ]),
+    };
+    assert_eq!(
+        run(&map),
+        r#"{"a":18446744073709551615,"b":[1,2.0,{"k":null}]}"#
+    );
+    // A name nothing binds is nil.
+    let unbound = PureExprIr::Local {
+        name: "nobody".to_string(),
+    };
+    assert_eq!(run(&unbound), "null");
+    // A key lookup's default is used only when the key is not there: `nil` under the key
+    // is found.
+    let lookup = |target: Value| PureExprIr::GetKey {
+        key: "k".to_string(),
+        target: Box::new(lit(target)),
+        default: Some(Box::new(PureExprIr::Call {
+            op: PureExprOp::Add,
+            args: vec![lit(json!(1)), lit(json!(2))],
+        })),
+    };
+    assert_eq!(run(&lookup(json!({"k": null}))), "null");
+    assert_eq!(run(&lookup(json!({"j": 1}))), "3");
+    assert_eq!(run(&lookup(json!(null))), "3");
+}
+
+#[test]
+fn several_expressions_share_one_module() {
+    let (first, second) = (ir("(+ 1 2)"), ir("(str \"a\" (:n data))"));
+    let runtime = runtime();
+    let linked = compile(&runtime, &[("first", &first), ("second", &second)]).unwrap();
+    let engine = Engine::default();
+    let module = Module::new(&engine, &linked.bytes).unwrap();
+    let exports: Vec<&str> = module.exports().map(|e| e.name()).collect();
+    assert_eq!(exports, ["memory", "alloc", "first", "second"]);
+    assert_eq!(module.imports().count(), 0);
+    let input = r#"{"data": {"n": 7}}"#;
+    let run = |export: &str| {
+        run_expression(&engine, &module, export, input)
+            .outcome
+            .unwrap()
+    };
+    assert_eq!(run("first"), "3");
+    assert_eq!(run("second"), "\"a7\"");
+
+    // The same expressions give the same bytes.
+    let again = compile(&runtime, &[("first", &first), ("second", &second)]).unwrap();
+    assert_eq!(linked.bytes, again.bytes);
+    // A small program leaves much of the runtime out.
+    assert!(linked.kept_functions < linked.runtime_functions * 2 / 3);
+}
+
+#[test]
+fn a_name_is_used_once() {
+    let one = ir("1");
+    let runtime = runtime();
+    for names in [["a", "a"], ["alloc", "b"], ["memory", "b"]] {
+        let result = compile(&runtime, &[(names[0], &one), (names[1], &one)]);
+        assert!(matches!(result, Err(CompileError::Name(_))), "{names:?}");
+    }
+}
+
+#[test]
+fn a_loop_holds_one_iteration_s_values() {
+    // 4,000 iterations, each making 100 strings: 400,000 values in all. With a scope around
+    // each iteration the memory stays where a few iterations put it.
+    let source = "(reduce (fn [acc i] (+ acc (count (mapv (fn [x] (str x \"-\" i)) (range 100))))) \
+                  0 (range 4000))";
+    let small = run_ir(&ir("(count (range 4000))"), &json!({}));
+    let ran = run_ir(&ir(source), &json!({}));
+    assert_eq!(ran.outcome.unwrap(), "400000");
+    assert!(
+        ran.memory <= small.memory + 2 * 65_536,
+        "memory grew from {} to {} bytes",
+        small.memory,
+        ran.memory
+    );
+}
+
+#[test]
+fn a_value_carried_out_of_a_loop_outlives_its_scope() {
+    // What `some` and `reduce` give was made inside an iteration's scope, or outside the
+    // loop altogether; either way it is still there after.
+    assert_eq!(
+        value(
+            "(let [found (some (fn [x] (if (> x 2) {:hit x})) [1 2 3 4])] [found found])",
+            json!({})
+        ),
+        json!([{"hit": 3}, {"hit": 3}])
+    );
+    assert_eq!(
+        value(
+            "(let [big [1 2 3] kept (reduce (fn [acc x] (if (> x 1) big acc)) big [0 1 2 3])] \
+             [kept big (count big)])",
+            json!({})
+        ),
+        json!([[1, 2, 3], [1, 2, 3], 3])
+    );
+    assert_eq!(
+        value(
+            "(let [v [5 6]] [(reduce (fn [acc x] x) v) (filter (fn [x] (= x 6)) v) v])",
+            json!({})
+        ),
+        json!([6, [6], [5, 6]])
+    );
+    // Loops inside loops, and a collection form in a call's later argument.
+    assert_eq!(
+        value(
+            "(+ 1 (count (mapcat (fn [x] (mapv (fn [y] (* x y)) [1 2 3])) [1 2])) \
+             (reduce + (map-indexed (fn [i x] (* i x)) [5 6 7])))",
+            json!({})
+        ),
+        json!(27)
+    );
+    assert_eq!(
+        value(
+            "(group-by (fn [x] (:k x)) (sort-by (fn [x] (- (:v x))) (:items data)))",
+            json!({"items": [{"k": "a", "v": 1}, {"k": "b", "v": 2}, {"k": "a", "v": 3}]})
+        ),
+        json!({"a": [{"k": "a", "v": 3}, {"k": "a", "v": 1}], "b": [{"k": "b", "v": 2}]})
+    );
+}

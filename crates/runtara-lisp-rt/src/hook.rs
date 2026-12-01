@@ -1,0 +1,207 @@
+// Copyright (C) 2026 SyncMyOrders Sp. z o.o.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The hook: what a plug implements.
+//!
+//! A plug is Rust code built into a runtime module. Compiled code calls the hook around every
+//! effect site and every group; between "before effect" and "after effect" it calls the
+//! effect's import itself, unless "before effect" gave an outcome to use in its place. A plug
+//! never calls an import: it is built before any effect is declared.
+//!
+//! In one execution of a program, each of the two effect calls is made exactly once for a
+//! given site and path that a call reaches.
+//!
+//! A call that fails its required-input check does not reach the hook: neither call is made
+//! for it. The check reads only the call's inputs, so it gives the same on every run and
+//! there is nothing to record. A plug sees the failure as the outcome of the call's group.
+//!
+//! Not yet stable: the hook is fixed when the compiler's interface is.
+
+/// Where a call is in a program: which effect site or group, and on which pass through the
+/// loops and parallel bodies around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Place<'a> {
+    /// The site's or group's id: its entry in the program's site or group table.
+    pub id: u32,
+    /// The iteration of every enclosing loop and the body of every enclosing parallel form,
+    /// outermost first. Nothing else is in the path.
+    pub path: &'a [u32],
+}
+
+/// What an effect gave: a value or an error, as the bytes the host returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Value(Vec<u8>),
+    Error(Vec<u8>),
+}
+
+/// What "before effect" says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Before {
+    /// Call the import.
+    Run,
+    /// Do not call it: this is its outcome.
+    Use(Outcome),
+}
+
+/// What compiled code has for a site when it calls "after effect".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled<'a> {
+    /// The import, or the ticket table, answered.
+    Outcome(&'a Outcome),
+    /// The import answered "not yet", with what would wake the program.
+    NotYet { wake: &'a [u8] },
+}
+
+/// What "after effect" says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum After {
+    /// Carry on with this outcome.
+    Continue(Outcome),
+    /// Unwind to the entry point and return "suspended".
+    Suspend,
+}
+
+/// What a group gave: a language value in the runtime's exact encoding, or an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupOutcome {
+    Value(Vec<u8>),
+    Error(Vec<u8>),
+}
+
+/// What "group enter" says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupEnter {
+    /// Run the group's body.
+    Run,
+    /// Skip the body: this is its recorded outcome.
+    Skip(GroupOutcome),
+}
+
+/// The four calls compiled code makes to a plug.
+pub trait Hook {
+    /// At an effect site, before its import. `expiry` is the deadline the call is under, in
+    /// the clock effect's units, when it is under one; `arguments` are the encoded arguments.
+    fn before_effect(&mut self, site: Place<'_>, expiry: Option<i64>, arguments: &[u8]) -> Before;
+
+    /// After the import or the ticket table answered.
+    fn after_effect(&mut self, site: Place<'_>, settled: Settled<'_>) -> After;
+
+    /// Before a group's body.
+    fn group_enter(&mut self, group: Place<'_>) -> GroupEnter;
+
+    /// After a group's body, with its outcome.
+    fn group_exit(&mut self, group: Place<'_>, outcome: &GroupOutcome);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A plug that records outcomes under site and path, as a durable one would.
+    #[derive(Default)]
+    struct Recording {
+        effects: HashMap<(u32, Vec<u32>), Outcome>,
+        groups: HashMap<(u32, Vec<u32>), GroupOutcome>,
+        calls: Vec<String>,
+    }
+
+    fn key(place: Place<'_>) -> (u32, Vec<u32>) {
+        (place.id, place.path.to_vec())
+    }
+
+    impl Hook for Recording {
+        fn before_effect(&mut self, site: Place<'_>, _: Option<i64>, _: &[u8]) -> Before {
+            self.calls.push(format!("before {}", site.id));
+            match self.effects.get(&key(site)) {
+                Some(outcome) => Before::Use(outcome.clone()),
+                None => Before::Run,
+            }
+        }
+
+        fn after_effect(&mut self, site: Place<'_>, settled: Settled<'_>) -> After {
+            self.calls.push(format!("after {}", site.id));
+            match settled {
+                Settled::Outcome(outcome) => {
+                    self.effects.insert(key(site), outcome.clone());
+                    After::Continue(outcome.clone())
+                }
+                Settled::NotYet { .. } => After::Suspend,
+            }
+        }
+
+        fn group_enter(&mut self, group: Place<'_>) -> GroupEnter {
+            match self.groups.get(&key(group)) {
+                Some(outcome) => GroupEnter::Skip(outcome.clone()),
+                None => GroupEnter::Run,
+            }
+        }
+
+        fn group_exit(&mut self, group: Place<'_>, outcome: &GroupOutcome) {
+            self.groups.insert(key(group), outcome.clone());
+        }
+    }
+
+    /// What compiled code does at an effect site, given the import's answer.
+    fn effect_site(hook: &mut dyn Hook, site: Place<'_>, import: Option<Outcome>) -> After {
+        match hook.before_effect(site, None, b"{}") {
+            Before::Use(outcome) => hook.after_effect(site, Settled::Outcome(&outcome)),
+            Before::Run => match import {
+                Some(outcome) => hook.after_effect(site, Settled::Outcome(&outcome)),
+                None => hook.after_effect(site, Settled::NotYet { wake: b"signal" }),
+            },
+        }
+    }
+
+    #[test]
+    fn a_recorded_outcome_is_used_in_place_of_the_call() {
+        let mut plug = Recording::default();
+        let site = Place {
+            id: 3,
+            path: &[0, 2],
+        };
+        let first = effect_site(&mut plug, site, Some(Outcome::Value(b"1".to_vec())));
+        assert_eq!(first, After::Continue(Outcome::Value(b"1".to_vec())));
+        // On replay the import would answer differently; the record wins.
+        let replay = effect_site(&mut plug, site, Some(Outcome::Value(b"2".to_vec())));
+        assert_eq!(replay, After::Continue(Outcome::Value(b"1".to_vec())));
+        assert_eq!(plug.calls, ["before 3", "after 3", "before 3", "after 3"]);
+    }
+
+    #[test]
+    fn the_path_tells_one_pass_through_a_site_from_another() {
+        let mut plug = Recording::default();
+        let first = Place { id: 3, path: &[0] };
+        let second = Place { id: 3, path: &[1] };
+        effect_site(&mut plug, first, Some(Outcome::Error(b"boom".to_vec())));
+        assert_eq!(
+            effect_site(&mut plug, second, Some(Outcome::Value(b"ok".to_vec()))),
+            After::Continue(Outcome::Value(b"ok".to_vec()))
+        );
+        // An error is recorded like a value, so a failed call is not repeated.
+        assert_eq!(
+            effect_site(&mut plug, first, Some(Outcome::Value(b"ok".to_vec()))),
+            After::Continue(Outcome::Error(b"boom".to_vec()))
+        );
+    }
+
+    #[test]
+    fn not_yet_suspends_and_records_nothing() {
+        let mut plug = Recording::default();
+        let site = Place { id: 1, path: &[] };
+        assert_eq!(effect_site(&mut plug, site, None), After::Suspend);
+        assert!(plug.effects.is_empty());
+    }
+
+    #[test]
+    fn a_finished_group_is_skipped() {
+        let mut plug = Recording::default();
+        let group = Place { id: 9, path: &[] };
+        assert_eq!(plug.group_enter(group), GroupEnter::Run);
+        plug.group_exit(group, &GroupOutcome::Value(b"[1,2]".to_vec()));
+        assert_eq!(
+            plug.group_enter(group),
+            GroupEnter::Skip(GroupOutcome::Value(b"[1,2]".to_vec()))
+        );
+    }
+}

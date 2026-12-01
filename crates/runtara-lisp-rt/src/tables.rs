@@ -1,0 +1,241 @@
+// Copyright (C) 2026 SyncMyOrders Sp. z o.o.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The site and group tables: what is known about each effect site and each group before a
+//! program runs.
+//!
+//! A plug is built before any program exists, so it cannot hold a program's ids. The compiler
+//! writes the tables into the program as JSON, the program hands them to the runtime when it
+//! starts, and a plug reads an entry by the id its hook was called with ([`site`],
+//! [`group`]).
+//!
+//! The tables also hold what the embedder had the program carry to its own runtime module
+//! ([`carried`]): a text the compiler was given and does not read.
+
+use std::cell::RefCell;
+
+use serde_json::Value;
+
+/// An input an effect's declaration requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredInput {
+    pub name: String,
+    /// The declared type's name, or `any`.
+    pub data_type: String,
+}
+
+/// What is known of an effect site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    /// The effect called, `namespace/member`.
+    pub effect: String,
+    /// The innermost group the site is in.
+    pub group: Option<u32>,
+    /// The inputs the call must give, checked just before the call.
+    pub required: Vec<RequiredInput>,
+}
+
+/// What is known of a group: the step it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub step_id: String,
+    /// The form the step was written as: `Agent`, `Delay`, and so on.
+    pub kind: String,
+    pub name: Option<String>,
+    /// For each entry of the group's path, outermost first, the group around the loop,
+    /// the mapping form or the parallel bodies that count it: the step whose pass the
+    /// entry numbers. `None` where no group is around that form.
+    pub path: Vec<Option<u32>>,
+    /// The group this one is directly inside: the step whose recorded outcome stands for
+    /// this one's as well. `None` for a group no other is around.
+    pub parent: Option<u32>,
+}
+
+/// A program's tables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tables {
+    pub sites: Vec<Site>,
+    pub groups: Vec<Group>,
+    /// What the embedder had the program carry to its runtime module: a text of the
+    /// embedder's own, which nothing here reads. `None` where it gave none.
+    pub carried: Option<String>,
+}
+
+impl Tables {
+    /// The JSON the compiler writes: `{"sites": [...], "groups": [...]}`, and `"carried"`
+    /// where the embedder gave a text to carry.
+    pub fn to_json(&self) -> Value {
+        let sites: Vec<Value> = self
+            .sites
+            .iter()
+            .map(|site| {
+                let required: Vec<Value> = site
+                    .required
+                    .iter()
+                    .map(|r| serde_json::json!({"name": r.name, "type": r.data_type}))
+                    .collect();
+                serde_json::json!({"effect": site.effect, "group": site.group, "required": required})
+            })
+            .collect();
+        let groups: Vec<Value> = self
+            .groups
+            .iter()
+            .map(|g| {
+                serde_json::json!({
+                    "stepId": g.step_id,
+                    "kind": g.kind,
+                    "name": g.name,
+                    "path": g.path,
+                    "parent": g.parent,
+                })
+            })
+            .collect();
+        let mut tables = serde_json::json!({"sites": sites, "groups": groups});
+        if let Some(carried) = &self.carried {
+            tables["carried"] = Value::String(carried.clone());
+        }
+        tables
+    }
+
+    /// Read the tables back from [`Tables::to_json`]'s text.
+    pub fn parse(json: &[u8]) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_slice(json).map_err(|e| format!("invalid tables: {e}"))?;
+        let text = |v: &Value, key: &str| -> Result<String, String> {
+            v.get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| format!("invalid tables: no `{key}`"))
+        };
+        let list = |key: &str| -> Result<&Vec<Value>, String> {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("invalid tables: no `{key}`"))
+        };
+        let mut tables = Self::default();
+        for site in list("sites")? {
+            let mut required = Vec::new();
+            for r in site
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                required.push(RequiredInput {
+                    name: text(r, "name")?,
+                    data_type: text(r, "type")?,
+                });
+            }
+            tables.sites.push(Site {
+                effect: text(site, "effect")?,
+                group: site.get("group").and_then(Value::as_u64).map(|g| g as u32),
+                required,
+            });
+        }
+        for group in list("groups")? {
+            tables.groups.push(Group {
+                step_id: text(group, "stepId")?,
+                kind: text(group, "kind")?,
+                name: group
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                // Tables written before a group had this have none: no entry is known.
+                path: group
+                    .get("path")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|owner| owner.as_u64().map(|g| g as u32))
+                    .collect(),
+                // And tables written before a group had this say of no group around it.
+                parent: group
+                    .get("parent")
+                    .and_then(Value::as_u64)
+                    .map(|g| g as u32),
+            });
+        }
+        // Tables written before a program could carry anything carry nothing.
+        tables.carried = value
+            .get("carried")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(tables)
+    }
+}
+
+thread_local! {
+    static TABLES: RefCell<Tables> = RefCell::new(Tables::default());
+}
+
+/// Make `tables` the running program's.
+pub fn set(tables: Tables) {
+    TABLES.with(|slot| *slot.borrow_mut() = tables);
+}
+
+/// The entry of an effect site.
+pub fn site(id: u32) -> Option<Site> {
+    TABLES.with(|slot| slot.borrow().sites.get(id as usize).cloned())
+}
+
+/// The entry of a group.
+pub fn group(id: u32) -> Option<Group> {
+    TABLES.with(|slot| slot.borrow().groups.get(id as usize).cloned())
+}
+
+/// What the embedder had the running program carry, once the program has handed over its
+/// tables: before that, and where the embedder gave nothing, `None`.
+pub fn carried() -> Option<String> {
+    TABLES.with(|slot| slot.borrow().carried.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_read_back_as_written() {
+        let tables = Tables {
+            sites: vec![
+                Site {
+                    effect: "store/get-order".to_string(),
+                    group: Some(0),
+                    required: vec![RequiredInput {
+                        name: "id".to_string(),
+                        data_type: "string".to_string(),
+                    }],
+                },
+                Site {
+                    effect: "clock/now".to_string(),
+                    group: None,
+                    required: Vec::new(),
+                },
+            ],
+            groups: vec![Group {
+                step_id: "order".to_string(),
+                kind: "Agent".to_string(),
+                name: None,
+                path: vec![Some(0), None],
+                parent: Some(3),
+            }],
+            carried: Some("report-steps".to_string()),
+        };
+        let text = tables.to_json().to_string();
+        assert_eq!(Tables::parse(text.as_bytes()).unwrap(), tables);
+        assert!(Tables::parse(b"{}").is_err());
+
+        set(tables.clone());
+        assert_eq!(site(0), Some(tables.sites[0].clone()));
+        assert_eq!(group(0), Some(tables.groups[0].clone()));
+        assert_eq!(site(2), None);
+        assert_eq!(carried().as_deref(), Some("report-steps"));
+    }
+
+    #[test]
+    fn tables_that_carry_nothing_say_nothing_of_it() {
+        let tables = Tables::default();
+        let json = tables.to_json();
+        assert!(json.get("carried").is_none());
+        assert_eq!(Tables::parse(json.to_string().as_bytes()).unwrap(), tables);
+    }
+}

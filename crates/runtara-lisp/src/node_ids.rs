@@ -1,0 +1,698 @@
+// Copyright (C) 2025 SyncMyOrders Sp. z o.o.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Construct ids: the name of each construct of a workflow, as a canvas and the analyses
+//! refer to it.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::ast::*;
+use crate::span::{Span, Spanned};
+
+/// The id of every construct in a workflow that a canvas shows as a node: each step, each
+/// branching form, each pure `let` binding. Ids are assigned in source order and are the same
+/// on every build of the same tree.
+///
+/// The maps are keyed by address, so a map is valid only while the tree it was built from is
+/// neither moved nor changed.
+pub struct NodeIdMap {
+    pub let_binding_ids: HashMap<*const LetBinding, String>,
+    pub expr_node_ids: HashMap<*const Expr, String>,
+    pub pure_binding_ids: BTreeSet<String>,
+    pub pure_binding_order: Vec<String>,
+    /// Where each construct is in the source, by id.
+    spans: HashMap<String, Span>,
+    /// The ids that are steps': a call's, a mapping form's, a loop's.
+    steps: HashSet<String>,
+    used_ids: HashSet<String>,
+    synthetic_counter: usize,
+    /// How many `fail`s have been named. They are counted apart, so naming them moves no
+    /// other construct's number.
+    fail_counter: usize,
+}
+
+impl NodeIdMap {
+    pub fn build(wf: &LispWorkflow) -> Self {
+        let mut map = Self {
+            let_binding_ids: HashMap::new(),
+            expr_node_ids: HashMap::new(),
+            pure_binding_ids: BTreeSet::new(),
+            pure_binding_order: Vec::new(),
+            spans: HashMap::new(),
+            steps: HashSet::new(),
+            used_ids: HashSet::from(["start".to_string(), "finish".to_string()]),
+            synthetic_counter: 0,
+            fail_counter: 0,
+        };
+        let mut later = Vec::new();
+        map.visit(&wf.body, None, &mut later);
+        // What the values hold, in the order met; a value inside one is met in its turn.
+        let mut next = 0;
+        while next < later.len() {
+            let held = later[next];
+            next += 1;
+            map.visit(held, None, &mut later);
+        }
+        // The two ids every workflow has: its parameters, and the pure expression it ends in.
+        map.spans.insert("start".to_string(), wf.run_params.span);
+        if let Some(span) = output_span(&wf.body) {
+            map.spans.insert("finish".to_string(), span);
+        }
+        map
+    }
+
+    /// Where the construct with this id is in the source.
+    pub fn span(&self, id: &str) -> Option<Span> {
+        self.spans.get(id).copied()
+    }
+
+    pub fn alloc_id(&mut self, preferred: Option<&str>, prefix: &str) -> String {
+        if let Some(name) = preferred.filter(|n| !n.is_empty() && *n != "_") {
+            if self.used_ids.insert(name.to_string()) {
+                return name.to_string();
+            }
+            let mut n = 2usize;
+            loop {
+                let cand = format!("{name}:{n}");
+                if self.used_ids.insert(cand.clone()) {
+                    return cand;
+                }
+                n += 1;
+            }
+        }
+        loop {
+            self.synthetic_counter += 1;
+            let cand = format!("{prefix}:{}", self.synthetic_counter);
+            if self.used_ids.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    }
+
+    /// Name the constructs of `spanned`. A value that is no construct itself (a literal, a
+    /// function's arguments) may still hold steps: it is put in `later`, to be named once
+    /// every construct outside such values has its number.
+    fn visit<'a>(
+        &mut self,
+        spanned: &'a Spanned<Expr>,
+        binding_name: Option<&str>,
+        later: &mut Vec<&'a Spanned<Expr>>,
+    ) {
+        let expr = &spanned.node;
+        match expr {
+            Expr::Let { bindings, body } => {
+                // A `let` that is only a futures group is named as the group.
+                let group_name = if is_futures_let(expr) {
+                    binding_name
+                } else {
+                    None
+                };
+                for b in bindings {
+                    let b_name = b.pattern.step_name().or(group_name);
+                    if b.value.node.is_effectful() {
+                        self.visit(&b.value, b_name, later);
+                    } else {
+                        let id = self.alloc_id(b_name, "bind");
+                        self.let_binding_ids
+                            .insert(b as *const LetBinding, id.clone());
+                        self.spans.insert(id.clone(), b.span());
+                        self.pure_binding_ids.insert(id.clone());
+                        self.pure_binding_order.push(id);
+                        self.visit_fails(&b.value);
+                    }
+                    for def in b.pattern.default_exprs() {
+                        if def.node.is_effectful() {
+                            later.push(def);
+                        } else {
+                            self.visit_fails(def);
+                        }
+                    }
+                }
+                self.visit(body, binding_name, later);
+            }
+            Expr::Do(exprs) => {
+                for (i, e) in exprs.iter().enumerate() {
+                    let is_last = i + 1 == exprs.len();
+                    self.visit(e, if is_last { binding_name } else { None }, later);
+                }
+            }
+            Expr::Recur(args) => {
+                for a in args {
+                    self.visit(a, None, later);
+                }
+            }
+            Expr::Parallel { branches } => {
+                let id = self.alloc_id(binding_name, "parallel");
+                self.spans.insert(id.clone(), spanned.span);
+                self.expr_node_ids.insert(expr as *const Expr, id);
+                for br in branches {
+                    self.visit(&br.value, Some(&br.name.node), later);
+                }
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let id = self.alloc_id(binding_name, "if");
+                self.spans.insert(id.clone(), spanned.span);
+                self.expr_node_ids.insert(expr as *const Expr, id);
+                if cond.node.is_effectful() {
+                    later.push(cond);
+                } else {
+                    self.visit_fails(cond);
+                }
+                self.visit(then_branch, None, later);
+                if let Some(el) = else_branch {
+                    self.visit(el, None, later);
+                }
+            }
+            Expr::Case {
+                scrutinee,
+                arms,
+                else_branch,
+            } => {
+                let id = self.alloc_id(binding_name, "case");
+                self.spans.insert(id.clone(), spanned.span);
+                self.expr_node_ids.insert(expr as *const Expr, id);
+                if scrutinee.node.is_effectful() {
+                    later.push(scrutinee);
+                } else {
+                    self.visit_fails(scrutinee);
+                }
+                for (_, arm) in arms {
+                    self.visit(arm, None, later);
+                }
+                if let Some(el) = else_branch {
+                    self.visit(el, None, later);
+                }
+            }
+            Expr::Cond { arms, else_branch } => {
+                let id = self.alloc_id(binding_name, "cond");
+                self.spans.insert(id.clone(), spanned.span);
+                self.expr_node_ids.insert(expr as *const Expr, id);
+                for (test, arm) in arms {
+                    if test.node.is_effectful() {
+                        later.push(test);
+                    } else {
+                        self.visit_fails(test);
+                    }
+                    self.visit(arm, None, later);
+                }
+                if let Some(el) = else_branch {
+                    self.visit(el, None, later);
+                }
+            }
+            Expr::Try {
+                body,
+                catch_arms,
+                else_branch,
+                ..
+            } => {
+                let id = self.alloc_id(binding_name, "try");
+                self.spans.insert(id.clone(), spanned.span);
+                self.expr_node_ids.insert(expr as *const Expr, id);
+                self.visit(body, None, later);
+                for (cond, h) in catch_arms {
+                    if cond.node.is_effectful() {
+                        later.push(cond);
+                    } else {
+                        self.visit_fails(cond);
+                    }
+                    self.visit(h, None, later);
+                }
+                if let Some(el) = else_branch {
+                    self.visit(el, None, later);
+                }
+            }
+            // A function given to a call: the steps in its body are steps like any others.
+            Expr::Fn { body, .. } => self.visit(body, None, later),
+            step if step.is_effect_step() => {
+                let id = self.alloc_id(step.explicit_id().or(binding_name), step_prefix(step));
+                self.spans.insert(id.clone(), spanned.span);
+                self.steps.insert(id.clone());
+                self.expr_node_ids.insert(expr as *const Expr, id);
+                match step {
+                    Expr::Split(s) => {
+                        if s.collection.node.is_effectful() {
+                            later.push(&s.collection);
+                        } else {
+                            self.visit_fails(&s.collection);
+                        }
+                        if let Some(t) = &s.timeout_ms {
+                            if t.node.is_effectful() {
+                                later.push(t);
+                            } else {
+                                self.visit_fails(t);
+                            }
+                        }
+                        self.visit(&s.body, None, later);
+                    }
+                    Expr::Loop(l) => {
+                        for b in &l.bindings {
+                            self.visit(&b.value, None, later);
+                            for def in b.pattern.default_exprs() {
+                                if def.node.is_effectful() {
+                                    later.push(def);
+                                } else {
+                                    self.visit_fails(def);
+                                }
+                            }
+                        }
+                        if let Some(t) = &l.timeout_ms {
+                            if t.node.is_effectful() {
+                                later.push(t);
+                            } else {
+                                self.visit_fails(t);
+                            }
+                        }
+                        self.visit(&l.body, None, later);
+                    }
+                    // A step in a call's arguments or options is a step of its own.
+                    Expr::Call(call) => {
+                        for arg in &call.args {
+                            self.visit(arg, None, later);
+                        }
+                        for (_, value) in &call.options {
+                            self.visit(value, None, later);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A place the workflow ends itself. It is a function, and nothing records it,
+            // but a canvas shows it and must be able to say which one it means.
+            Expr::PureCall {
+                op: PureOp::Fail,
+                args,
+            } => {
+                self.record_fail(spanned);
+                for arg in args {
+                    if arg.node.is_effectful() {
+                        later.push(arg);
+                    } else {
+                        self.visit_fails(arg);
+                    }
+                }
+            }
+            // A value built from others. A step among them is a step of the workflow, named
+            // after the constructs that stand on their own, so that none of those is
+            // renumbered by what a value happens to hold.
+            Expr::Vector(items) | Expr::Set(items) => later.extend(items),
+            Expr::Map(entries) => later.extend(entries.iter().map(|(_, value)| value)),
+            Expr::PureCall { args, .. } | Expr::HelperCall { args, .. } => later.extend(args),
+            Expr::KeywordLookup {
+                target, default, ..
+            } => {
+                later.push(target);
+                later.extend(default.as_deref());
+            }
+            Expr::Coll {
+                init,
+                collection,
+                body,
+                ..
+            } => {
+                for sub in init
+                    .as_deref()
+                    .into_iter()
+                    .chain([collection.as_ref(), body.as_ref()])
+                {
+                    if sub.node.is_effectful() {
+                        later.push(sub);
+                    } else {
+                        self.visit_fails(sub);
+                    }
+                }
+            }
+            Expr::Loop(_) => self.visit_fails(spanned),
+            _ => {}
+        }
+    }
+
+    fn record_fail(&mut self, spanned: &Spanned<Expr>) {
+        if self
+            .expr_node_ids
+            .contains_key(&(&spanned.node as *const Expr))
+        {
+            return;
+        }
+        let id = loop {
+            self.fail_counter += 1;
+            let candidate = format!("fail:{}", self.fail_counter);
+            if self.used_ids.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        self.spans.insert(id.clone(), spanned.span);
+        self.expr_node_ids.insert(&spanned.node as *const Expr, id);
+    }
+
+    /// Record any `fail` calls inside pure expressions without allocating construct ids for
+    /// pure branching or binding forms inside them.
+    fn visit_fails(&mut self, spanned: &Spanned<Expr>) {
+        match &spanned.node {
+            Expr::PureCall {
+                op: PureOp::Fail,
+                args,
+            } => {
+                self.record_fail(spanned);
+                for a in args {
+                    self.visit_fails(a);
+                }
+            }
+            Expr::Vector(items) | Expr::Set(items) | Expr::Do(items) | Expr::Recur(items) => {
+                for item in items {
+                    self.visit_fails(item);
+                }
+            }
+            Expr::Map(entries) => {
+                for (_, v) in entries {
+                    self.visit_fails(v);
+                }
+            }
+            Expr::KeywordLookup {
+                target, default, ..
+            } => {
+                self.visit_fails(target);
+                if let Some(d) = default {
+                    self.visit_fails(d);
+                }
+            }
+            Expr::PureCall { args, .. } | Expr::HelperCall { args, .. } => {
+                for a in args {
+                    self.visit_fails(a);
+                }
+            }
+            Expr::Coll {
+                init,
+                collection,
+                body,
+                ..
+            } => {
+                if let Some(i) = init {
+                    self.visit_fails(i);
+                }
+                self.visit_fails(collection);
+                self.visit_fails(body);
+            }
+            Expr::Let { bindings, body } => {
+                for b in bindings {
+                    self.visit_fails(&b.value);
+                    for def in b.pattern.default_exprs() {
+                        self.visit_fails(def);
+                    }
+                }
+                self.visit_fails(body);
+            }
+            Expr::Loop(l) => {
+                for b in &l.bindings {
+                    self.visit_fails(&b.value);
+                    for def in b.pattern.default_exprs() {
+                        self.visit_fails(def);
+                    }
+                }
+                if let Some(t) = &l.timeout_ms {
+                    self.visit_fails(t);
+                }
+                self.visit_fails(&l.body);
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit_fails(cond);
+                self.visit_fails(then_branch);
+                if let Some(el) = else_branch {
+                    self.visit_fails(el);
+                }
+            }
+            Expr::Case {
+                scrutinee,
+                arms,
+                else_branch,
+            } => {
+                self.visit_fails(scrutinee);
+                for (_, arm) in arms {
+                    self.visit_fails(arm);
+                }
+                if let Some(el) = else_branch {
+                    self.visit_fails(el);
+                }
+            }
+            Expr::Cond { arms, else_branch } => {
+                for (test, arm) in arms {
+                    self.visit_fails(test);
+                    self.visit_fails(arm);
+                }
+                if let Some(el) = else_branch {
+                    self.visit_fails(el);
+                }
+            }
+            Expr::Try {
+                body,
+                catch_arms,
+                else_branch,
+                ..
+            } => {
+                self.visit_fails(body);
+                for (cond, h) in catch_arms {
+                    self.visit_fails(cond);
+                    self.visit_fails(h);
+                }
+                if let Some(el) = else_branch {
+                    self.visit_fails(el);
+                }
+            }
+            Expr::Fn { body, .. } => self.visit_fails(body),
+            _ => {}
+        }
+    }
+}
+
+/// The id of every step of a workflow (a call, a mapping form, a loop), by where the form
+/// is in the source: the start and the end of its span. The ids are [`NodeIdMap`]'s, so a
+/// compiled program names a step as a canvas and the analyses do. A branching form, a `try`
+/// and a `fail` have ids too, and are no steps: none is here, so no step is given one.
+pub fn step_ids(wf: &LispWorkflow) -> std::collections::BTreeMap<(usize, usize), String> {
+    let map = NodeIdMap::build(wf);
+    map.expr_node_ids
+        .values()
+        .filter(|id| map.steps.contains(*id))
+        .filter_map(|id| {
+            map.span(id)
+                .map(|span| ((span.start, span.end), id.clone()))
+        })
+        .collect()
+}
+
+/// Where the pure expression a workflow ends in is, when it ends in one: its output.
+pub fn output_span(expr: &Spanned<Expr>) -> Option<Span> {
+    match &expr.node {
+        Expr::Let { body, .. } => output_span(body),
+        Expr::Do(xs) => xs.last().and_then(output_span),
+        other if !other.is_effectful() => Some(expr.span),
+        _ => None,
+    }
+}
+
+/// The prefix of the id given to a step with no name: its kind.
+pub fn step_prefix(expr: &Expr) -> &'static str {
+    match expr {
+        Expr::Call(_) => "Call",
+        Expr::Split(_) => "Split",
+        Expr::Loop(_) => "While",
+        _ => "Expr",
+    }
+}
+
+/// Whether `e` is the `let` that futures are written as: one futures group, and the map of
+/// its results.
+pub fn is_futures_let(e: &Expr) -> bool {
+    let Expr::Let { bindings, body } = e else {
+        return false;
+    };
+    let [group] = bindings.as_slice() else {
+        return false;
+    };
+    let (Expr::Parallel { branches }, Expr::Map(entries)) = (&group.value.node, &body.node) else {
+        return false;
+    };
+    group
+        .pattern
+        .single_name()
+        .is_some_and(|n| n.starts_with(crate::parse::FUTURES_PREFIX))
+        && entries.len() == branches.len()
+        && entries.iter().zip(branches).all(|((k, v), b)| {
+            matches!(&k.node, MapKey::Keyword(k) if *k == b.name.node)
+                && matches!(&v.node, Expr::PureCall { op: PureOp::Deref, args }
+                    if matches!(args.as_slice(), [a] if matches!(&a.node, Expr::KeywordLookup { key, .. } if *key == b.name.node)))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse_workflow;
+
+    const SRC: &str = r#"(ns t (:require [runtara.core :as wf] [store :as store]))
+(defn run [data]
+  (let [order (store/get-order {:id (:id data)})
+        total (+ 1 (:total order))
+        again (store/get-order {:id 2} {:id "order"})]
+    (if (> total 10)
+      (wf/log :info "big")
+      (store/reserve {:sku "a"}))))"#;
+
+    fn text(span: Span) -> &'static str {
+        &SRC[span.start..span.end]
+    }
+
+    #[test]
+    fn ids_come_from_names_and_explicit_ids_and_are_unique() {
+        let wf = parse_workflow(SRC).unwrap();
+        let ids = NodeIdMap::build(&wf);
+        let mut steps: Vec<&str> = ids.expr_node_ids.values().map(String::as_str).collect();
+        steps.sort_unstable();
+        // The second step asks for the id `order`, which the first already has. Constructs with
+        // no name are numbered in source order, whatever their kind.
+        assert_eq!(steps, ["Call:2", "Call:3", "if:1", "order", "order:2"]);
+        assert_eq!(ids.pure_binding_order, ["total"]);
+        assert!(ids.pure_binding_ids.contains("total"));
+    }
+
+    #[test]
+    fn only_steps_are_among_the_step_ids() {
+        let wf = parse_workflow(SRC).unwrap();
+        let mut steps: Vec<String> = step_ids(&wf).into_values().collect();
+        steps.sort_unstable();
+        // The `if` has an id, and is no step.
+        assert_eq!(steps, ["Call:2", "Call:3", "order", "order:2"]);
+    }
+
+    #[test]
+    fn a_fail_has_an_id_and_moves_no_other_construct_s_number() {
+        let with = parse_workflow(
+            r#"(ns demo (:require [runtara.core :as wf]))
+(defn run [data]
+  (if (:bad data)
+    (fail {:code "BAD"})
+    (if (:worse data) (fail {:code "WORSE"}) (wf/log :info "fine"))))"#,
+        )
+        .unwrap();
+        let ids = NodeIdMap::build(&with);
+        let mut all: Vec<&str> = ids.expr_node_ids.values().map(String::as_str).collect();
+        all.sort_unstable();
+        // The call is the third construct with or without the two `fail`s before it.
+        assert_eq!(all, ["Call:3", "fail:1", "fail:2", "if:1", "if:2"]);
+        let span = ids.span("fail:2").unwrap();
+        assert_eq!(span.end - span.start, r#"(fail {:code "WORSE"})"#.len());
+    }
+
+    #[test]
+    fn a_step_inside_a_value_is_named_after_the_constructs_that_stand_alone() {
+        let wf = parse_workflow(
+            r#"(ns demo (:require [runtara.core :as wf] [store :as store]))
+(defn run [data]
+  (let [made {:id (wf/random-uuid) :parts [(store/get-order {:id 1})]}]
+    (store/reserve {:sku (:id made)})))"#,
+        )
+        .unwrap();
+        let ids = NodeIdMap::build(&wf);
+        let mut steps: Vec<String> = step_ids(&wf).into_values().collect();
+        steps.sort_unstable();
+        // The call that stands alone keeps the number it had before values were looked
+        // into; the two inside the map come after it, in the order written.
+        assert_eq!(steps, ["Call:1", "Call:2", "Call:3"]);
+        let at = |id: &str| {
+            let span = ids.span(id).unwrap();
+            (span.line, span.col)
+        };
+        assert_eq!(at("Call:1").0, 4);
+        assert_eq!(at("Call:2").0, 3);
+        assert_eq!(at("Call:3").0, 3);
+        assert!(at("Call:2").1 < at("Call:3").1);
+    }
+
+    #[test]
+    fn building_twice_gives_the_same_ids() {
+        let wf = parse_workflow(SRC).unwrap();
+        let ids = |m: NodeIdMap| {
+            let mut all: Vec<String> = m.expr_node_ids.into_values().collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(ids(NodeIdMap::build(&wf)), ids(NodeIdMap::build(&wf)));
+    }
+
+    #[test]
+    fn each_id_knows_where_its_construct_is() {
+        let wf = parse_workflow(SRC).unwrap();
+        let ids = NodeIdMap::build(&wf);
+        assert_eq!(
+            text(ids.span("order").unwrap()),
+            "(store/get-order {:id (:id data)})"
+        );
+        assert!(text(ids.span("if:1").unwrap()).starts_with("(if (> total 10)"));
+        assert_eq!(text(ids.span("Call:2").unwrap()), "(wf/log :info \"big\")");
+        assert!(ids.span("total").is_some());
+        assert_eq!(ids.span("missing"), None);
+        // The workflow's own two ids: its parameters, and its output when it ends in a pure
+        // expression. This one ends in a step.
+        assert_eq!(text(ids.span("start").unwrap()), "[data]");
+        assert_eq!(ids.span("finish"), None);
+        let pure_end = parse_workflow("(ns t) (defn run [data] {:id (:id data)})").unwrap();
+        let span = NodeIdMap::build(&pure_end).span("finish").unwrap();
+        assert_eq!((span.start, span.end), (24, 40));
+    }
+
+    #[test]
+    fn a_futures_let_is_recognised() {
+        let src = r#"(ns t (:require [runtara.core :as wf] [store :as store]))
+(defn run [data]
+  (let [a (future (store/get-order {:id 1}))
+        b (future (store/get-order {:id 2}))]
+    {:a @a :b @b}))"#;
+        let wf = parse_workflow(src).unwrap();
+        fn find(e: &Expr) -> bool {
+            match e {
+                Expr::Let { bindings, body } => {
+                    is_futures_let(e)
+                        || bindings.iter().any(|b| find(&b.value.node))
+                        || find(&body.node)
+                }
+                _ => false,
+            }
+        }
+        assert!(find(&wf.body.node), "{:#?}", wf.body.node);
+        let plain = parse_workflow(SRC).unwrap();
+        assert!(!find(&plain.body.node));
+    }
+
+    #[test]
+    fn pure_loop_and_default_fails_and_effectful_split_collections_get_ids() {
+        let wf = parse_workflow(
+            r#"(ns t (:require [store :as store]))
+(defn run [data]
+  (let [{:keys [x] :or {x (fail "missing")}} data
+        y (loop [i 0] (if (= i 0) (fail "zero") i))]
+    (mapv (fn [item] (store/reserve {:sku item})) (store/get-order {:id x}))))"#,
+        )
+        .unwrap();
+        let ids = NodeIdMap::build(&wf);
+        let mut expr_ids: Vec<&str> = ids.expr_node_ids.values().map(String::as_str).collect();
+        expr_ids.sort_unstable();
+        assert!(expr_ids.contains(&"fail:1"), "{expr_ids:?}");
+        assert!(expr_ids.contains(&"fail:2"), "{expr_ids:?}");
+        assert!(
+            !expr_ids.iter().any(|id| id.starts_with("if:")),
+            "pure loop `if` must not allocate a canvas `if` id: {expr_ids:?}"
+        );
+        let steps: Vec<String> = step_ids(&wf).into_values().collect();
+        assert_eq!(
+            steps.len(),
+            3,
+            "split, body call, and collection call: {steps:?}"
+        );
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "runtara-plug-durable"
+description = "The durable plug: effect outcomes recorded in a store and replayed from it"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+runtara-lisp-rt = { path = "../runtara-lisp-rt" }

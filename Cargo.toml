@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+# Matches the channel pinned in rust-toolchain.toml.
+rust-version = "1.99"
+version = "0.0.0"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/runtarahq/runtara-compiler"
+
+# A wasm runtime module is linked into every compiled program, so it is built
+# for size:
+#   cargo build -p runtara-rt-plain --target wasm32-unknown-unknown --profile wasm-release
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

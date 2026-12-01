@@ -1,0 +1,21 @@
+[package]
+name = "runtara-lisp-rt"
+description = "Runtara Lisp runtime: values, operators, JSON, handle scopes and the hook"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+# Values: exact big integers.
+num-bigint = "0.4"
+num-traits = "0.2"
+num-integer = "0.1"
+# `math/pow` in portable Rust: the platform's own differs between a host and
+# wasm in the last digit, and a program must give the same result on both.
+libm = "0.2"
+# `runtara.time`: the bundled time-zone data only, never the host's, so every
+# build agrees.
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }

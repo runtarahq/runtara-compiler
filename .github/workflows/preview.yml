@@ -1,0 +1,41 @@
+name: Preview
+
+# A pre-release for each `preview-*` tag, with the two runtime modules this
+# repository builds attached. An embedder pins the tag's revision for the
+# crates and takes a runtime module from the release, or builds its own.
+on:
+  push:
+    tags:
+      - 'preview-*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+      # The same commands a tagged revision must pass on a branch.
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build the runtime modules
+        run: >
+          cargo build --locked -p runtara-rt-plain -p runtara-rt-durable
+          --target wasm32-unknown-unknown --profile wasm-release
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: >
+          gh release create "$TAG" --prerelease --title "$TAG"
+          --notes "Unstable preview. See docs/embedding.md at this tag."
+          target/wasm32-unknown-unknown/wasm-release/runtara_rt_plain.wasm
+          target/wasm32-unknown-unknown/wasm-release/runtara_rt_durable.wasm

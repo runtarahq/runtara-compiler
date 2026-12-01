@@ -1,0 +1,5 @@
+# The channel matches Runtara's rust-toolchain.toml. Change both together.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]

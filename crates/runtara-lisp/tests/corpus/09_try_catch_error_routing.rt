@@ -1,0 +1,26 @@
+(ns corpus.resilient-fetch
+  (:require [runtara.core :as wf]
+            [http :as http]))
+
+(def config
+  {:name "Resilient Fetch"
+   :inputs {:url {:type :string :required true}}})
+
+(defn run [data]
+  (try
+    (fn []
+      (let [resp (http/http-request
+                   {:url (:url data)}
+                   {:max-retries 3 :retry-delay-ms 500})]
+        {:ok true :body (:body resp)}))
+    (fn [err]
+      (cond
+        (= (:category err) "transient")
+        (do
+          (wf/log :warning (str "Transient error: " (:message err)) {:id "warn-transient"})
+          {:ok false :retryable true :code (:code err)})
+        :else
+        (fail {:category "permanent"
+               :code "FATAL"
+               :message (:message err)
+               :severity "critical"})))))

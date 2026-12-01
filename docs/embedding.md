@@ -1,0 +1,521 @@
+# Embedding the compiler
+
+How a program other than this repository compiles and runs a Runtara Lisp
+workflow. `examples/embedder` does all of it and is run by the tests.
+
+**Unstable.** This is the first preview (milestone M5e in `plan.md`). The
+interface is frozen at M7; until then any of it may change. What is not built is listed
+at the end.
+
+## The parts
+
+An embedder supplies three things and gets two back.
+
+| Supplies | What it is |
+|---|---|
+| The workflow's source | A `.rt` file's text |
+| Effect declarations | For each effect a workflow may call: its name, the import that reaches it, its inputs |
+| A runtime module | A wasm module built from this repository's crates, with or without a plug |
+
+| Gets | What it is |
+|---|---|
+| A wasm core module | The compiled workflow, to instantiate and run |
+| A description | The module's steps, effect sites and imports, and a fingerprint |
+
+```rust
+use runtara_compiler::workflow::compile;
+
+let compiled = compile(source, &declarations, &runtime_module_bytes)?;
+// compiled.module: Vec<u8>, compiled.description: Description
+```
+
+`compile` is a pure function: it reads no file, no clock and no
+environment, and starts no process. The same inputs give the same bytes.
+
+## Effect declarations
+
+An effect is a call that touches the outside world, and **the language has
+none of its own**. A workflow reaches one only by calling it:
+
+```lisp
+(ns orders.total
+  (:require [store :as store]
+            [runtara.core :as wf]))
+
+(defn run [data]
+  (let [order (store/get-order {:id (:id data)} {:timeout-ms 500})
+        _     (wf/delay 1000)]
+    (:total order)))
+```
+
+`store` and `runtara.core` here are namespaces of effects, and both are the
+embedder's. The embedder declares every effect a workflow may call
+(`runtara_lisp::EffectDeclaration`):
+
+- `name`: `namespace/member`;
+- `imports.call`: the module and name the compiled module imports it under.
+  They are the embedder's to choose;
+- `imports.start`: an import that begins the call and returns a ticket, for
+  an effect whose calls can overlap others. Without it the effect is only
+  ever called in its turn;
+- `imports.handed`: a function of the embedder's own shape that each call
+  is handed, by its place in the module's function table. See "An effect
+  handed a function";
+- `clock`: whether this effect is the clock, which a deadline reads. At
+  most one is;
+- `positional`: the inputs a call gives by position, in order. With
+  `["durationMs"]`, `(wf/delay 1000)` gives the input `durationMs`. With
+  none, a call's one argument is a map of the inputs themselves, as in
+  `(store/get-order {:id 1})`;
+- `kind`: what kind of step a call is, for a plug's events. With none it is
+  the effect's name;
+- `signature.inputs`: each input's name, type, and whether a call must give
+  it. A required input that is absent or `nil` when the call is made fails
+  the call before the import is called;
+- `may_suspend`, `operation_scoped`, `starts_run`: read by validation
+  (`runtara-lisp-analysis`), not by the compiler.
+
+How a call is read does not depend on the declarations:
+
+- with two or more arguments of which the last is a map literal, that map
+  is the call's **options**. `:id` and `:name` in it name the step; every
+  other key is passed to the import as written;
+- otherwise every argument is the effect's. So a call with options and no
+  inputs writes an empty map first: `(wf/get-state {} {:id "before"})`.
+
+A workflow that calls an effect that is not declared does not compile, and
+neither does a call with more arguments than its declaration names.
+
+Two forms are the language's and need no declaration:
+
+- `(try (fn [] body) (fn [err] handler))`: the body's value, or the
+  handler's when the body fails;
+- `(fail error)`: raise `error`, any value.
+
+### The workflow's header
+
+`(def config {...})` has five keys the language reads: `:name`,
+`:description`, `:inputs`, `:outputs` and `:variables`. Every other key is
+the embedder's. It is kept as written, in the order written, in
+`LispWorkflow::settings`, and the formatter prints it back; the embedder
+reads and checks it.
+
+## Forms of the embedder's
+
+A call of an effect is one import called once. An embedder that wants a
+call to mean more (the call made again while it fails, a handler of its own
+on a call, a child workflow run in place) writes a form: Rust code that
+turns the call into general kernel, `runtara_lisp_forms::GExpr`.
+
+```rust
+use runtara_compiler::workflow::compile_with;
+use runtara_lisp_forms::{Arg, FormCall, Forms, GExpr, Handler, LowerError};
+
+struct Fallback;
+
+impl Forms for Fallback {
+    fn expand(&self, call: &FormCall<'_>) -> Option<Result<GExpr, LowerError>> {
+        let Arg::Function { params, body } = call.option("fallback")? else {
+            return None;
+        };
+        let [error] = params.as_slice() else { return None };
+        Some(call.call(&["fallback"]).map(|attempt| GExpr::Group {
+            step: Some(call.step.clone()),
+            handler: Some(Handler { error: error.clone(), body: Box::new(body.clone()) }),
+            body: Box::new(attempt),
+        }))
+    }
+}
+
+let compiled = compile_with(source, &declarations, &Fallback, &runtime_module_bytes)?;
+```
+
+Every call in the workflow is offered to `expand`, forms before
+declarations: the call may name an effect that is declared, or a name only
+the form gives meaning to. `None` declines, and the call is a call of its
+effect. What `expand` is given:
+
+| Field | What it is |
+|---|---|
+| `effect`, `declared` | The name the call uses, and its declaration when it has one |
+| `args` | The arguments, each lowered: a value, or a function |
+| `options` | The options in the order written, without `:id` and `:name` |
+| `step` | The step the call is: its id, kind and name |
+| `at` | Where the call is, for an error |
+
+An argument or an option may be `(fn [params] body)`. It reaches the form
+as `Arg::Function`: the body lowered, with each parameter a local of that
+name, which the form binds with a `let`, as a group's handler's error, or
+as a loop's names. A function is not a value: it cannot be bound, returned
+or passed to an effect, and a call given one that no form takes does not
+compile.
+
+`call.call(&[names])` gives the call as the language lowers it, less the
+options named, which the form acts on itself; `call.as_step(body)` puts a
+body in the call's step. The general kernel has what a form is built from:
+
+| Form | What it is |
+|---|---|
+| `Group` | A step, when it has one, and a handler, when it has one |
+| `Loop` | A body run while a condition holds; each pass has its own place in the path |
+| `Iterate`, `Recur` | A loop with no effect in it: bindings, and a body that ends with its value or with a `Recur` that binds them again. Not a step, and no place in the path |
+| `Each`, `Parallel` | Bodies that may overlap |
+| `Deadline` | A length of time the body's calls are under |
+| `Effect` | A call of an effect, which must be declared |
+
+A workflow brought into another, as a child run in place, is lowered with
+`lower_workflow_with` and then made to fit: `rename_steps` keeps its step
+ids apart from the other's, and `replace_refs` gives it the caller's values
+where it read its own input. Each copy has effect sites of its own, so a
+plug records each apart.
+
+The fingerprint does not cover the forms. An embedder whose forms change
+has, as far as a compiled module goes, a new compiler.
+
+For an editor, `runtara_lisp_analysis::ValidationOptions::forms` says which
+calls a form takes. Such a call is not checked against a declaration and
+may be given functions; what is inside it is still checked, and data flow
+sees a function's body as steps that read the function's parameters.
+
+`examples/embedder` has the form above. `runtara-test-host`'s `forms.rs`
+has three more: a call retried, a call with a handler, and a child workflow
+run in place.
+
+## The compiled module
+
+It exports its memory and two functions.
+
+- `alloc(len: i32) -> i32`: memory in the module for the embedder to write
+  into. It may be called from inside an import.
+- `run(input: i32, len: i32) -> i32`: run the workflow. The input is JSON
+  text, an object with `data`, `variables` and `run`, which the workflow's
+  parameters read. It returns the address of three 32-bit integers: a
+  status, then the address and length of a text.
+
+| Status | The text |
+|---|---|
+| 1 | The workflow's result, as JSON |
+| 0 | The error that ended it, as JSON |
+| 2 | A JSON array of what would wake the suspended program |
+
+**An instance runs a workflow once.** To resume a suspended workflow, make a
+new instance and call `run` again with the same input over the same store.
+The plug replays what was recorded and the program carries on from where it
+stopped.
+
+### An effect's import
+
+Each effect the workflow calls is one imported function, under the module
+and name its declaration gave:
+
+```text
+(site: i32, path: i32, path_len: i32, args: i32, args_len: i32, expiry: i64, out: i32) -> i32
+```
+
+- `site`, with the `path_len` 32-bit integers at `path`, says where in the
+  program the call is. It is the same on every run of the same module, so a
+  host that must not act twice on a replay can use it as the call's
+  identity. The path has an entry for each loop iteration, each item of a
+  mapping form and each parallel body the call is inside.
+- `args` is JSON text: an object with `input`, the call's inputs, and
+  `options` when the call has any, with their keys as the workflow wrote
+  them (`timeout-ms`, not `timeoutMs`).
+- `expiry` is when the call must have answered by, in the clock's
+  milliseconds, or -1. See "Deadlines".
+- The import writes its answer's bytes into memory from `alloc`, and writes
+  their address and length, two 32-bit integers, at `out`.
+- It returns what the bytes are:
+
+| Returns | The bytes |
+|---|---|
+| 0 | The effect's value, as JSON |
+| 1 | The effect's error: a JSON object, by convention with `code`, `message`, `category` and `severity`. Anything else is taken as a text |
+| 2 | "Not yet": what would wake the program, as JSON. Only under a plug that can resume |
+
+An import that waits for its answer never returns 2. With no plug a 2 is an
+error, since nothing could resume the program.
+
+### Calls that overlap
+
+Futures, and a mapping form with `:parallelism`, are parallel bodies. They
+always give what running them in order gives. Whether their calls overlap is
+the embedder's choice: they do where effects have a `start` import.
+
+- A **start import** has the call import's parameters without `out`, and
+  returns a ticket: a 32-bit integer the host chooses.
+- The module then imports two more functions, from the module `runtara`:
+  - `wait(tickets: i32, count: i32)`: return when every one of the `count`
+    tickets at `tickets` has an answer, or can only have one after a
+    suspension;
+  - `take(ticket: i32, out: i32) -> i32`: the answer of the call started
+    under `ticket`, as a call import gives it.
+- The module runs the bodies ahead of their turn, each as far as a call
+  whose outcome is not known, and starts that call. It waits for all it
+  started, takes their answers, and goes round again until nothing more
+  starts. Then it runs the bodies in order, with each call answered by what
+  was taken. A mapping form with `:parallelism n` does this `n` items at a
+  time.
+- A plug's "before effect" is called when a call is started, which is
+  ahead of its turn; "after effect" is called in order.
+- A body that suspends does not stop the others. The run ends suspended
+  once every body has ended or is waiting, with what would wake each.
+
+### Deadlines
+
+`^{:timeout-ms n}` on a `loop` or on a mapping form over an effect is a
+deadline around it.
+
+- On entry the module calls the effect declared as the clock, as it calls
+  any effect, and adds `n`: that is the expiry. Under a durable plug the
+  clock's answer is recorded, so the expiry is the same on every replay.
+- Every call inside is given the expiry, and so is the plug. Inside another
+  deadline the sooner expiry holds.
+- The module does not watch the clock. **A call made after its expiry is
+  the import's to fail**, and a wait's to cut short; the error is then
+  routed like any other.
+- A program with a deadline and no clock declared does not compile.
+
+### Errors
+
+An error ends the workflow unless a `try` around it catches it. There are
+four sources:
+
+- an effect's import returned 1. The error is the object it returned, with
+  `stepId` added where it has none: the id of the step the call is in;
+- a required input was missing: `code` is `STEP_REQUIRED_INPUT_MISSING` or
+  `STEP_REQUIRED_INPUT_NULL`, with the step and the inputs at fault;
+- an operator refused its arguments (a division by zero, a number where a
+  string must be). This error is only a text;
+- the program called `fail`: the error is the value it was called with.
+  Nothing is imported for it and no import is called.
+
+An error that is only a text, which is also what an import's answer becomes
+when it is not an object, has this shape:
+
+```json
+{"message": "division by zero", "code": null, "category": "unknown", "severity": "error"}
+```
+
+### What the module does not do for an effect
+
+The compiler passes a call's inputs and options to its import and nothing
+more. Whatever else a call needs is the import's work: looking up a
+connection named in the options, bounding the call by a time limit, turning
+one call into several host calls.
+
+## Runtime modules and plugs
+
+A runtime module is one Rust build for `wasm32-unknown-unknown`: the
+runtime, and at most one plug. This repository builds two:
+
+| Module | Crate | Its imports |
+|---|---|---|
+| plain | `runtara-rt-plain` | None |
+| durable | `runtara-rt-durable` | `durable.get`, `durable.put` |
+
+```sh
+cargo build -p runtara-rt-plain -p runtara-rt-durable \
+  --target wasm32-unknown-unknown --profile wasm-release
+```
+
+A **plug** is Rust code implementing `runtara_lisp_rt::Hook`. The runtime
+calls it around every effect and every step:
+
+| Call | When | It answers |
+|---|---|---|
+| `before_effect` | At an effect site, before its import | Run the import, or use this outcome in its place |
+| `after_effect` | After the import answered, or the plug's outcome was used | Continue with this outcome, or suspend |
+| `group_enter` | Before a step's body | Run it, or skip it with this recorded outcome |
+| `group_exit` | After a step's body, with its outcome | Nothing |
+
+- Each of the two effect calls is made once for a site and path in one run.
+- A plug never calls an effect's import. It is built before any effect is
+  declared.
+- A plug learns what a site or a step is from the program's tables, by the
+  id its hook was called with: `runtara_lisp_rt::tables::site(id)` and
+  `group(id)` give the effect's name, the step's id, kind and name.
+
+The **durable plug** (`runtara_plug_durable::Durable`) records every
+effect's outcome and every step's in a store, and answers from the store
+after. Its host needs are `Store::get` and `Store::put`. The durable
+module's two imports are that store:
+
+- `get(key: i32, key_len: i32, out: i32) -> i32`: 1 when the store has the
+  key, having written the value into memory from `alloc` and its address
+  and length at `out`; 0 when it has not;
+- `put(key: i32, key_len: i32, value: i32, value_len: i32)`.
+
+Keys are text: `e/3` for effect site 3, `g/1` for step 1.
+
+### An embedder's own runtime module
+
+An embedder that wants a plug of its own builds its own module. Plugs wrap
+one another as ordinary Rust. Three things make a crate a runtime module:
+
+1. it depends on `runtara-lisp-rt`, whose exports are then the module's;
+2. it exports `rt_plug_install`, a function that calls
+   `runtara_lisp_rt::plug::install` with its plug. The compiler sees the
+   export and has the program call it first. A module without it has no
+   plug;
+3. whatever its plug needs of the host, it imports.
+
+`examples/embedder/runtime-module` is one: the durable plug inside a plug
+that emits an event when each step starts, ends, or is replayed.
+
+### An effect the runtime module answers
+
+An effect's import need not be the host's. When the runtime module exports
+a function named as the import's module and name joined by a dot, the
+compiled workflow calls that function, and imports nothing for the effect.
+
+- An effect declared with `imports.call` of module `ids` and name `next` is
+  answered by a runtime module that exports `ids.next`. The declaration is
+  the same either way: with another runtime module the same effect is an
+  import.
+- The function has the shape of an effect's import, and does what one does:
+  it writes its answer into memory from the runtime's allocator
+  (`runtara_lisp_rt::abi::rt_alloc`, which is what `alloc` calls), writes
+  the address and length at `out`, and returns 0, 1 or 2.
+- The plug is called around it as around any effect.
+- The same holds for an effect's `start` import, and for `runtara.wait` and
+  `runtara.take`.
+- An export whose parameters and results are not the import's does not
+  link.
+- Such an effect is not among the description's `imports`.
+
+### An effect handed a function
+
+A runtime module is built once, and so are its imports. An effect it answers
+may still have to reach a function that differs from one workflow to the
+next: one of a set the embedder knows only when a workflow is compiled. The
+effect's declaration then names that function, and the compiled module
+imports it and hands it to the call.
+
+```rust
+EffectImports {
+    call: ImportName::new("freight", "quote"),
+    start: None,
+    handed: Some(HandedImport {
+        import: ImportName::new("carrier", "road"),
+        params: vec![CoreType::I32],
+        results: vec![CoreType::I32],
+    }),
+}
+```
+
+- The compiled module imports `carrier.road` with the parameters and
+  results given, which are numbers (`CoreType`), and holds it in its
+  function table, past the runtime module's own entries.
+- The effect's call has one more parameter, last, after `out`: the
+  function's index in the table, an `i32`. So has its `start`, when it has
+  one.
+- The function that answers the call, here the runtime module's export
+  `freight.quote`, calls through the table. In Rust built for wasm that
+  index is a function pointer:
+  `transmute::<usize, unsafe extern "C" fn(i32) -> i32>(index)`.
+- Effects may share one `call` and be handed different functions, which is
+  the use: `freight/road` and `freight/air` are both answered by
+  `freight.quote`. The function reads which effect a call is from the
+  site's entry in the program's tables (`tables::site(id)`).
+- A function handed to several effects is imported once and has one place.
+  One import cannot have two shapes: that does not compile.
+- The runtime module must have exactly one table, of functions, as a Rust
+  build has.
+- In the description the function is an import with the role `handed`, and
+  the first effect that asked for it.
+
+Nothing says the call must be answered by the runtime module: a host that
+answers it is given the index too, which is of use to it only if it reads
+the module's table.
+
+`examples/embedder` has both freight effects.
+
+### A runtime module with an entry of its own
+
+An embedder whose host cannot call `run` as it is (it calls a function of
+another shape, or wants work done around the workflow inside the module)
+gives its runtime module an entry.
+
+1. The runtime module imports `run` from the module `runtara`, with `run`'s
+   parameters and result. The compiler links that import to the compiled
+   workflow's own `run`: it is not an import of the compiled module. The
+   same holds for `alloc`.
+2. The embedder asks for the entry to be kept:
+   `compile_keeping(source, &declarations, &forms, &runtime, &["start"])`.
+   The compiled module then exports the runtime module's function `start`
+   as well, with everything it reaches. `compile_kernel_keeping` is the
+   same for a program already in the general kernel.
+
+Without step 2 the entry is left out like any function the workflow does not
+reach. A name the runtime module does not export, or one the compiled module
+exports already, does not compile. The names kept are part of the
+fingerprint.
+
+`examples/embedder` does both: its runtime module answers `ids/next` and has
+the entry `start`.
+
+### A setting the module carries to its runtime module
+
+A runtime module is built once, for every workflow. A setting of the
+embedder's that is fixed when a workflow is compiled (whether this one
+reports its steps, say) cannot be built into it, and asking the host for it
+costs a call. `compile_kernel_carrying(.., keep, Some(text))` has the
+compiled module carry a text: it is written with the site and group tables,
+and the runtime module reads it with `runtara_lisp_rt::tables::carried()`
+once the program has started (`rt_plug_install` runs before the tables are
+handed over, so a plug reads it when its first hook is called, not when it
+is installed). The compiler does not read the text. The description has it
+as `carried`, and it is part of the fingerprint; a module that carries
+nothing is described and fingerprinted as before.
+
+## The description
+
+`compile` takes source. `compile_kernel` takes a program already in the
+general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
+description, `compiled.description`, with `to_json()`:
+
+- `steps`: every step, by its id: `stepId`, `kind` (the declaration's, or
+  the effect's name), `name`. The ids are those `runtara_lisp::node_ids::NodeIdMap` gives
+  the same source. `path` says what the step's path counts: for each entry,
+  outermost first, the index in `steps` of the step around the loop, the
+  mapping form or the parallel bodies that number it, or `null` where no
+  step is around that form. A plug reads the same of a group
+  (`tables::Group::path`), so it can name the pass a step is in by the
+  steps it is inside. `parent` is the index of the step this one is directly
+  inside, or `null`: a step's recorded outcome stands for those of the steps
+  inside it. Steps are listed in the order of the program, a step before the
+  steps inside it, so the steps at or after a place in the program are those
+  from its outermost step on;
+- `sites`: every effect site, by its id: the effect, the step it is in, the
+  inputs it requires;
+- `imports`: every function the module imports, in the module's order, each
+  with its `role`: `plug` for the runtime module's own, `call` and `start`
+  for an effect's, `wait` and `take` for the two that overlap needs,
+  `handed` for a function an effect's call is handed. What the runtime
+  module answers itself, and what it imports of the program, is not
+  imported and is not here;
+- `has_plug`: whether the runtime module has a plug;
+- `carried`: the text the module carries to its runtime module, where it
+  was given one;
+- `fingerprint`: the SHA-256 of the compiler's version, the source, the
+  declarations, the runtime module, and what the module keeps and carries.
+
+## Testing against a fake host
+
+`runtara-test-host` runs a compiled module in wasmtime with every import
+satisfied but a function an effect is handed, which is of the embedder's
+own shape: effects answer from a script with a value, an error or "not
+yet", and the durable plug's store is a map. It gives back what was called,
+in order. The compiler's own effect cases run on it
+(`crates/runtara-compiler/tests/effect_cases.rs`).
+
+## What is not built
+
+A workflow using any of these does not compile, and says so:
+
+- an effect in the function of a collection form other than a mapping form:
+  `filter`, `reduce` and the rest take a pure function;
+- an option on a loop or a mapping form other than `:id`, `:name`,
+  `:parallelism` and `:timeout-ms`: it does not parse;
+- a function as an argument or an option of a call that no form of the
+  embedder's takes: an effect takes values.
