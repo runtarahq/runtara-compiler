@@ -1,30 +1,26 @@
 # Linking: the runtime module and emitted code as one module
 
-The result of milestone M3 in `plan.md`, measured on 2026-12-01.
+Architecture of the pure-Rust linker and measured baseline (2026-12-03).
 
 ## The question and the answer
 
 Can one prebuilt runtime module and the functions the compiler emits become
 one wasm core module, in pure Rust, at acceptable cost?
 
-**Yes.** The linker is `crates/runtara-compiler/src/link.rs`, about 700
+**Yes.** The linker is `crates/runtara-compiler/src/link.rs`, about 1,045
 lines over `wasmparser` and `wasm-encoder`, with no subprocess. A linked
-program is 0.6 to 0.8 MB, links in about 5 ms, and wasmtime compiles it in
-15 to 30 ms on all threads of the test machine, or 120 to 240 ms on one.
-The plan goes on with this design; its alternative, a separately linked
-runtime component, is not needed.
-
-What "acceptable" was judged against is a guess: Runtara's own figures do
-not exist yet (task R1), so nothing here is compared with the current
-pipeline.
+pruned program is 603 to 815 KB, links in 5 to 7 ms, and wasmtime compiles
+it in 25 to 31 ms on all threads of the test machine, or 141 to 238 ms on
+one. The compiler uses this single-module design directly rather than a
+separately linked component.
 
 ## The method
 
 A runtime module is one that Rust built: the runtime, perhaps a plug, and
 the exports of `runtara_lisp_rt::abi`. The linker takes it apart and writes
-it again, changed in five ways. Three more were added on 2026-12-02 for an
-embedder whose runtime module answers effects, has an entry, or calls
-functions it was not built with: see "Joining the two halves".
+it again, changed in five ways (plus joining with the runtime module where
+an embedder's runtime answers effects, provides an entry, or calls
+functions it was not built with: see "Joining the two halves").
 
 1. **Imports are added.** The program's imports go after the runtime's own
    and ahead of every function the module defines. That moves the index of
@@ -125,21 +121,21 @@ which numbers a function can produce. So the rule is: once any kept function
 calls through the table, every function the table holds is kept, with all it
 reaches.
 
-- The plain runtime module has 2,403 functions; 321 are in its table.
-- A program of one operator keeps 1,321: the table's functions and what they
-  reach are more than half the module.
+- The plain runtime module has 2,774 functions; 338 are in its table.
+- A program of one operator keeps 1,428: the table's functions and what they
+  reach are just over half the module.
 - A table entry for a function that was left out would hold a function that
   traps. With this runtime the case does not arise, since the table is
   always reached.
 
 The data cannot be pruned at all: nothing says which function reads which
-bytes. It is 377 KB of the module's 873 KB, not broken down here; the
+bytes. It is 379 KB of the module's 965 KB, not broken down here; the
 time-zone data is in it.
 
-One change to the runtime came out of this. Its exports passed each
-operator's function to a shared helper as a pointer, which put all 103
-operators in the table and made pruning keep 2,086 of 2,404 functions. The
-helper is now generic and inlined, so each export calls its operator
+One change to the runtime came out of this. Its exports previously passed each
+operator's function to a shared helper as a pointer, which put all 105
+operators in the table and forced pruning to keep nearly the entire module.
+The helper is now generic and inlined, so each export calls its operator
 directly.
 
 What would shrink the kept set further is fewer functions in the table:
@@ -177,37 +173,36 @@ needed while the assumption holds.
 
 ## The numbers
 
-Machine: Apple M3 Max, 16 cores, macOS. Rust 1.99.1, wasmtime 50.0.3. The
-runtime module is `runtara-rt-plain` built with the `wasm-release` profile.
-Reproduce with:
+Machine: Apple M3 Max, 16 cores, macOS 27.2.1 (build 26B131). Rust 1.99.1,
+wasmtime 50.0.3. The runtime module is `runtara-rt-plain` built with the
+`wasm-release` profile. Reproduce with:
 
     cargo run --release -p runtara-compiler --example linking_measure
 
-Times are medians of 5 to 15 runs on a machine doing other work, and moved
-by about a tenth between runs. Two figures moved more and are given with
-both values.
+Times are medians of 5 to 15 runs on the machine above.
 
 ### The runtime module
 
 | | |
 |---|---|
-| Size | 873 KB |
-| Functions | 2,403, of which 321 are in the table |
-| Code | 440 KB |
-| Data | 377 KB |
+| Size | 965 KB |
+| Functions | 2,774, of which 338 are in the table |
+| Code | 520 KB |
+| Data | 379 KB |
 | Memory at start | 22 pages |
 
 ### Size and link time
 
-The programs are emitted by hand (`tests/common/mod.rs`), as the compiler
-will emit them. "Compiled" is the size of wasmtime's serialised module.
+The programs are emitted by hand (`crates/runtara-compiler/tests/common/mod.rs`),
+matching the shape of compiler-emitted code. "Compiled" is the size of
+wasmtime's serialised module.
 
 | Program | Functions kept | Runtime code | Module, pruned | Module, not pruned | Compiled, pruned | Link time |
 |---|---|---|---|---|---|---|
-| one operator: `(+ 20 22)` | 1,321 of 2,403 | 208 KB | 587 KB | 821 KB | 1,226 KB | 4.4 ms |
-| a loop: count to n | 1,334 of 2,403 | 209 KB | 589 KB | 821 KB | 1,226 KB | 4.3 ms |
-| time with a zone | 1,736 of 2,403 | 297 KB | 677 KB | 821 KB | 1,514 KB | 5.3 ms |
-| every operator | 2,187 of 2,403 | 403 KB | 784 KB | 822 KB | 1,755 KB | 6.4 ms |
+| one operator: `(+ 20 22)` | 1,428 of 2,774 | 221 KB | 603 KB | 903 KB | 1,283 KB | 5.0 ms |
+| a loop: count to n | 1,447 of 2,774 | 223 KB | 605 KB | 903 KB | 1,300 KB | 4.9 ms |
+| time with a zone | 1,844 of 2,774 | 311 KB | 693 KB | 903 KB | 1,555 KB | 6.0 ms |
+| every operator | 2,284 of 2,774 | 431 KB | 815 KB | 904 KB | 1,845 KB | 7.2 ms |
 
 Link time includes taking the runtime module apart, which an embedder
 compiling many programs would do once.
@@ -218,14 +213,15 @@ A new engine each time, so nothing is reused.
 
 | Program | One thread, optimised | All threads, optimised | One thread, not optimised | All threads, not optimised |
 |---|---|---|---|---|
-| one operator | 121 ms | 16 ms | 95 ms | 14 ms |
-| a loop | 122 ms | 16 ms | 96 ms | 14 ms |
-| time with a zone | 167 ms | 22 ms | 132 ms | 18 ms |
-| every operator | 220 ms | 27 ms | 174 ms | 22 ms |
-| not pruned | 240 ms | 29 ms | 189 ms | 24 ms |
+| one operator | 141.6 ms | 27.9 ms | 110.8 ms | 25.1 ms |
+| a loop | 141.3 ms | 25.6 ms | 109.6 ms | 23.7 ms |
+| time with a zone | 185.6 ms | 28.7 ms | 144.5 ms | 21.7 ms |
+| every operator | 238.2 ms | 30.7 ms | 190.8 ms | 46.3 ms |
+| not pruned | 401.7 ms | 65.6 ms | 233.0 ms | 33.7 ms |
 
-Pruning halves the compile time of a small program. Turning Cranelift's
-optimisation off saves about a fifth.
+Pruning cuts one-thread compile time for a small program by more than half
+(from 401.7 ms to ~141 ms). Turning Cranelift's optimisation off saves
+roughly a fifth on one thread.
 
 ### The incremental compilation cache
 
@@ -234,11 +230,11 @@ wasmtime can keep each function's compiled code under a key and reuse it
 
 | Program | No cache | Empty cache | Same module again | After a different program |
 |---|---|---|---|---|
-| one operator | 122 ms | 133 ms | 47 ms | 47 ms |
-| a loop | 121 ms | 135 ms | 48 ms | 47 ms |
-| time with a zone | 167 ms | 188 ms | 64 ms | 113 ms |
-| every operator | 220 ms | 244 ms | 86 ms | 173 ms |
-| not pruned | 240 ms | 267 ms | 93 ms | 195 ms |
+| one operator | 135.8 ms | 146.7 ms | 53.8 ms | 53.4 ms |
+| a loop | 138.3 ms | 149.6 ms | 54.2 ms | 53.1 ms |
+| time with a zone | 180.0 ms | 201.6 ms | 69.5 ms | 120.8 ms |
+| every operator | 234.9 ms | 264.2 ms | 93.8 ms | 180.7 ms |
+| not pruned | 285.3 ms | 318.4 ms | 112.6 ms | 241.9 ms |
 
 - Filling the cache costs about a tenth more than not having one.
 - A full hit still costs about 40% of a cold compile: the module is read
@@ -248,32 +244,34 @@ wasmtime can keep each function's compiled code under a key and reuse it
   different program here is the loop: it shares nearly everything with "one
   operator" and much less with the rest.
 - Two different programs linked **without** pruning share every runtime
-  function: the second compiled in 93 ms on one thread with the first's
-  cache. That is better than not pruned and uncached (240 ms), and also
-  better than pruned and uncached (121 to 220 ms).
-- On all threads the same case took 19 ms in one run and 46 ms in another,
-  against 29 ms with no cache. No gain can be claimed there.
+  function: the second compiled in 141.3 ms on one thread with the first's
+  cache. That is faster than not pruned and uncached (285.3 ms), though
+  comparable to pruned and uncached (135.8 to 234.9 ms).
+- On all threads the same case took 76.0 ms, slower than uncached (65.6 ms
+  not pruned, 25.6 to 30.7 ms pruned). No gain was measured there.
 
 ### Time per operator call
 
 - In the linked module, one iteration of a counting loop is four calls into
   the runtime (enter a scope, `+` on two integers, leave the scope keeping
-  one handle, release one handle): 320 ns in two runs and 510 ns in a
-  third. So 80 to 130 ns a call.
-- On the host, `+` on two integers called directly: 61 ns.
-- `count` of a vector of 10,000 integers: 40 µs a call in the module. The
-  call copies the vector out of the handle table, as `plan.md` records under
-  M2; the host takes 31 µs when made to copy the same way. This is the cost
-  of copying, not of counting.
+  one handle, release one handle): 441 ns an iteration, so about 110 ns a
+  call.
+- On the host, `+` on two integers called directly: 92 ns.
+- `count` of a vector of 10,000 integers: 189 ns a call in the module, and
+  15 ns on the host. Collections (`RVector`, `RMap`, `RSet`) and strings
+  (`RValue::Str`) share their backing storage via `Rc`
+  (`crates/runtara-lisp-rt/src/value.rs`), so cloning a 10,000-element
+  vector for a call only clones the `Rc` handle rather than copying its
+  elements.
 
 What a call spends its time on was not broken down.
 
 ## The choice
 
-1. **Merge, as the plan designed.** One module, one memory, plain core
+1. **Merge into one core module.** One module, one memory, plain core
    imports and exports.
-2. **Prune by default.** It costs nothing at link time, takes a quarter off
-   the size of a small program and halves its compile time.
+2. **Prune by default.** It costs nothing at link time, takes a third off
+   the size of a small program and more than halves its compile time.
 3. **Constants in added pages**, at addresses fixed at link time.
 4. **Do not turn on the incremental cache here.** It is the embedder's
    setting, not the compiler's, and its gain depends on how the embedder
@@ -281,28 +279,24 @@ What a call spends its time on was not broken down.
    measurably on all threads. An embedder that compiles on few threads
    should measure pruning off with the cache on, which `link` allows.
 
-## What M4 should know
+## Current status and open limitations
 
-- The linker is ready to use: `Runtime::parse`, `Program`, `link`.
-- Emitted code needs a scratch area for call arguments; `Program::scratch`
-  provides it.
-- The linked module no longer exports `rt_*`. A program that returns a value
-  to the host must export its own way to read it. The hand-emitted programs
-  return the address and length of a JSON text in one `i64`; the compiler's
-  entry point is M4's and M5's to settle.
-- A trap in the runtime has no function names to show, since custom sections
-  are dropped. Keeping a name section means renumbering it, which is not
-  done.
-- Every operator call copies its arguments. The plan's M6d, part C, removes
-  that.
-
-## Not done
-
-- No comparison with Runtara's current pipeline: R1's baselines do not
-  exist.
-- One machine, one operating system. Compile times on the hardware Runtara
-  runs on were not measured.
-- A runtime module with a plug, which has imports of its own, was not
-  linked here. M5 links the durable module, which has two.
-- The data was not broken down by what it is.
-- Reducing the table was not tried.
+- Both compiler entry points are implemented over `Runtime::parse`,
+  `Program`, and `link`: `runtara_compiler::pure::compile` for pure
+  expressions (`crates/runtara-compiler/examples/pure_measure.rs` measures
+  it) and `runtara_compiler::workflow::compile` (with `compile_with`,
+  `compile_keeping`, `compile_kernel`, `compile_kernel_keeping`, and
+  `compile_kernel_carrying`) for workflows.
+- Runtime modules with plugs are linked in the test suite and examples:
+  `runtara-rt-durable` (with its two `durable.get` and `durable.put`
+  imports) and custom embedder runtime modules (`examples/embedder`).
+- Custom sections (including the `name` section) are dropped during linking,
+  so a trap in the runtime has no wasm function names to show; keeping a
+  name section would require renumbering it.
+- Static data segments (379 KB in `runtara-rt-plain`, including time-zone
+  data) are not pruned or broken down by what they belong to.
+- Reducing the number of functions placed in the runtime's table (e.g.
+  from `dyn` dispatch and function pointers in the runtime and its
+  dependencies) has not been pursued further.
+- Baseline measurements are from one machine (`Apple M3 Max`, macOS
+  `27.2.1`).

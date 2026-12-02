@@ -32,17 +32,20 @@ usage: runtara-lisp-run [options] <workflow.rt>
        runtara-lisp-run [options] -e <expression>
 
 options:
+  -h, --help          show this help and exit
   --data <json>       what `data` is; `{}` when not given
   --data-file <path>  the same, read from a file
   --runtime <path>    a plain runtime module; built from this checkout when not given
   -o <path>           also write the compiled module there";
 
 /// What to compile.
+#[derive(Debug, PartialEq, Eq)]
 enum Source {
     Workflow(PathBuf),
     Expression(String),
 }
 
+#[derive(Debug, PartialEq)]
 struct Arguments {
     source: Source,
     data: Value,
@@ -50,10 +53,23 @@ struct Arguments {
     output: Option<PathBuf>,
 }
 
-fn arguments() -> Result<Arguments, String> {
+#[derive(Debug, PartialEq)]
+enum Action {
+    Help,
+    Run(Arguments),
+}
+
+fn parse_args<I, S>(given: I) -> Result<Action, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     let (mut source, mut data, mut runtime, mut output) = (None, json!({}), None, None);
-    let mut given = std::env::args().skip(1);
+    let mut given = given.into_iter().map(Into::into);
     while let Some(argument) = given.next() {
+        if matches!(argument.as_str(), "-h" | "--help") {
+            return Ok(Action::Help);
+        }
         let mut value = || {
             given
                 .next()
@@ -87,12 +103,12 @@ fn arguments() -> Result<Arguments, String> {
             return Err("one workflow or one expression".to_string());
         }
     }
-    Ok(Arguments {
+    Ok(Action::Run(Arguments {
         source: source.ok_or("nothing to compile")?,
         data,
         runtime,
         output,
-    })
+    }))
 }
 
 /// The plain runtime module's bytes, built from this checkout.
@@ -204,8 +220,12 @@ fn pretty(text: &str) -> String {
 }
 
 fn main() -> ExitCode {
-    let arguments = match arguments() {
-        Ok(arguments) => arguments,
+    let arguments = match parse_args(std::env::args().skip(1)) {
+        Ok(Action::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Action::Run(arguments)) => arguments,
         Err(e) => {
             eprintln!("{e}\n\n{USAGE}");
             return ExitCode::from(2);
@@ -303,5 +323,55 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn help_flags_request_help_and_usage_documents_them() {
+        assert_eq!(parse_args(["--help"]), Ok(Action::Help));
+        assert_eq!(parse_args(["-h"]), Ok(Action::Help));
+        assert_eq!(parse_args(["--data", "{}", "--help"]), Ok(Action::Help));
+        assert!(USAGE.contains("-h, --help"));
+    }
+
+    #[test]
+    fn parses_expressions_workflows_and_options() {
+        assert_eq!(
+            parse_args(["-e", "(+ 1 (:a data))", "--data", "{\"a\": 41}"]),
+            Ok(Action::Run(Arguments {
+                source: Source::Expression("(+ 1 (:a data))".to_string()),
+                data: json!({"a": 41}),
+                runtime: None,
+                output: None,
+            }))
+        );
+        assert_eq!(
+            parse_args([
+                "examples/plain/01_binary_search.rt",
+                "--runtime",
+                "plain.wasm",
+                "-o",
+                "out.wasm",
+            ]),
+            Ok(Action::Run(Arguments {
+                source: Source::Workflow(PathBuf::from("examples/plain/01_binary_search.rt")),
+                data: json!({}),
+                runtime: Some(PathBuf::from("plain.wasm")),
+                output: Some(PathBuf::from("out.wasm")),
+            }))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_arguments() {
+        assert_eq!(parse_args([""; 0]), Err("nothing to compile".to_string()));
+        assert_eq!(
+            parse_args(["--unknown"]),
+            Err("no option `--unknown`".to_string())
+        );
+        assert_eq!(parse_args(["-e"]), Err("`-e` needs a value".to_string()));
+        assert_eq!(
+            parse_args(["a.rt", "b.rt"]),
+            Err("one workflow or one expression".to_string())
+        );
     }
 }

@@ -3,9 +3,8 @@
 How a program other than this repository compiles and runs a Runtara Lisp
 workflow. `examples/embedder` does all of it and is run by the tests.
 
-**Unstable.** This is the first preview (milestone M5e in `plan.md`). The
-interface is frozen at M7; until then any of it may change. What is not built is listed
-at the end.
+**Unstable.** The embedding interface may change across pre-1.0 releases.
+Current language and lowering boundaries are listed at the end.
 
 ## The parts
 
@@ -150,7 +149,7 @@ as a loop's names. A function is not a value: it cannot be bound, returned
 or passed to an effect, and a call given one that no form takes does not
 compile.
 
-`call.call(&[names])` gives the call as the language lowers it, less the
+`call.call(&["option-a", ...])` (`FormCall::call(&self, without: &[&str])`) gives the call as the language lowers it, less the
 options named, which the form acts on itself; `call.as_step(body)` puts a
 body in the call's step. The general kernel has what a form is built from:
 
@@ -472,33 +471,44 @@ nothing is described and fingerprinted as before.
 
 `compile` takes source. `compile_kernel` takes a program already in the
 general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
-description, `compiled.description`, with `to_json()`:
+`Description` (`compiled.description`), with `Description::to_json()`:
 
-- `steps`: every step, by its id: `stepId`, `kind` (the declaration's, or
-  the effect's name), `name`. The ids are those `runtara_lisp::node_ids::NodeIdMap` gives
-  the same source. `path` says what the step's path counts: for each entry,
+- `steps` (Rust `Description::steps: Vec<Group>`): every step, by its id:
+  `stepId` (`Group::step_id`), `kind` (`Group::kind`, the declaration's or
+  the effect's name), `name` (`Group::name`). Step ids come from
+  `runtara_lisp::node_ids::step_ids` (which builds
+  `runtara_lisp::node_ids::NodeIdMap` and extracts step ids, assigning
+  synthetic `Call:N` ids for expansion-generated calls). `path`
+  (`Group::path`) says what the step's path counts: for each entry,
   outermost first, the index in `steps` of the step around the loop, the
   mapping form or the parallel bodies that number it, or `null` where no
   step is around that form. A plug reads the same of a group
   (`tables::Group::path`), so it can name the pass a step is in by the
-  steps it is inside. `parent` is the index of the step this one is directly
-  inside, or `null`: a step's recorded outcome stands for those of the steps
-  inside it. Steps are listed in the order of the program, a step before the
-  steps inside it, so the steps at or after a place in the program are those
-  from its outermost step on;
-- `sites`: every effect site, by its id: the effect, the step it is in, the
-  inputs it requires;
-- `imports`: every function the module imports, in the module's order, each
-  with its `role`: `plug` for the runtime module's own, `call` and `start`
-  for an effect's, `wait` and `take` for the two that overlap needs,
-  `handed` for a function an effect's call is handed. What the runtime
-  module answers itself, and what it imports of the program, is not
-  imported and is not here;
-- `has_plug`: whether the runtime module has a plug;
-- `carried`: the text the module carries to its runtime module, where it
-  was given one;
-- `fingerprint`: the SHA-256 of the compiler's version, the source, the
-  declarations, the runtime module, and what the module keeps and carries.
+  steps it is inside. `parent` (`Group::parent`) is the index of the step
+  this one is directly inside, or `null`: a step's recorded outcome stands
+  for those of the steps inside it. Steps are listed in the order of the
+  program, a step before the steps inside it, so the steps at or after a
+  place in the program are those from its outermost step on;
+- `sites` (Rust `Description::sites: Vec<Site>`): every effect site, by its
+  id: `effect` (`Site::effect`), `group` (`Site::group`, the step index it
+  is in or `null`), and `required` (`Site::required: Vec<RequiredInput>`,
+  each emitted in JSON with `"name"` and `"type"` from
+  `RequiredInput::data_type`);
+- `imports` (Rust `Description::imports: Vec<Import>`): every function the
+  module imports, in the module's order, each emitted with `module`,
+  `name`, `effect` (or `null`), and `role`: `plug` for the runtime module's
+  own, `call` and `start` for an effect's, `wait` and `take` for the two
+  that overlap needs, `handed` for a function an effect's call is handed.
+  What the runtime module answers itself, and what it imports of the
+  program, is not imported and is not here;
+- `hasPlug` (Rust `Description::has_plug: bool`): whether the runtime module
+  has a plug;
+- `carried` (Rust `Description::carried: Option<String>`): the text the
+  module carries to its runtime module (omitted from `to_json()` when
+  `None`);
+- `fingerprint` (Rust `Description::fingerprint: String`): the SHA-256 of
+  the compiler's version, the source, the declarations, the runtime module,
+  and what the module keeps and carries.
 
 ## Testing against a fake host
 
@@ -509,13 +519,16 @@ yet", and the durable plug's store is a map. It gives back what was called,
 in order. The compiler's own effect cases run on it
 (`crates/runtara-compiler/tests/effect_cases.rs`).
 
-## What is not built
+## Current language and lowering boundaries
 
 A workflow using any of these does not compile, and says so:
 
 - an effect in the function of a collection form other than a mapping form:
   `filter`, `reduce` and the rest take a pure function;
-- an option on a loop or a mapping form other than `:id`, `:name`,
-  `:parallelism` and `:timeout-ms`: it does not parse;
+- metadata options other than those accepted by the form (`:id`, `:name`,
+  `:parallelism`, `:timeout-ms` on mapping forms `mapv`, `pmap`, and
+  `map-indexed` with effects; `:id`, `:name`, and `:timeout-ms` on `loop`
+  with effects, where `:parallelism` and options on a pure `loop` are
+  refused; metadata anywhere else does not parse);
 - a function as an argument or an option of a call that no form of the
   embedder's takes: an effect takes values.

@@ -1,9 +1,8 @@
 # Runtara Compiler Agent Guide
 
 This file is the shared source of truth for coding assistants working in this
-repository. `docs/plan.md` is the plan the work follows: read "How to use this
-document" there first. When the plan and the code disagree, the code is what
-exists; correct the plan in the same change.
+repository. When documentation and the code disagree, the code is what exists;
+update the documentation in the same change.
 
 ## Layout
 
@@ -69,8 +68,7 @@ exists; correct the plan in the same change.
 - `crates/runtara-lisp/tests/language_cases/effect_cases.txt` holds the
   effect cases; its header gives the format.
   `crates/runtara-compiler/tests/effect_cases.rs` runs each with no plug,
-  with the durable plug, and replayed, over the fake host in
-  `tests/common/host.rs`.
+  with the durable plug, and replayed, over the fake host (`runtara-test-host`).
 - A new operator is a variant in `PureExprOp` (`runtara-lisp`), a line in
   `for_each_operator!` and a function in `ops.rs` (`runtara-lisp-rt`), and
   rows in `cases.tsv`.
@@ -80,8 +78,7 @@ exists; correct the plan in the same change.
   that shares with it as it was.
 - `crates/runtara-lisp` is the language: lexer, parser, surface tree,
   kernel, the pure IR the compiler compiles, and the effect
-  declaration type. It was copied from Runtara's `crates/runtara-dsl`; the
-  commit and what changed are in the plan under M1.
+  declaration type. It was derived from Runtara's `crates/runtara-dsl`.
 - `crates/runtara-lisp/tests/language_cases/cases.tsv` is the language's
   specification for pure expressions, all against one input;
   `cases_with_input.tsv` beside it holds the cases that need an input of
@@ -95,8 +92,6 @@ exists; correct the plan in the same change.
   header or in a call's options, is the embedder's to check. Its
   `parse_workflow` attaches comments as notes; `runtara-lisp`'s does not.
 - The test corpus is `crates/runtara-lisp/tests/corpus/*.rt`.
-- The other crates the plan names ("Repository layout" in `docs/plan.md`)
-  are added by the milestone that first needs them.
 - The source the language is drawn from is the sibling checkout `../runtara`.
   Do not change it from a session in this repository unless asked.
 
@@ -135,8 +130,5 @@ cargo test --workspace
 - A new or changed pure function or form comes with its rows in
   `cases.tsv`; a new or changed effectful form, with its effect cases.
 - Make the smallest correct change. Do not claim a check that was not run.
-- What a milestone leaves undone goes under "Carried forward" in
-  `docs/plan.md`, beneath the step that takes it, in the same change. An
-  item listed only in a milestone's own section is lost.
 - Commit, tag or push only when asked. Commit messages carry no tool
   attribution lines.

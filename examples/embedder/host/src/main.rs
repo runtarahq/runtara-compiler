@@ -12,11 +12,13 @@
 //! runtime module, which each call hands a function of this host's to call.
 //!
 //! ```sh
-//! cargo build -p embedder-runtime-module --target wasm32-unknown-unknown --profile wasm-release
-//! cargo run -p embedder-host -- target/wasm32-unknown-unknown/wasm-release/embedder_runtime_module.wasm
+//! cd examples/embedder
+//! cargo build --locked -p embedder-runtime-module --target wasm32-unknown-unknown --profile wasm-release
+//! cargo run --locked -p embedder-host -- target/wasm32-unknown-unknown/wasm-release/embedder_runtime_module.wasm
 //! ```
 
 use std::collections::BTreeMap;
+use std::process::ExitCode;
 
 use runtara_compiler::workflow::{Role, compile_keeping};
 use runtara_lisp::{
@@ -288,11 +290,18 @@ fn run(engine: &Engine, module: &Module, host: Host, input: &Value) -> (u32, Val
     (status, text, store.into_data())
 }
 
-fn main() {
-    let runtime_path = std::env::args()
-        .nth(1)
-        .expect("usage: embedder-host <runtime module .wasm>");
-    let runtime = std::fs::read(&runtime_path).expect("read the runtime module");
+fn main() -> ExitCode {
+    let Some(runtime_path) = std::env::args().nth(1) else {
+        eprintln!("usage: embedder-host <runtime module .wasm>");
+        return ExitCode::from(2);
+    };
+    let runtime = match std::fs::read(&runtime_path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("{runtime_path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let mut effects = EffectDeclarations::new();
     effects
@@ -405,4 +414,5 @@ fn main() {
         ]
     );
     println!("ok");
+    ExitCode::SUCCESS
 }

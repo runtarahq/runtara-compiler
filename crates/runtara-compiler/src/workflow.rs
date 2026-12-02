@@ -5,7 +5,7 @@
 //! [`compile`] is a pure function of a workflow's source, the effect declarations and a
 //! runtime module's bytes. It gives the module and its [`Description`].
 //!
-//! Not yet stable: the interface is fixed when the plan's M7 is done.
+//! Not yet stable: the embedding interface may change across pre-1.0 releases.
 //!
 //! # The module
 //!

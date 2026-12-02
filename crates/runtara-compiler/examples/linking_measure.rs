@@ -281,7 +281,7 @@ fn main() {
         big.call(&mut store, m).unwrap();
     });
     println!(
-        "- `count` of a vector of 10,000 integers, in the module: {:.0} ns a call. The call copies the vector.",
+        "- `count` of a vector of 10,000 integers, in the module: {:.0} ns a call (clones the `Rc`-shared `RVector` handle).",
         wasm_big.as_secs_f64() * 1e9 / f64::from(m)
     );
     let vector = RValue::Vector((0..10_000).map(RValue::Long).collect());
@@ -291,7 +291,7 @@ fn main() {
         }
     });
     println!(
-        "- the same on the host, copying the vector for each call as the module does: {:.0} ns",
+        "- the same on the host, cloning the `Rc`-shared `RVector` handle for each call as the module does: {:.0} ns",
         host_big.as_secs_f64() * 1e9 / f64::from(m)
     );
 }

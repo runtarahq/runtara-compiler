@@ -8,7 +8,8 @@
 //! module:
 //!
 //! ```sh
-//! cargo build -p embedder-runtime-module --target wasm32-unknown-unknown --profile wasm-release
+//! cd examples/embedder
+//! cargo build --locked -p embedder-runtime-module --target wasm32-unknown-unknown --profile wasm-release
 //! ```
 //!
 //! Three things make a crate a runtime module:

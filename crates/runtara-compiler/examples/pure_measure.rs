@@ -1,7 +1,7 @@
 // Copyright (C) 2026 SyncMyOrders Sp. z o.o.
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Compiled pure expressions timed: the measurements `docs/plan.md` records under M4, less
-//! the host walker's column, which went with the walker (M6d).
+//! Benchmarks for compiled pure expressions: compile time, module size, instantiation time,
+//! and end-to-end execution across JSON input and output.
 //!
 //! ```sh
 //! cargo run --release -p runtara-compiler --example pure_measure
