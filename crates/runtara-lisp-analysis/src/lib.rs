@@ -30,7 +30,7 @@ use runtara_lisp::span::Diagnostic;
 pub use format::{format_expr, format_expr_in_workflow, format_workflow, format_workflow_helper};
 pub use notes::ResolvedRun;
 pub use reference::language_reference;
-pub use validate::{ValidationOptions, validate_workflow, validate_workflow_with};
+pub use validate::{ValidationOptions, fold_constant, validate_workflow, validate_workflow_with};
 
 /// Parse a complete workflow file, with its comments attached as notes.
 pub fn parse_workflow(src: &str) -> Result<LispWorkflow, Diagnostic> {

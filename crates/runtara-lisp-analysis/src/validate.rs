@@ -1059,7 +1059,11 @@ fn is_constant(expr: &Expr) -> bool {
 /// that gives a number, a text, a boolean or nil. Nothing is evaluated beyond that: a
 /// collection, a binding, a function and a loop are not folded, and such a constant is known
 /// only when the program runs.
-fn fold_constant(expr: &Expr) -> Option<Value> {
+///
+/// An expression that reads an input or a local, or makes an effect, has none. The operators
+/// are the runtime's own functions, so a folded value is what the compiled program gives.
+/// An embedder's checks of a value written in a call's options or inputs use this.
+pub fn fold_constant(expr: &Expr) -> Option<Value> {
     if !is_constant(expr) {
         return None;
     }
