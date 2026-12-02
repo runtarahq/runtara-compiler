@@ -1193,7 +1193,8 @@ impl<'a, 'd> Emit<'a, 'd> {
     ///
     /// With `overlap` the runs are parallel bodies. Where calls can be started, the items are
     /// taken `limit` at a time: each chunk's bodies run ahead to start their calls, then in
-    /// order.
+    /// order. A chunk with a body that suspended suspends the program before the next
+    /// chunk is begun, so no more than `limit` bodies are ever under way.
     #[allow(clippy::too_many_arguments)]
     fn each(
         &mut self,
@@ -1302,7 +1303,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 I::End,
             ]);
         };
-        if overlap && self.module.ahead {
+        if overlap && (self.module.ahead || limit.is_some()) {
             // A chunk at a time: `br 1` when no item is left, `br 0` for the next chunk.
             self.ops([
                 I::Block(BlockType::Empty),
@@ -1355,6 +1356,12 @@ impl<'a, 'd> Emit<'a, 'd> {
                 },
                 ordered,
             );
+            // A body that waits is still under way: with a limit on how many
+            // overlap, the items after this chunk are not begun until none of
+            // the chunk's bodies is waiting.
+            if limit.is_some() {
+                self.suspend_if(waiting);
+            }
             self.ops([I::Br(0), I::End, I::End]);
         } else {
             self.ops([I::LocalGet(count), I::LocalSet(until)]);

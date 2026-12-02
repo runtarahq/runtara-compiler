@@ -791,6 +791,28 @@ store/get-order {"input": {"id": 2}}
 --- result
 = [10, 20]
 
+=== no more items are under way than the limit, a waiting one among them
+(defn run [data]
+  ^{:parallelism 1} (pmap (fn [id] (let [_ (wf/delay id)] (:total (store/get-order {:id id})))) (:ids data)))
+--- input
+{"ids": [1, 2]}
+--- script
+runtara.core/delay ~> {"timer": 1}
+runtara.core/delay => null
+store/get-order => {"total": 10}
+runtara.core/delay ~> {"timer": 2}
+runtara.core/delay => null
+store/get-order => {"total": 20}
+--- runs
+3
+--- calls
+runtara.core/delay {"input": {"durationMs": 1}}
+store/get-order {"input": {"id": 1}}
+runtara.core/delay {"input": {"durationMs": 2}}
+store/get-order {"input": {"id": 2}}
+--- result
+= [10, 20]
+
 === a loop within its time limit ends as it would without one
 (defn run [data]
   ^{:timeout-ms 1000} (loop [n 0]

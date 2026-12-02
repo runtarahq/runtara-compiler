@@ -257,7 +257,11 @@ the embedder's choice: they do where effects have a `start` import.
 - A plug's "before effect" is called when a call is started, which is
   ahead of its turn; "after effect" is called in order.
 - A body that suspends does not stop the others. The run ends suspended
-  once every body has ended or is waiting, with what would wake each.
+  once every body has ended or is waiting, with what would wake each. Under
+  `:parallelism n` a waiting body is still one of the `n`: the run suspends
+  at the end of a group of `n` items with a body waiting, and the items
+  after it are begun when it is launched again and none of the group
+  waits.
 
 ### Deadlines
 
