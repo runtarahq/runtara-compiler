@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use crate::format::{FmtRecord, Formatted, RecKind, format_workflow_recorded};
 use crate::notes::ResolvedRun;
 use runtara_lisp::ast::LispWorkflow;
-use runtara_lisp::sexpr::{for_each_collection, parse_many_sexprs};
+use runtara_lisp::sexpr::{SExpr, for_each_collection, parse_many_sexprs};
 
 /// Whether a splice kept the source outside the edited forms, or fell back to a full format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,9 +117,17 @@ impl<'a> Ctx<'a> {
         // The span of the form before each form, within the same collection: a binding's
         // pattern is the form before its value.
         let mut prev: HashMap<usize, usize> = HashMap::new();
-        for_each_collection(&forms, &mut |_, children| {
+        // A futures branch's value is the body of its `(future ...)`: the branch is the name
+        // and that whole form, so a branch put after it goes after its closing paren.
+        let mut future_form: HashMap<usize, (usize, usize)> = HashMap::new();
+        for_each_collection(&forms, &mut |enclosing, children| {
             for pair in children.windows(2) {
                 prev.insert(pair[1].span.start, pair[0].span.start);
+            }
+            if let (Some(form), [head, body, ..]) = (enclosing, children)
+                && matches!(&head.node, SExpr::Symbol(s) if s == "future")
+            {
+                future_form.insert(body.span.start, (form.start, form.end));
             }
         });
 
@@ -136,9 +144,10 @@ impl<'a> Ctx<'a> {
                     | RecKind::Helper(s)
                     | RecKind::Run(s)
                     | RecKind::Expr(s) => (s.start, s.end),
-                    RecKind::Binding { key, value } => {
-                        (prev.get(&value.start).copied().unwrap_or(key), value.end)
-                    }
+                    RecKind::Binding { key, value } => match future_form.get(&value.start) {
+                        Some(&(start, end)) => (prev.get(&start).copied().unwrap_or(key), end),
+                        None => (prev.get(&value.start).copied().unwrap_or(key), value.end),
+                    },
                     RecKind::Entry { key, value } => (key.start, value.end),
                     RecKind::CaseArm { lit, value } => (lit.start, value.end),
                 };

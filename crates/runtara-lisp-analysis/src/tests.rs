@@ -1665,3 +1665,57 @@ fn group_e_validation_dataflow_and_diagnostic_fixes() {
     assert!(!err.hint.as_deref().unwrap_or("").contains("breakpoint"));
     assert_eq!(err.span.col, 13, "{err:?}");
 }
+
+/// A branch added to a futures group is spliced after the last branch's whole `(future ...)`
+/// form, not inside it: a branch's place in the source is its name and that form, while its
+/// value is only the form's body.
+#[test]
+fn a_branch_added_to_a_futures_group_splices_after_the_last_future() {
+    let src = "(ns workflow.futures)\n\n(defn run [data]\n  (let [a (future 1) b (future 2)] {:a @a :b @b}))\n";
+    let wf = parse_workflow(src).expect("parses");
+    let mut edited = wf.clone();
+    let Expr::Let { bindings, body } = &mut edited.body.node else {
+        panic!("a futures `let`")
+    };
+    let LetPattern::Ident(group) = &bindings[0].pattern else {
+        panic!("a futures group")
+    };
+    let group = group.node.clone();
+    let Expr::Parallel { branches } = &mut bindings[0].value.node else {
+        panic!("a futures group")
+    };
+    branches.push(ParallelBinding {
+        name: Spanned::new("c".to_string(), Span::default()),
+        value: Spanned::new(Expr::Int(3), Span::default()),
+    });
+    let Expr::Map(entries) = &mut body.node else {
+        panic!("the group's result map")
+    };
+    let read = Expr::KeywordLookup {
+        key: "c".to_string(),
+        target: Box::new(Spanned::new(
+            Expr::Path(PathExpr {
+                root: group,
+                segments: vec![],
+            }),
+            Span::default(),
+        )),
+        default: None,
+    };
+    entries.push((
+        Spanned::new(MapKey::Keyword("c".to_string()), Span::default()),
+        Spanned::new(
+            Expr::PureCall {
+                op: PureOp::Deref,
+                args: vec![Spanned::new(read, Span::default())],
+            },
+            Span::default(),
+        ),
+    ));
+
+    let (spliced, outcome) = crate::splice::splice(src, &[], &wf, &edited);
+    assert_eq!(outcome, crate::splice::SpliceOutcome::Spliced, "{spliced}");
+    assert!(spliced.contains("(future 2)"), "{spliced}");
+    let reparsed = parse_workflow(&spliced).expect("reparses");
+    assert_eq!(format_workflow(&reparsed), format_workflow(&edited));
+}
