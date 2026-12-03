@@ -17,7 +17,7 @@ pub enum Token {
     HashLBrace,
     /// Quote prefix `'`.
     Quote,
-    /// Reader metadata prefix `^`: `^{:k v} form` or `^:k form`.
+    /// Reader metadata prefix `^`: `^{:k v} form`.
     Meta,
     /// Deref prefix `@`: `@x` reads as `(deref x)`.
     Deref,

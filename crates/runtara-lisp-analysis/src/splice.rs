@@ -608,7 +608,8 @@ mod tests {
     #[test]
     fn the_result_means_what_the_edited_tree_means() {
         let (old, new, runs) = with_b(Expr::Int(7));
-        let (text, _) = splice(SRC, &runs, &old, &new);
+        let (text, outcome) = splice(SRC, &runs, &old, &new);
+        assert_eq!(outcome, SpliceOutcome::Spliced, "{text}");
         let (reparsed, _) = parse_workflow_with_notes(&text).unwrap();
         assert_eq!(
             crate::format::format_workflow(&reparsed),
@@ -631,5 +632,317 @@ mod tests {
             })
             .collect();
         assert_eq!(starts, ["(defn run [data]", "b \"old\"]"]);
+    }
+
+    /// Core `format.rs` ↔ `splice.rs` contract: on any canonically formatted workflow, every
+    /// `FmtRecord`'s reconstructed `src_pos` must match `[r.start..r.end]` byte-for-byte.
+    /// This directly prevents `87f1022`-class span mismatches across all constructs.
+    #[test]
+    fn src_pos_matches_recorded_spans_across_corpus_and_fixtures() {
+        use std::path::Path;
+        let mut sources: Vec<(String, String)> = crate::corpus::CORPUS
+            .iter()
+            .map(|e| (e.name.to_string(), e.lisp.to_string()))
+            .collect();
+        sources.push((
+            "EXAMPLE_WORKFLOW".to_string(),
+            crate::reference::EXAMPLE_WORKFLOW.to_string(),
+        ));
+        sources.push(("SRC".to_string(), SRC.to_string()));
+        sources.push((
+            "futures_and_loop_and_case".to_string(),
+            r#";; Workflow header note.
+(ns workflow.all-constructs
+  (:require [runtara.string :as str]
+            [store :as store]))
+
+;; Config note.
+(def config
+  {:name "All constructs"
+   :inputs {:id {:type :string :required true}}})
+
+;; Helper note.
+(defn- add-one [x]
+  (+ x 1))
+
+;; Run note.
+(defn run [{:keys [a b] :or {a 1 b 2}}]
+  (let [;; first future
+        f1 (future (store/get {:id a}))
+        ;; second future
+        f2 (future (store/get {:id b}))
+        ;; as binding with default
+        {:keys [x] :or {x 0} :as all} {:x 10}
+        ;; loop
+        total (loop [;; counter
+                     i 0
+                     acc 0]
+                (if (< i 3)
+                  (recur (add-one i) (+ acc i))
+                  acc))
+        ;; map literal
+        out {;; entry note
+             :f1 @f1
+             :f2 @f2
+             :x x
+             :all all
+             :total total}]
+    (case total
+      ;; arm 0
+      0 :zero
+      ;; arm 3
+      3 out
+      :other)))
+"#
+            .to_string(),
+        ));
+
+        let plain_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("examples/plain");
+        for entry in std::fs::read_dir(&plain_dir).expect("read examples/plain") {
+            let path = entry.expect("dir entry").path();
+            if path.extension().and_then(|s| s.to_str()) == Some("rt") {
+                let text = std::fs::read_to_string(&path).expect("read example");
+                sources.push((path.display().to_string(), text));
+            }
+        }
+
+        for (name, src) in sources {
+            let wf = crate::parse_workflow(&src)
+                .unwrap_or_else(|d| panic!("{name} failed to parse: {d}"));
+            let canon = crate::format::format_workflow(&wf);
+            let (wf2, runs) = parse_workflow_with_notes(&canon)
+                .unwrap_or_else(|d| panic!("{name} canonical failed to parse: {d}\n{canon}"));
+            let rec = format_workflow_recorded(&wf2);
+            assert_eq!(rec.text, canon, "{name} not idempotent");
+            let ctx = Ctx::new(&canon, &runs, &wf2, &rec, &rec)
+                .unwrap_or_else(|| panic!("{name}: Ctx::new returned None"));
+
+            for (i, r) in rec.records.iter().enumerate() {
+                let pos = ctx.src_pos[i].unwrap_or_else(|| {
+                    panic!(
+                        "{name}: record #{i} ({:?}) `{}` had src_pos = None",
+                        r.kind,
+                        &canon[r.start..r.end]
+                    )
+                });
+                assert_eq!(
+                    (pos.start, pos.end),
+                    (r.start, r.end),
+                    "{name}: record #{i} ({:?}) src_pos `{}` != recorded `{}`",
+                    r.kind,
+                    &canon[pos.start..pos.end],
+                    &canon[r.start..r.end],
+                );
+                if let Some(key) = r.kind.note_key()
+                    && rec
+                        .records
+                        .iter()
+                        .position(|other| other.kind.note_key() == Some(key))
+                        == Some(i)
+                {
+                    assert_eq!(
+                        construct_source_start(&canon, &wf2, key),
+                        Some(r.start),
+                        "{name}: construct_source_start mismatch for record #{i} ({:?})",
+                        r.kind
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn splice_handles_default_span_replacement_gaps_notes_and_alias_renames() {
+        use runtara_lisp::ast::{CaseLiteral, LetBinding, LetPattern, MapKey, ParallelBinding};
+        use runtara_lisp::span::{Span, Spanned};
+
+        // 1. Replacing a binding's value with Span::default() keeps its note and splices cleanly.
+        {
+            let (old, runs) = parse_workflow_with_notes(SRC).unwrap();
+            let mut new = old.clone();
+            let Expr::Let { bindings, .. } = &mut new.body.node else {
+                panic!("expected let");
+            };
+            bindings[1].value = Spanned::new(Expr::Str("replaced".into()), Span::default());
+            let (text, outcome) = splice(SRC, &runs, &old, &new);
+            assert_eq!(outcome, SpliceOutcome::Spliced, "{text}");
+            assert!(text.contains(";; About b."), "{text}");
+            assert!(text.contains(";; Keep   this  comment."), "{text}");
+            assert!(text.contains("\"replaced\""), "{text}");
+        }
+
+        // 2. Deleting and inserting let bindings (first, middle, last) + map entries.
+        {
+            let src = r#"(ns t)
+
+;; Keep comment.
+(defn run [data]
+  (let [a 1
+        ;; Note on b.
+        b 2
+        c 3]
+    {:a a :b b :c c}))
+"#;
+            let (old, runs) = parse_workflow_with_notes(src).unwrap();
+            let mut new = old.clone();
+            let Expr::Let { bindings, body } = &mut new.body.node else {
+                panic!("expected let");
+            };
+            // Delete middle binding `b`, append `d 4`.
+            bindings.remove(1);
+            bindings.push(LetBinding {
+                pattern: LetPattern::Ident(Spanned::new("d".into(), Span::default())),
+                value: Spanned::new(Expr::Int(4), Span::default()),
+            });
+            let Expr::Map(entries) = &mut body.node else {
+                panic!("expected map");
+            };
+            entries.remove(1);
+            entries.push((
+                Spanned::new(MapKey::Keyword("d".into()), Span::default()),
+                Spanned::new(Expr::Int(4), Span::default()),
+            ));
+            let (text, outcome) = splice(src, &runs, &old, &new);
+            assert_eq!(outcome, SpliceOutcome::Spliced, "{text}");
+            assert!(text.contains(";; Keep comment."), "{text}");
+            assert!(!text.contains(";; Note on b."), "{text}");
+            assert!(text.contains("d 4"), "{text}");
+        }
+
+        // 3. Futures group: prepend before first future and delete last future.
+        {
+            let src = "(ns t)\n\n;; keep\n(defn run [data]\n  (let [a (future 1) b (future 2)] {:a @a :b @b}))\n";
+            let (old, runs) = parse_workflow_with_notes(src).unwrap();
+            let mut new = old.clone();
+            let Expr::Let { bindings, body } = &mut new.body.node else {
+                panic!("expected let");
+            };
+            let Expr::Parallel { branches } = &mut bindings[0].value.node else {
+                panic!("expected parallel");
+            };
+            branches.pop();
+            branches.insert(
+                0,
+                ParallelBinding {
+                    name: Spanned::new("z".into(), Span::default()),
+                    value: Spanned::new(Expr::Int(0), Span::default()),
+                },
+            );
+            let Expr::Map(entries) = &mut body.node else {
+                panic!("expected map");
+            };
+            entries.pop();
+            let (text, outcome) = splice(src, &runs, &old, &new);
+            assert_eq!(outcome, SpliceOutcome::Spliced, "{text}");
+            assert!(text.contains(";; keep"), "{text}");
+            assert!(text.contains("z (future 0)"), "{text}");
+            assert!(!text.contains("(future 2)"), "{text}");
+        }
+
+        // 4. Case arms: insert & delete.
+        {
+            let src = "(ns t)\n\n;; keep\n(defn run [data]\n  (case (:k data)\n    :a 1\n    :b 2\n    0))\n";
+            let (old, runs) = parse_workflow_with_notes(src).unwrap();
+            let mut new = old.clone();
+            let Expr::Case { arms, .. } = &mut new.body.node else {
+                panic!("expected case");
+            };
+            arms.remove(0);
+            arms.push((
+                Spanned::new(CaseLiteral::Keyword("c".into()), Span::default()),
+                Spanned::new(Expr::Int(3), Span::default()),
+            ));
+            let (text, outcome) = splice(src, &runs, &old, &new);
+            assert_eq!(outcome, SpliceOutcome::Spliced, "{text}");
+            assert!(text.contains(";; keep"), "{text}");
+            assert!(text.contains(":c"), "{text}");
+            assert!(!text.contains(":a"), "{text}");
+        }
+
+        // 5. Non-alphabetical `defn run` `:or` defaults splice cleanly.
+        {
+            let src = "(ns t)\n\n;; keep\n(defn run [{:keys [b a] :or {b 1 a 2}}]\n  (+ a b))\n";
+            let (old, runs) = parse_workflow_with_notes(src).unwrap();
+            let mut new = old.clone();
+            if let Expr::PureCall { args, .. } = &mut new.body.node {
+                args.push(Spanned::new(Expr::Int(3), Span::default()));
+            }
+            let (text, outcome) = splice(src, &runs, &old, &new);
+            assert_eq!(outcome, SpliceOutcome::Spliced, "{text}");
+            assert!(text.contains(";; keep"), "{text}");
+            assert!(text.contains(":or {b 1 a 2}"), "{text}");
+        }
+
+        // 6. Renaming a custom `:require` alias invalidates stale sugar prefixes (including point-free).
+        {
+            let src = "(ns t\n  (:require [runtara.string :as s]))\n\n(defn run [data]\n  (when (:ok data)\n    (mapv s/trim (:xs data))))\n";
+            let (old, runs) = parse_workflow_with_notes(src).unwrap();
+            let mut new = old.clone();
+            new.requires[0].alias = Some("str".to_string());
+            let formatted = crate::format::format_workflow(&new);
+            assert!(formatted.contains("str/trim"), "{formatted}");
+            assert!(!formatted.contains("s/trim"), "{formatted}");
+            crate::parse_workflow(&formatted).expect("formatted reparses");
+            let (spliced, _) = splice(src, &runs, &old, &new);
+            assert!(!spliced.contains("s/trim"), "{spliced}");
+            crate::parse_workflow(&spliced).expect("spliced reparses");
+        }
+
+        // 7. Notes above `:or` destructuring bindings with `:as` or vector nesting are not hijacked into `:or`.
+        {
+            let src = r#"(ns t)
+
+(defn run [data]
+  (let [;; about all
+        {:keys [x] :or {x 1} :as all} data
+        ;; about pair
+        [{:keys [y] :or {y 2}}] [data]]
+    [x y all]))
+"#;
+            let wf = crate::parse_workflow(src).unwrap();
+            let formatted = crate::format::format_workflow(&wf);
+            assert!(
+                formatted.contains(";; about all\n        {:keys [x] :or {x 1} :as all}"),
+                "{formatted}"
+            );
+            assert!(
+                formatted.contains(";; about pair\n        [{:keys [y] :or {y 2}}]"),
+                "{formatted}"
+            );
+            assert_eq!(
+                crate::format::format_workflow(&crate::parse_workflow(&formatted).unwrap()),
+                formatted
+            );
+        }
+    }
+
+    /// Found by `grammar_props`: `(-> ...)` / `(->> ...)` must preserve the outer form's closing
+    /// paren in its span so splicing a map entry or binding after it lands outside `)`.
+    #[test]
+    fn splicing_after_threading_form_lands_outside_its_closing_paren() {
+        use runtara_lisp::ast::MapKey;
+        use runtara_lisp::span::{Span, Spanned};
+        let src = "(ns workflow.thread-splice)\n\n;; keep\n(defn run [data]\n  {:a 1 :b (-> {:x 1} (assoc :y 2) (assoc :z 3))})\n";
+        let (wf, runs) = parse_workflow_with_notes(src).unwrap();
+        let mut edited = wf.clone();
+        if let Expr::Map(entries) = &mut edited.body.node {
+            entries.push((
+                Spanned::new(MapKey::Keyword("c".into()), Span::default()),
+                Spanned::new(Expr::Int(99), Span::default()),
+            ));
+        }
+        let (spliced, outcome) = splice(src, &runs, &wf, &edited);
+        assert_eq!(outcome, SpliceOutcome::Spliced, "{spliced}");
+        assert!(spliced.contains(";; keep"), "{spliced}");
+        assert!(spliced.contains("(assoc :z 3))"), "{spliced}");
+        let reparsed = crate::parse_workflow(&spliced).expect("reparses");
+        assert_eq!(
+            crate::format::format_workflow(&reparsed),
+            crate::format::format_workflow(&edited)
+        );
     }
 }

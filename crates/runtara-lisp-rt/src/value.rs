@@ -1206,12 +1206,16 @@ pub fn encode_exact(v: &RValue) -> Value {
         RValue::Nil => Value::Null,
         RValue::Bool(b) => Value::Bool(*b),
         RValue::Long(n) => Value::from(*n),
-        RValue::BigInt(n) => n
-            .to_i64()
-            .map(Value::from)
-            .or_else(|| n.to_u64().map(Value::from))
-            .unwrap_or(Value::Null),
-        RValue::Double(f) => Number::from_f64(*f).map_or(Value::Null, Value::Number),
+        RValue::BigInt(n) => tagged("~n", Value::String(n.to_string())),
+        RValue::Double(f) => {
+            if !f.is_finite() {
+                Value::Null
+            } else if f.fract() == 0.0 && f.abs() >= (1i64 << 53) as f64 {
+                Number::from_f64(*f).map_or(Value::Null, |n| tagged("~f", Value::Number(n)))
+            } else {
+                Number::from_f64(*f).map_or(Value::Null, Value::Number)
+            }
+        }
         RValue::Str(s) => Value::String(s.clone().to_string()),
         RValue::Vector(items) => all(items),
         RValue::Set(set) => tagged(
@@ -1247,6 +1251,19 @@ pub fn decode_exact(v: &Value) -> VResult<RValue> {
         Value::String(s) => RValue::Str(s.clone().into()),
         Value::Array(_) => RValue::Vector(items(v)?.into()),
         Value::Object(obj) => {
+            if obj.len() == 1
+                && let Some(s) = obj.get("~n").and_then(Value::as_str)
+            {
+                let big = s
+                    .parse::<BigInt>()
+                    .map_err(|_| ValueError(format!("invalid carried bigint `{s}`")))?;
+                return Ok(RValue::BigInt(big));
+            }
+            if obj.len() == 1
+                && let Some(f) = obj.get("~f").and_then(Value::as_f64)
+            {
+                return Ok(RValue::Double(f));
+            }
             if let Some(entries) = obj.get("~m") {
                 let mut map = RMap::new();
                 for entry in entries
@@ -1261,7 +1278,9 @@ pub fn decode_exact(v: &Value) -> VResult<RValue> {
                 return Ok(RValue::Map(map));
             }
             let Some(x) = obj.get("~s").filter(|_| obj.len() == 1) else {
-                return err("a carried object is a set (`~s`) or a map (`~m`)");
+                return err(
+                    "a carried object is a set (`~s`), a map (`~m`), a bigint (`~n`), or a float (`~f`)",
+                );
             };
             let mut set = RSet::new();
             for item in items(x)? {

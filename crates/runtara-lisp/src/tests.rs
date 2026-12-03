@@ -685,6 +685,21 @@ fn every_sugar_head_has_an_example() {
             "sugar head `{head}` has no example in SUGAR_EXAMPLES"
         );
     }
+    for (head, expr) in SUGAR_EXAMPLES {
+        assert!(
+            crate::parse::SUGAR_HEADS.contains(head),
+            "SUGAR_EXAMPLES entry `{head}` is not in SUGAR_HEADS"
+        );
+        let src = format!(
+            "(ns workflow.sugar-test\n  (:require [runtara.string :as str]))\n\n(defn run [data]\n  {expr})\n"
+        );
+        let wf = parse_workflow(&src)
+            .unwrap_or_else(|d| panic!("SUGAR_EXAMPLES `{head}` failed to parse: {d}\n{src}"));
+        assert!(
+            wf.surface.written(wf.body.span, &wf.body.node).is_some(),
+            "SUGAR_EXAMPLES `{head}` did not record a matching surface form"
+        );
+    }
 }
 
 #[test]

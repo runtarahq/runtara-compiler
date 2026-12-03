@@ -229,22 +229,11 @@ impl SExprParser {
                     full_span,
                 )
             }
-            // `^meta form` reads as `(^ meta form)`; `^:k` is `^{:k true}`. The parser decides
-            // which forms take metadata.
+            // `^{...} form` reads as `(^ {...} form)`. The parser decides which forms take metadata.
             Token::Meta => {
                 let meta = self.parse_one()?.ok_or_else(|| {
                     Diagnostic::error("L005", "expected metadata after `^`", span)
                 })?;
-                let meta = match meta.node {
-                    SExpr::Keyword(_) => Spanned::new(
-                        SExpr::Map(vec![(
-                            meta.clone(),
-                            Spanned::new(SExpr::Bool(true), meta.span),
-                        )]),
-                        meta.span,
-                    ),
-                    _ => meta,
-                };
                 let form = self.parse_one()?.ok_or_else(|| {
                     Diagnostic::error("L005", "expected a form after its metadata", meta.span)
                 })?;

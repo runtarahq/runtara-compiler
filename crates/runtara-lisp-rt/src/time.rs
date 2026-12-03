@@ -66,10 +66,31 @@ fn str_arg<'a>(v: &'a RValue, op: &'static str, expected: &'static str) -> R<&'a
     })
 }
 
-/// Keywords evaluate to their name; accept a leading `:` as well.
+/// Valid unit names accepted by `time/plus`, `time/between`, and `time/round`.
+pub const UNITS: &[&str] = &[
+    "millis", "seconds", "minutes", "hours", "days", "weeks", "months", "years",
+];
+
+/// Valid rounding mode names accepted by `time/round`.
+pub const MODES: &[&str] = &["floor", "ceil", "half-expand"];
+
+/// Valid field names accepted by `time/field`.
+pub const FIELDS: &[&str] = &[
+    "year",
+    "month",
+    "day",
+    "hour",
+    "minute",
+    "second",
+    "millis",
+    "day-of-week",
+    "day-of-year",
+    "offset-seconds",
+];
+
+/// Keywords evaluate to their name (without a leading `:`).
 fn keyword_arg<'a>(v: &'a RValue, op: &'static str) -> R<&'a str> {
-    let s = str_arg(v, op, "a keyword")?;
-    Ok(s.strip_prefix(':').unwrap_or(s))
+    str_arg(v, op, "a keyword")
 }
 
 /// `"UTC"`, `"Z"`, `"+05:30"`, `"-08"`, `"+0530"`, or an IANA name.
@@ -436,7 +457,7 @@ enum TimeUnit {
 impl TimeUnit {
     fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "millis" | "milliseconds" => Self::Millis,
+            "millis" => Self::Millis,
             "seconds" => Self::Seconds,
             "minutes" => Self::Minutes,
             "hours" => Self::Hours,
@@ -752,9 +773,10 @@ mod tests {
         let next = plus(&[val!(before), val!(1), val!("days"), val!("Europe/Warsaw")]).unwrap();
         assert_eq!(whole_i64(&next).unwrap() - before, 23 * 3_600_000);
         assert_val!(
-            plus(&[val!(0), val!(-90), val!(":minutes")]).unwrap(),
+            plus(&[val!(0), val!(-90), val!("minutes")]).unwrap(),
             val!(-5_400_000)
         );
+        assert!(plus(&[val!(0), val!(-90), val!(":minutes")]).is_err());
         assert!(plus(&[val!(0), val!(1), val!("fortnights")]).is_err());
     }
 

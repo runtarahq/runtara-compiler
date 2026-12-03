@@ -1422,7 +1422,8 @@ fn group_d_formatter_and_splice_round_trip_fixes() {
             Spanned::new(Expr::Int(99), Span::default()),
         );
     }
-    let (spliced, _) = crate::splice::splice(src, &[], &wf, &edited);
+    let (spliced, outcome) = crate::splice::splice(src, &[], &wf, &edited);
+    assert_eq!(outcome, crate::splice::SpliceOutcome::Spliced, "{spliced}");
     assert!(spliced.contains(":or {x 99} :as all"), "{spliced}");
     let reparsed = parse_workflow(&spliced).expect("reparses");
     assert_eq!(format_workflow(&reparsed), format_workflow(&edited));

@@ -1144,9 +1144,10 @@ impl<'a, 'd> Emit<'a, 'd> {
 
     /// Bodies that may overlap, run in order. Each is an entry in the path.
     fn parallel(&mut self, bodies: &[(String, GExpr)], depth: u32) {
-        let [waiting, scopes, entry] = std::array::from_fn(|_| self.local());
+        let [waiting, scopes, entry, result] = std::array::from_fn(|_| self.local());
         let values: Vec<u32> = bodies.iter().map(|_| self.local()).collect();
         self.ops([I::I32Const(0), I::LocalSet(waiting)]);
+        self.rt("rt_scope_enter");
         self.rt("rt_scope_depth");
         self.op(I::LocalSet(scopes));
         self.enter_path();
@@ -1184,7 +1185,11 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.place(depth);
         self.op(I::I32Const(bodies.len() as i32));
         self.rt("rt_map");
-        self.free(&[waiting, scopes, entry]);
+        self.op(I::LocalSet(result));
+        self.survivor(result, depth);
+        self.leave_scope();
+        self.op(I::LocalGet(result));
+        self.free(&[waiting, scopes, entry, result]);
         self.free(&values);
     }
 
@@ -1407,9 +1412,13 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.ops([I::LocalTee(caught), I::I32Eqz, I::If(BlockType::Empty)]);
         self.fail();
         self.op(I::End);
-        self.bound.push((handler.error.clone(), caught));
+        if handler.error != "_" {
+            self.bound.push((handler.error.clone(), caught));
+        }
         self.expr(&handler.body, depth);
-        self.bound.pop();
+        if handler.error != "_" {
+            self.bound.pop();
+        }
         self.op(I::End);
         self.free(&[scopes, caught]);
     }

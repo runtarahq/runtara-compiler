@@ -648,30 +648,60 @@ impl<'a> Analyzer<'a> {
             }
             Expr::Vector(items) | Expr::Set(items) if expr.is_effectful() => {
                 let mut last = ExprOutcome::default();
+                let mut pure_siblings = Vec::new();
                 for item in items {
-                    let out = self.walk_expr(&item.node, scope, tail_consumer);
-                    if out.terminal_node_id.is_some() {
-                        last = out;
+                    if item.node.is_effectful() || tail_consumer.is_some() {
+                        let out = self.walk_expr(&item.node, scope, tail_consumer);
+                        if out.terminal_node_id.is_some() {
+                            last = out;
+                        }
+                    } else {
+                        pure_siblings.push(&item.node);
+                    }
+                }
+                if let Some(consumer) = last.terminal_node_id.as_deref() {
+                    for sib in pure_siblings {
+                        self.collect_pure_reads(sib, consumer, scope);
                     }
                 }
                 last
             }
             Expr::Map(entries) if expr.is_effectful() => {
                 let mut last = ExprOutcome::default();
+                let mut pure_siblings = Vec::new();
                 for (_, val) in entries {
-                    let out = self.walk_expr(&val.node, scope, tail_consumer);
-                    if out.terminal_node_id.is_some() {
-                        last = out;
+                    if val.node.is_effectful() || tail_consumer.is_some() {
+                        let out = self.walk_expr(&val.node, scope, tail_consumer);
+                        if out.terminal_node_id.is_some() {
+                            last = out;
+                        }
+                    } else {
+                        pure_siblings.push(&val.node);
+                    }
+                }
+                if let Some(consumer) = last.terminal_node_id.as_deref() {
+                    for sib in pure_siblings {
+                        self.collect_pure_reads(sib, consumer, scope);
                     }
                 }
                 last
             }
             Expr::PureCall { args, .. } if expr.is_effectful() => {
                 let mut last = ExprOutcome::default();
+                let mut pure_siblings = Vec::new();
                 for a in args {
-                    let out = self.walk_expr(&a.node, scope, tail_consumer);
-                    if out.terminal_node_id.is_some() {
-                        last = out;
+                    if a.node.is_effectful() || tail_consumer.is_some() {
+                        let out = self.walk_expr(&a.node, scope, tail_consumer);
+                        if out.terminal_node_id.is_some() {
+                            last = out;
+                        }
+                    } else {
+                        pure_siblings.push(&a.node);
+                    }
+                }
+                if let Some(consumer) = last.terminal_node_id.as_deref() {
+                    for sib in pure_siblings {
+                        self.collect_pure_reads(sib, consumer, scope);
                     }
                 }
                 last
@@ -679,11 +709,29 @@ impl<'a> Analyzer<'a> {
             Expr::KeywordLookup {
                 target, default, ..
             } if expr.is_effectful() => {
-                let mut last = self.walk_expr(&target.node, scope, tail_consumer);
-                if let Some(def) = default {
-                    let out = self.walk_expr(&def.node, scope, tail_consumer);
+                let mut last = ExprOutcome::default();
+                let mut pure_siblings = Vec::new();
+                if target.node.is_effectful() || tail_consumer.is_some() {
+                    let out = self.walk_expr(&target.node, scope, tail_consumer);
                     if out.terminal_node_id.is_some() {
                         last = out;
+                    }
+                } else {
+                    pure_siblings.push(&target.node);
+                }
+                if let Some(def) = default {
+                    if def.node.is_effectful() || tail_consumer.is_some() {
+                        let out = self.walk_expr(&def.node, scope, tail_consumer);
+                        if out.terminal_node_id.is_some() {
+                            last = out;
+                        }
+                    } else {
+                        pure_siblings.push(&def.node);
+                    }
+                }
+                if let Some(consumer) = last.terminal_node_id.as_deref() {
+                    for sib in pure_siblings {
+                        self.collect_pure_reads(sib, consumer, scope);
                     }
                 }
                 last

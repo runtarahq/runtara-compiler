@@ -509,14 +509,26 @@ pub fn parse_body_with_requires_and_helpers(
     Ok(expr)
 }
 
+fn is_valid_namespace_symbol(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('/')
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && !s.contains("..")
+        && !s.starts_with("__")
+        && !matches!(s, "&" | "_")
+}
+
 pub fn parse_let_pattern_str(
     src: &str,
     requires: &[RequireSpec],
     helpers: &[LispHelper],
 ) -> Result<LetPattern, Diagnostic> {
     let sexpr = parse_single_sexpr(src)?;
-    with_requires(requires, || {
-        with_helpers_and_current(helpers, None, || parse_let_pattern(&sexpr, "let"))
+    with_synth_counter(|| {
+        with_requires(requires, || {
+            with_helpers_and_current(helpers, None, || parse_let_pattern(&sexpr, "let"))
+        })
     })
 }
 
@@ -533,15 +545,7 @@ pub fn parse_ident_str(src: &str, role: &str) -> Result<Spanned<String>, Diagnos
 pub fn parse_namespace_str(src: &str) -> Result<String, Diagnostic> {
     let sexpr = parse_single_sexpr(src)?;
     match &sexpr.node {
-        SExpr::Symbol(s)
-            if !s.is_empty()
-                && !s.contains('/')
-                && !s.starts_with('.')
-                && !s.ends_with('.')
-                && !s.contains("..") =>
-        {
-            Ok(s.clone())
-        }
+        SExpr::Symbol(s) if is_valid_namespace_symbol(s) => Ok(s.clone()),
         _ => Err(Diagnostic::error(
             "L020",
             format!("expected a valid namespace symbol, got `{src}`"),
@@ -556,31 +560,33 @@ pub fn parse_run_data_param_str(
     helpers: &[LispHelper],
 ) -> Result<DataParam, Diagnostic> {
     let sexpr = parse_single_sexpr(src)?;
-    with_requires(requires, || {
-        with_helpers_and_current(helpers, None, || match &sexpr.node {
-            SExpr::Symbol(s) => {
-                let ident = expect_ident(&sexpr, "run data parameter")?;
-                if s == "_" {
-                    Ok(DataParam::Wildcard)
-                } else {
-                    Ok(DataParam::Ident(ident.node))
+    with_synth_counter(|| {
+        with_requires(requires, || {
+            with_helpers_and_current(helpers, None, || match &sexpr.node {
+                SExpr::Symbol(s) => {
+                    let ident = expect_ident(&sexpr, "run data parameter")?;
+                    if s == "_" {
+                        Ok(DataParam::Wildcard)
+                    } else {
+                        Ok(DataParam::Ident(ident.node))
+                    }
                 }
-            }
-            SExpr::Map(entries) => {
-                let (keys, defaults) = parse_keys_destructuring(entries, sexpr.span)?;
-                Ok(DataParam::Destructured {
-                    keys: keys.into_iter().map(|k| k.node).collect(),
-                    defaults,
-                })
-            }
-            other => Err(Diagnostic::error(
-                "L020",
-                format!(
-                    "`defn run` first parameter must be a symbol (e.g. `data`), `_`, or `{{:keys [...]}}`, got {}",
-                    other.kind_name()
-                ),
-                sexpr.span,
-            )),
+                SExpr::Map(entries) => {
+                    let (keys, defaults) = parse_keys_destructuring(entries, sexpr.span)?;
+                    Ok(DataParam::Destructured {
+                        keys: keys.into_iter().map(|k| k.node).collect(),
+                        defaults,
+                    })
+                }
+                other => Err(Diagnostic::error(
+                    "L020",
+                    format!(
+                        "`defn run` first parameter must be a symbol (e.g. `data`), `_`, or `{{:keys [...]}}`, got {}",
+                        other.kind_name()
+                    ),
+                    sexpr.span,
+                )),
+            })
         })
     })
 }
@@ -617,7 +623,8 @@ pub fn parse_run_ctx_param_str(src: &str) -> Result<Option<CtxParam>, Diagnostic
                             k.node
                         ),
                         k.span,
-                    ));
+                    )
+                    .with_hint("valid second-parameter context keys are `variables` and `run`"));
                 }
             }
             Ok(Some(CtxParam::Destructured(
@@ -641,34 +648,39 @@ pub fn parse_schema_condition_str(
     helpers: &[LispHelper],
 ) -> Result<SchemaCondition, Diagnostic> {
     let sexpr = parse_single_sexpr(src)?;
-    with_requires(requires, || {
-        with_helpers_and_current(helpers, None, || {
-            let is_fn_form = matches!(
-                &sexpr.node,
-                SExpr::List(items)
-                    if matches!(items.first().map(|s| &s.node), Some(SExpr::Symbol(s)) if s == "fn")
-            );
-            if is_fn_form {
-                let (mut params, body) =
-                    parse_callback_fn(&sexpr, 1, 1, true, true, "schema condition")?;
-                Ok(SchemaCondition {
-                    param: params.remove(0),
-                    body: Box::new(body),
-                })
-            } else {
-                let body = lower_expr(&sexpr)?;
-                if body.node.is_effectful() {
-                    return Err(Diagnostic::error(
-                        "L030",
-                        "schema condition must be pure",
-                        body.span,
-                    ));
+    with_synth_counter(|| {
+        with_requires(requires, || {
+            with_helpers_and_current(helpers, None, || {
+                let is_callback = matches!(
+                    &sexpr.node,
+                    SExpr::Keyword(_) | SExpr::Set(_) | SExpr::Symbol(_)
+                ) || matches!(
+                    &sexpr.node,
+                    SExpr::List(items)
+                        if matches!(items.first().map(|s| &s.node), Some(SExpr::Symbol(s)) if s == "fn")
+                );
+                if is_callback {
+                    let (mut params, body) =
+                        parse_callback_fn(&sexpr, 1, 1, true, true, "schema condition")?;
+                    Ok(SchemaCondition {
+                        param: params.remove(0),
+                        body: Box::new(body),
+                    })
+                } else {
+                    let body = lower_expr(&sexpr)?;
+                    if body.node.is_effectful() {
+                        return Err(Diagnostic::error(
+                            "L030",
+                            "schema condition must be pure",
+                            body.span,
+                        ));
+                    }
+                    Ok(SchemaCondition {
+                        param: Spanned::new("form".to_string(), Span::default()),
+                        body: Box::new(body),
+                    })
                 }
-                Ok(SchemaCondition {
-                    param: Spanned::new("form".to_string(), Span::default()),
-                    body: Box::new(body),
-                })
-            }
+            })
         })
     })
 }
@@ -787,6 +799,14 @@ fn parse_workflow_forms(forms: &[Spanned<SExpr>]) -> Result<LispWorkflow, Diagno
                 requires = reqs;
             }
             "def" => {
+                if run_form.is_some() {
+                    return Err(Diagnostic::error(
+                        "L020",
+                        "`(def config ...)` must be defined before `(defn run ...)`",
+                        form.span,
+                    )
+                    .with_hint("move `(def config ...)` above `(defn run ...)`"));
+                }
                 if items.len() != 3 {
                     return Err(Diagnostic::error(
                         "L020",
@@ -976,15 +996,7 @@ fn parse_ns_form(
         ));
     }
     let ns_sym = match &items[1].node {
-        SExpr::Symbol(s)
-            if !s.is_empty()
-                && !s.contains('/')
-                && !s.starts_with('.')
-                && !s.ends_with('.')
-                && !s.contains("..") =>
-        {
-            s.clone()
-        }
+        SExpr::Symbol(s) if is_valid_namespace_symbol(s) => s.clone(),
         _ => {
             return Err(Diagnostic::error(
                 "L020",
@@ -1127,7 +1139,7 @@ fn parse_single_require_spec(sexpr: &Spanned<SExpr>) -> Result<RequireSpec, Diag
             ns_sym.node.replace('/', ".")
         )));
     }
-    if ns_sym.node.starts_with('.') || ns_sym.node.ends_with('.') || ns_sym.node.contains("..") {
+    if !is_valid_namespace_symbol(&ns_sym.node) {
         return Err(Diagnostic::error(
             "L013",
             format!("malformed module namespace `{}`", ns_sym.node),
@@ -1514,6 +1526,13 @@ fn lower_expr(sexpr: &Spanned<SExpr>) -> Result<Spanned<Expr>, Diagnostic> {
             "write data literals directly; quotes are only used in REPL `(require '[...])`",
         )),
         SExpr::Symbol(s) => {
+            if s.starts_with("__") && !ALLOW_INTERNAL_IDENTS.with(std::cell::Cell::get) {
+                return Err(Diagnostic::error(
+                    "L020",
+                    format!("identifier `{s}` uses reserved `__` prefix"),
+                    span,
+                ));
+            }
             if s.contains('/') {
                 return Err(Diagnostic::error(
                     "L013",
@@ -2081,22 +2100,7 @@ fn lower_pure_call(
 /// Check literal `runtara.time` arguments (pattern, unit, rounding mode,
 /// field, zone) at parse time, so a mistake is reported before anything runs.
 fn check_time_literals(op: PureOp, args: &[Spanned<Expr>]) -> Result<(), Diagnostic> {
-    const UNITS: &[&str] = &[
-        "millis", "seconds", "minutes", "hours", "days", "weeks", "months", "years",
-    ];
-    const MODES: &[&str] = &["floor", "ceil", "half-expand"];
-    const FIELDS: &[&str] = &[
-        "year",
-        "month",
-        "day",
-        "hour",
-        "minute",
-        "second",
-        "millis",
-        "day-of-week",
-        "day-of-year",
-        "offset-seconds",
-    ];
+    use runtara_lisp_rt::time::{FIELDS, MODES, UNITS};
     let literal = |i: usize| match args.get(i).map(|a| &a.node) {
         Some(Expr::Keyword(s) | Expr::Str(s)) => Some((s.as_str(), args[i].span)),
         _ => None,
@@ -2137,7 +2141,7 @@ fn check_time_literals(op: PureOp, args: &[Spanned<Expr>]) -> Result<(), Diagnos
     match op {
         PureOp::TimeParse | PureOp::TimeFormatIso => zone(1),
         PureOp::TimeFormat => {
-            if let Some(Expr::Str(pattern)) = args.get(1).map(|a| &a.node)
+            if let Some(Expr::Str(pattern) | Expr::Keyword(pattern)) = args.get(1).map(|a| &a.node)
                 && let Err(msg) = runtara_lisp_rt::time::check_pattern(pattern)
             {
                 return Err(Diagnostic::error(
@@ -3723,6 +3727,33 @@ fn lower_first_or_second(
     Ok(pure(op, vec![lower_expr(&items[1])?], span))
 }
 
+/// Reject any user-written `__`-prefixed symbol anywhere inside `sexpr` before splicing it
+/// into an internal desugaring template lowered under `with_internal_idents`.
+fn forbid_internal_idents(sexpr: &Spanned<SExpr>) -> Result<(), Diagnostic> {
+    match &sexpr.node {
+        SExpr::Symbol(s) if s.starts_with("__") => Err(Diagnostic::error(
+            "L020",
+            format!("identifier `{s}` uses reserved `__` prefix"),
+            sexpr.span,
+        )),
+        SExpr::List(items) | SExpr::Vector(items) | SExpr::Set(items) => {
+            for item in items {
+                forbid_internal_idents(item)?;
+            }
+            Ok(())
+        }
+        SExpr::Map(entries) => {
+            for (k, v) in entries {
+                forbid_internal_idents(k)?;
+                forbid_internal_idents(v)?;
+            }
+            Ok(())
+        }
+        SExpr::Quote(inner) => forbid_internal_idents(inner),
+        _ => Ok(()),
+    }
+}
+
 fn lower_update(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>, Diagnostic> {
     if items.len() < 4 {
         return Err(Diagnostic::error(
@@ -3809,6 +3840,10 @@ fn lower_update(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>, D
         // Desugar `(update m k f extra...)` to `(f (get __upd_m __upd_k) extra...)`
         // so PureOps (`inc`, `+`, `conj`, `assoc`, ...), `:keyword`, `defn-` helpers,
         // `first`/`second`, and `str/*` all work uniformly.
+        forbid_internal_idents(fn_sexpr)?;
+        for extra in extra_sexprs {
+            forbid_internal_idents(extra)?;
+        }
         let get_sexpr = Spanned::new(
             SExpr::List(vec![
                 Spanned::new(SExpr::Symbol("get".to_string()), span),
@@ -3821,7 +3856,7 @@ fn lower_update(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>, D
         call_items.push(fn_sexpr.clone());
         call_items.push(get_sexpr);
         call_items.extend_from_slice(extra_sexprs);
-        lower_expr(&Spanned::new(SExpr::List(call_items), span))?
+        with_internal_idents(|| lower_expr(&Spanned::new(SExpr::List(call_items), span)))?
     };
 
     let assoc_expr = Spanned::new(
@@ -3931,6 +3966,10 @@ fn lower_update_in(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>
         );
         let_in(pre_bindings, inner, span)
     } else {
+        forbid_internal_idents(fn_sexpr)?;
+        for extra in extra_sexprs {
+            forbid_internal_idents(extra)?;
+        }
         let get_in_sexpr = Spanned::new(
             SExpr::List(vec![
                 Spanned::new(SExpr::Symbol("get-in".to_string()), span),
@@ -3943,7 +3982,7 @@ fn lower_update_in(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>
         call_items.push(fn_sexpr.clone());
         call_items.push(get_in_sexpr);
         call_items.extend_from_slice(extra_sexprs);
-        lower_expr(&Spanned::new(SExpr::List(call_items), span))?
+        with_internal_idents(|| lower_expr(&Spanned::new(SExpr::List(call_items), span)))?
     };
 
     let assoc_in_expr = Spanned::new(
@@ -4020,15 +4059,18 @@ fn lower_some_thread(
         ));
     }
     if items.len() == 2 {
-        return lower_expr(&items[1]);
+        let mut out = lower_expr(&items[1])?;
+        out.span = span;
+        return Ok(out);
     }
     let tmp = "__some_thread".to_string();
     let tmp_sym = Spanned::new(SExpr::Symbol(tmp.clone()), span);
     let mut step_exprs: Vec<Spanned<Expr>> = Vec::with_capacity(items.len() - 1);
     step_exprs.push(lower_expr(&items[1])?);
     for form in &items[2..] {
+        forbid_internal_idents(form)?;
         let threaded = thread_one_step(form, tmp_sym.clone(), thread_first, name, span)?;
-        step_exprs.push(lower_expr(&threaded)?);
+        step_exprs.push(with_internal_idents(|| lower_expr(&threaded))?);
     }
 
     // Build nested right-to-left:
@@ -4086,7 +4128,9 @@ fn lower_cond_thread(
         ));
     }
     if items.len() == 2 {
-        return lower_expr(&items[1]);
+        let mut out = lower_expr(&items[1])?;
+        out.span = span;
+        return Ok(out);
     }
     let tmp = "__cond_thread".to_string();
     let tmp_sym = Spanned::new(SExpr::Symbol(tmp.clone()), span);
@@ -4104,8 +4148,9 @@ fn lower_cond_thread(
     });
     for pair in items[2..].as_chunks::<2>().0 {
         let test = lower_expr(&pair[0])?;
+        forbid_internal_idents(&pair[1])?;
         let threaded = thread_one_step(&pair[1], tmp_sym.clone(), thread_first, name, span)?;
-        let then_expr = lower_expr(&threaded)?;
+        let then_expr = with_internal_idents(|| lower_expr(&threaded))?;
         let step_if = Spanned::new(
             Expr::If {
                 cond: Box::new(test),
@@ -4319,6 +4364,8 @@ fn merge_sort(
             ));
         }
     }
+    // Validate `coll` outside `with_internal_idents` so user code cannot bypass `__` reservation.
+    let _ = lower_expr(coll)?;
     let at = |node: SExpr| Spanned::new(node, span);
     let symbol = |name: &str| at(SExpr::Symbol(name.to_string()));
     let list = |items: Vec<Spanned<SExpr>>| at(SExpr::List(items));
@@ -5208,7 +5255,9 @@ fn lower_thread_first(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Ex
             _ => Spanned::new(SExpr::List(vec![form.clone(), acc]), span.merge(form.span)),
         };
     }
-    lower_expr(&acc)
+    let mut out = lower_expr(&acc)?;
+    out.span = span;
+    Ok(out)
 }
 
 fn lower_thread_last(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>, Diagnostic> {
@@ -5238,7 +5287,9 @@ fn lower_thread_last(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Exp
             _ => Spanned::new(SExpr::List(vec![form.clone(), acc]), span.merge(form.span)),
         };
     }
-    lower_expr(&acc)
+    let mut out = lower_expr(&acc)?;
+    out.span = span;
+    Ok(out)
 }
 
 fn lower_case(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>, Diagnostic> {
@@ -5542,21 +5593,31 @@ fn lower_vec(items: &[Spanned<SExpr>], span: Span) -> Result<Spanned<Expr>, Diag
         {
             return lower_map_indexed(inner, span, SplitSyntax::VecMapIndexed);
         }
-        // `(vec ^{opts} (map-indexed ...))`
-        if let [head, meta, form] = inner.as_slice()
+        // `(vec ^{opts} ... (map-indexed ...))`
+        let mut metas = Vec::new();
+        let mut cur = &items[1];
+        while let SExpr::List(parts) = &cur.node
+            && let [head, meta, form] = parts.as_slice()
             && matches!(&head.node, SExpr::Symbol(s) if s == "^")
-            && let SExpr::List(mi) = &form.node
+        {
+            metas.push(meta);
+            cur = form;
+        }
+        if !metas.is_empty()
+            && let SExpr::List(mi) = &cur.node
             && matches!(mi.first().map(|f| &f.node), Some(SExpr::Symbol(s)) if s == "map-indexed")
         {
             let mut lowered = lower_map_indexed(mi, span, SplitSyntax::VecMapIndexed)?;
             if let Expr::Split(split) = &mut lowered.node {
-                apply_split_options(split, meta, "metadata")?;
+                for meta in metas.into_iter().rev() {
+                    apply_split_options(split, meta, "metadata")?;
+                }
                 return Ok(lowered);
             }
             return Err(Diagnostic::error(
                 "L010",
                 "metadata `^{...}` is only read on a `mapv`, `pmap`, `map-indexed`, or `loop` with an effect",
-                meta.span,
+                metas[0].span,
             ));
         }
     }

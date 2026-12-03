@@ -78,7 +78,7 @@ impl SplitDelimiter {
                 }
                 '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' => {
                     return Err(format!(
-                        "unsupported regex metacharacter `{ch}` in `str/split`; escape it (`\\{ch}`) for a literal delimiter or use the `common.text` agent for full regexes"
+                        "unsupported regex metacharacter `{ch}` in `str/split`; escape it (`\\{ch}`) for a literal delimiter"
                     ));
                 }
                 other => lit.push(other),

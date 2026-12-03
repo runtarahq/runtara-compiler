@@ -14,6 +14,8 @@
 //! The plug needs two things of its host, [`Store::get`] and [`Store::put`]. An embedder's
 //! own plug may wrap this one: it is an ordinary [`Hook`].
 
+use std::collections::HashSet;
+
 use runtara_lisp_rt::hook::{
     After, Before, GroupEnter, GroupOutcome, Hook, Outcome, Place, Settled,
 };
@@ -27,9 +29,10 @@ pub trait Store {
 /// The durable plug over a store.
 pub struct Durable<S> {
     store: S,
-    /// The effect site whose outcome "before effect" took from the store: "after effect"
-    /// does not record it again.
-    replayed: Option<(u32, Vec<u32>)>,
+    /// Effect sites whose outcomes "before effect" took from the store: "after effect" does not
+    /// record them again. Tracked as a set so overlapping `waves_ahead` calls do not overwrite
+    /// earlier entries.
+    replayed: HashSet<(u32, Vec<u32>)>,
 }
 
 /// The key of a place: `e` for an effect site or `g` for a group, its id, and its path.
@@ -65,7 +68,7 @@ impl<S: Store> Durable<S> {
     pub fn new(store: S) -> Self {
         Self {
             store,
-            replayed: None,
+            replayed: HashSet::new(),
         }
     }
 
@@ -77,11 +80,12 @@ impl<S: Store> Durable<S> {
 
 impl<S: Store> Hook for Durable<S> {
     fn before_effect(&mut self, site: Place<'_>, _expiry: Option<i64>, _: &[u8]) -> Before {
-        self.replayed = None;
+        let place_key = (site.id, site.path.to_vec());
+        self.replayed.remove(&place_key);
         let stored = self.store.get(&key('e', site));
         match stored.as_deref().and_then(read) {
             Some((tag, bytes)) => {
-                self.replayed = Some((site.id, site.path.to_vec()));
+                self.replayed.insert(place_key);
                 Before::Use(if tag == VALUE {
                     Outcome::Value(bytes.to_vec())
                 } else {
@@ -93,10 +97,7 @@ impl<S: Store> Hook for Durable<S> {
     }
 
     fn after_effect(&mut self, site: Place<'_>, settled: Settled<'_>) -> After {
-        let replayed = self
-            .replayed
-            .take()
-            .is_some_and(|(id, path)| id == site.id && path == site.path);
+        let replayed = self.replayed.remove(&(site.id, site.path.to_vec()));
         match settled {
             Settled::Outcome(outcome) => {
                 if !replayed {

@@ -157,7 +157,7 @@ impl<'a> Validator<'a> {
                 {
                     continue;
                 }
-                let span = ids.span(node_id).unwrap_or_default();
+                let span = ids.span(node_id).unwrap_or(self.wf.body.span);
                 let declared: Vec<&str> = self.wf.variables.keys().map(String::as_str).collect();
                 self.diagnostics.push(
                     Diagnostic::error(
@@ -299,12 +299,45 @@ impl<'a> Validator<'a> {
         }
         let mut scope_env = HashSet::new();
         scope_env.insert(cond.param.node.clone());
+        // If the predicate parameter was destructured (`(fn [{:keys [a]}] ...)`), validate the
+        // destructured keys against `siblings` before walking the body.
+        if cond.param.node.starts_with("__arg")
+            && let Expr::Let { bindings, .. } = &cond.body.node
+        {
+            for b in bindings {
+                let binds_param = matches!(
+                    &b.value.node,
+                    Expr::Path(p) if p.root == cond.param.node && p.segments.is_empty()
+                );
+                if binds_param && let LetPattern::Keys { keys, .. } = &b.pattern {
+                    for k in keys {
+                        if !siblings.contains(&k.node) {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "L031",
+                                    format!("unknown schema sibling field `:{}` on `form`", k.node),
+                                    k.span,
+                                )
+                                .with_hint(
+                                    "reference a sibling field declared in the same schema map",
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         self.check_pure_paths(
             &cond.body,
             &mut scope_env,
             Some((&cond.param.node, siblings)),
         );
         if cond.to_field_condition().is_none() {
+            let display_param = if cond.param.node.starts_with("__arg") {
+                "form"
+            } else {
+                cond.param.node.as_str()
+            };
             self.diagnostics.push(
                 Diagnostic::warning(
                     "L042",
@@ -316,7 +349,7 @@ impl<'a> Validator<'a> {
                 )
                 .with_hint(format!(
                     "write it as `(fn [{p}] (= (:sibling {p}) value))`, `(not= ...)`, or `(fn [{p}] (:sibling {p}))`",
-                    p = cond.param.node
+                    p = display_param
                 )),
             );
         }

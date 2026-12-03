@@ -353,3 +353,111 @@ fn every_operator_gives_in_the_module_what_it_gives_on_the_host() {
     assert!(compared > 10_000, "only {compared} calls compared");
     assert!(values > 2_000, "only {values} calls gave a value");
 }
+
+#[test]
+fn multi_arg_operators_give_in_the_module_what_they_give_on_the_host() {
+    let cases: &[(Op, &str, &[&str])] = &[
+        (
+            Op::AssocIn,
+            "rt_op_assoc_in",
+            &[r#"{"a":{"b":1}}"#, r#"["a","b"]"#, "99"],
+        ),
+        (
+            Op::AssocIn,
+            "rt_op_assoc_in",
+            &[r#"{}"#, r#"["x","y"]"#, r#""ok""#],
+        ),
+        (
+            Op::StrReplace,
+            "rt_op_str_replace",
+            &[r#""a-b-a""#, r#""a""#, r#""z""#],
+        ),
+        (
+            Op::StrSplit,
+            "rt_op_str_split",
+            &[r#""a,b,c""#, r#"",""#, "2"],
+        ),
+        (
+            Op::StrSplit,
+            "rt_op_str_split",
+            &[r#""a,b,""#, r#"",""#, "-1"],
+        ),
+        (Op::Subs, "rt_op_subs", &[r#""hello""#, "1", "4"]),
+        (Op::Nth, "rt_op_nth", &[r#"[10,20]"#, "5", r#""fallback""#]),
+        (Op::Get, "rt_op_get", &[r#"{"a":1}"#, r#""b""#, "42"]),
+        (
+            Op::GetIn,
+            "rt_op_get_in",
+            &[r#"{"a":{"b":1}}"#, r#"["a","c"]"#, "7"],
+        ),
+        (Op::Range, "rt_op_range", &["0", "10", "3"]),
+        (
+            Op::TimeFormat,
+            "rt_op_time_format",
+            &[
+                "1705314600000",
+                r#""yyyy-MM-dd HH:mm""#,
+                r#""Europe/Warsaw""#,
+            ],
+        ),
+        (
+            Op::TimePlus,
+            "rt_op_time_plus",
+            &["1705314600000", "2", r#""days""#],
+        ),
+        (
+            Op::TimePlus,
+            "rt_op_time_plus",
+            &["1705314600000", "1", r#""months""#, r#""Europe/Warsaw""#],
+        ),
+        (
+            Op::TimeBetween,
+            "rt_op_time_between",
+            &["1704067200000", "1709251200000", r#""days""#],
+        ),
+        (
+            Op::TimeBetween,
+            "rt_op_time_between",
+            &["1704067200000", "1709251200000", r#""months""#, r#""UTC""#],
+        ),
+        (
+            Op::TimeRound,
+            "rt_op_time_round",
+            &["1705314600000", r#""hours""#, r#""floor""#],
+        ),
+        (
+            Op::TimeRound,
+            "rt_op_time_round",
+            &[
+                "1705314600000",
+                r#""days""#,
+                r#""ceil""#,
+                r#""Europe/Warsaw""#,
+            ],
+        ),
+        (
+            Op::TimeField,
+            "rt_op_time_field",
+            &["1705314600000", r#""day""#, r#""Asia/Kathmandu""#],
+        ),
+    ];
+
+    let mut rt = Runtime::new();
+    for &(op, export, args) in cases {
+        let host = on_the_host(op, args).expect("host did not panic");
+        rt.scope("rt_scope_enter");
+        let handles: Vec<u32> = args
+            .iter()
+            .map(|json| rt.with_bytes("rt_json_literal", json.as_bytes()))
+            .collect();
+        let result = rt.with_handles(export, &handles);
+        let module = rt.exact(result);
+        let leave = rt
+            .instance
+            .get_typed_func::<(u32, u32), i32>(&mut rt.store, "rt_scope_leave")
+            .unwrap();
+        leave.call(&mut rt.store, (0, 0)).unwrap();
+        assert_eq!(host, module, "{export}{args:?}");
+        assert!(host.is_some(), "{export}{args:?} expected a value");
+    }
+}

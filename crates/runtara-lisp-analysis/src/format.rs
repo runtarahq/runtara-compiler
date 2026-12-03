@@ -18,6 +18,7 @@ struct FormatCtx<'a> {
     str_prefix: &'a str,
     math_prefix: &'a str,
     time_prefix: &'a str,
+    requires: &'a [RequireSpec],
     /// Notes to print above their constructs; `None` prints none.
     notes: Option<&'a BTreeMap<usize, String>>,
     /// Keys whose note has been printed (a key can be the start of more than one record).
@@ -98,6 +99,7 @@ impl<'a> FormatCtx<'a> {
             str_prefix: self.str_prefix,
             math_prefix: self.math_prefix,
             time_prefix: self.time_prefix,
+            requires: self.requires,
             notes: None,
             emitted: RefCell::new(BTreeSet::new()),
             recorder: None,
@@ -146,6 +148,7 @@ impl Default for FormatCtx<'static> {
             str_prefix: "str",
             math_prefix: "math",
             time_prefix: "time",
+            requires: &[],
             notes: None,
             emitted: RefCell::new(BTreeSet::new()),
             recorder: None,
@@ -166,6 +169,7 @@ fn format_workflow_ctx(wf: &LispWorkflow) -> FormatCtx<'_> {
         str_prefix: prefix(RequireKind::RuntaraString, "str"),
         math_prefix: prefix(RequireKind::RuntaraMath, "math"),
         time_prefix: prefix(RequireKind::RuntaraTime, "time"),
+        requires: &wf.requires,
         notes: None,
         emitted: RefCell::new(BTreeSet::new()),
         recorder: None,
@@ -280,42 +284,43 @@ fn written_form<'a>(
     (!noted_inside).then_some(written)
 }
 
-/// Returns false if a recorded surface `SExpr` calls a built-in pure namespace under an alias
-/// that no longer matches the workflow's current `:require` prefixes.
+/// Returns false if a recorded surface `SExpr` references a built-in pure namespace under an
+/// alias that no longer matches the workflow's current `:require` prefixes (in call head or
+/// point-free callback position).
 fn sexpr_builtin_prefixes_match(sexpr: &runtara_lisp::sexpr::SExpr, fctx: &FormatCtx<'_>) -> bool {
     use runtara_lisp::sexpr::SExpr;
+    let is_effect_prefix = |prefix: &str| {
+        fctx.requires
+            .iter()
+            .any(|r| r.kind == RequireKind::Effects && r.call_name() == prefix)
+    };
     match sexpr {
-        SExpr::List(items) => {
-            if let Some(SExpr::Symbol(head)) = items.first().map(|i| &i.node)
-                && let Some((prefix, member)) = head.split_once('/')
+        SExpr::Symbol(sym) => {
+            if let Some((prefix, member)) = sym.split_once('/')
+                && !is_effect_prefix(prefix)
             {
                 if PureOp::parse_string_op(member).is_some()
-                    && (prefix == "str" || prefix == "runtara.string")
                     && prefix != fctx.str_prefix
                     && prefix != "runtara.string"
                 {
                     return false;
                 }
                 if PureOp::parse_math_op(member).is_some()
-                    && (prefix == "math" || prefix == "runtara.math")
                     && prefix != fctx.math_prefix
                     && prefix != "runtara.math"
                 {
                     return false;
                 }
                 if PureOp::parse_time_op(member).is_some()
-                    && (prefix == "time" || prefix == "runtara.time")
                     && prefix != fctx.time_prefix
                     && prefix != "runtara.time"
                 {
                     return false;
                 }
             }
-            items
-                .iter()
-                .all(|i| sexpr_builtin_prefixes_match(&i.node, fctx))
+            true
         }
-        SExpr::Vector(items) | SExpr::Set(items) => items
+        SExpr::List(items) | SExpr::Vector(items) | SExpr::Set(items) => items
             .iter()
             .all(|i| sexpr_builtin_prefixes_match(&i.node, fctx)),
         SExpr::Map(entries) => entries.iter().all(|(k, v)| {
@@ -661,6 +666,7 @@ fn write_workflow(wf: &LispWorkflow, fctx: &FormatCtx<'_>) -> String {
             }
             out.push(']');
             if !defaults.is_empty() {
+                let scratch = fctx.scratch();
                 out.push_str(" :or {");
                 for (i, (k, v)) in defaults.iter().enumerate() {
                     if i > 0 {
@@ -668,7 +674,7 @@ fn write_workflow(wf: &LispWorkflow, fctx: &FormatCtx<'_>) -> String {
                     }
                     out.push_str(k);
                     out.push(' ');
-                    write_spanned(&mut out, v, 2, fctx);
+                    write_spanned(&mut out, v, 2, &scratch);
                 }
                 out.push('}');
             }
@@ -919,6 +925,7 @@ fn write_let_pattern_inner(
             }
             out.push(']');
             if !defaults.is_empty() {
+                let scratch = fctx.scratch();
                 out.push_str(" :or {");
                 for (j, (k, v)) in defaults.iter().enumerate() {
                     if j > 0 {
@@ -926,7 +933,7 @@ fn write_let_pattern_inner(
                     }
                     out.push_str(k);
                     out.push(' ');
-                    write_spanned(out, v, indent + 2, fctx);
+                    write_spanned(out, v, indent + 2, &scratch);
                 }
                 out.push('}');
             }

@@ -149,7 +149,6 @@ pub const SPECIAL_FORMS: &[&str] = &[
     "future",
     "deref",
     "try",
-    "^",
 ];
 
 /// A complete workflow. Its two effects, `store/get-order` and `clock/now`, are an
@@ -232,10 +231,6 @@ pub fn language_reference() -> String {
     }
     out.push_str("## Pure core\n\n");
     out.push_str(&format!("Functions: {}\n\n", code_list(CORE_FUNCTIONS)));
-    out.push_str(&format!(
-        "`runtara.string` (`str/`): {}\n\n",
-        code_list(STRING_FUNCTIONS)
-    ));
     out.push_str(&format!("Forms: {}\n\n", code_list(SPECIAL_FORMS)));
     out.push_str(
         "Inline `(fn [...] ...)` and anonymous `#(...)` (`%`, `%1`, `%2`, ...) are allowed as \
@@ -298,6 +293,32 @@ mod tests {
         }
         for member in STRING_FUNCTIONS {
             assert!(PureOp::parse_string_op(member).is_some(), "str/{member}");
+        }
+        // Reverse direction: every core and built-in PureOp must appear in the reference lists.
+        for &pure_op in PureOp::ALL {
+            if let Some((kind, member)) = pure_op.namespaced_member() {
+                let alias = match kind {
+                    runtara_lisp::ast::RequireKind::RuntaraString => {
+                        assert!(
+                            STRING_FUNCTIONS.contains(&member),
+                            "str/{member} missing from STRING_FUNCTIONS"
+                        );
+                        "str"
+                    }
+                    runtara_lisp::ast::RequireKind::RuntaraMath => "math",
+                    runtara_lisp::ast::RequireKind::RuntaraTime => "time",
+                    runtara_lisp::ast::RequireKind::Effects => continue,
+                };
+                let doc = builtin_namespace_doc(alias).expect("builtin doc");
+                let call = format!("{alias}/{member}");
+                assert!(doc.contains(&call), "{call} missing from builtin doc");
+            } else if PureOp::parse_core_symbol(pure_op.as_symbol()).is_some() {
+                assert!(
+                    CORE_FUNCTIONS.contains(&pure_op.as_symbol()),
+                    "{} missing from CORE_FUNCTIONS",
+                    pure_op.as_symbol()
+                );
+            }
         }
     }
 

@@ -18,5 +18,7 @@ wasm-encoder = { version = "0.247", features = ["wasmparser"] }
 wasmparser = "0.247"
 
 [dev-dependencies]
+proptest = "1"
+runtara-lisp-analysis = { path = "../runtara-lisp-analysis" }
 runtara-test-host = { path = "../runtara-test-host" }
 wasmtime = { version = "50", default-features = false, features = ["cranelift", "runtime", "incremental-cache", "parallel-compilation"] }

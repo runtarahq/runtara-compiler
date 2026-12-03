@@ -85,16 +85,17 @@ struct Runtime {
     /// The recorded outcome of the group a plug said to skip.
     skipped: Option<Result<RValue, RValue>>,
     /// What would wake the bodies of a parallel form that suspended, while its other bodies
-    /// still run.
-    held: Vec<Vec<u8>>,
+    /// still run, each tagged with the handle scope depth where it was held so an aborting
+    /// inner parallel form discards only its own wakes.
+    held: Vec<(usize, Vec<u8>)>,
     /// Memory owned by a scope, each with how many scopes were open when it was taken: it is
     /// given back when that scope is left or unwound.
     buffers: Vec<(usize, usize, u32)>,
     /// The ticket table: what a run ahead learned of each effect site, by site and path.
     tickets: HashMap<(u32, Vec<u32>), Ticketed>,
-    /// For each parallel form running its bodies ahead, innermost last: how many calls its
-    /// current wave started.
-    ahead: Vec<u32>,
+    /// For each parallel form running its bodies ahead, innermost last: the tickets started in
+    /// its current wave, so an inner parallel form waits only for its own tickets.
+    ahead: Vec<Vec<u32>>,
     /// What "group enter" answered for a group entered ahead of its turn, by group and path,
     /// so that the plug is asked once.
     entered: HashMap<(u32, Vec<u32>), GroupEnter>,
@@ -995,8 +996,8 @@ export! {
         with(|runtime| {
             if let Some(call) = &runtime.call {
                 runtime.tickets.insert((call.site, call.path.clone()), Ticketed::Started(ticket));
-                if let Some(started) = runtime.ahead.last_mut() {
-                    *started += 1;
+                if let Some(wave) = runtime.ahead.last_mut() {
+                    wave.push(ticket);
                 }
             }
         });
@@ -1018,7 +1019,7 @@ export! {
     /// A parallel form begins a wave: its bodies run ahead of their turn, each as far as the
     /// first effect whose outcome is not known, which is started there.
     fn rt_ahead_begin() {
-        with(|runtime| runtime.ahead.push(0));
+        with(|runtime| runtime.ahead.push(Vec::new()));
     }
 }
 
@@ -1040,16 +1041,18 @@ export! {
     /// order.
     fn rt_ahead_end() -> u32 {
         with(|runtime| {
-            runtime.ahead.pop();
-            runtime.waited = runtime
-                .tickets
-                .values()
-                .filter_map(|entry| match entry {
-                    Ticketed::Started(ticket) => Some(*ticket),
-                    _ => None,
+            let wave = runtime.ahead.pop().unwrap_or_default();
+            runtime.waited = wave
+                .into_iter()
+                .filter(|ticket| {
+                    runtime
+                        .tickets
+                        .values()
+                        .any(|entry| matches!(entry, Ticketed::Started(t) if t == ticket))
                 })
                 .collect();
             runtime.waited.sort_unstable();
+            runtime.waited.dedup();
             runtime.taken = 0;
             runtime.waited.len() as u32
         })
@@ -1085,8 +1088,12 @@ export! {
         unsafe { rt_free(ptr, len) };
         let answer = match status {
             0 => Answer::Outcome(Outcome::Value(bytes)),
+            1 => Answer::Outcome(Outcome::Error(bytes)),
             2 => Answer::NotYet(bytes),
-            _ => Answer::Outcome(Outcome::Error(bytes)),
+            other => Answer::Outcome(Outcome::Error(bytes_of_error(&error_value(
+                "EFFECT_STATUS",
+                &format!("an effect's import returned the status {other}"),
+            )))),
         };
         with(|runtime| {
             for entry in runtime.tickets.values_mut() {
@@ -1165,14 +1172,17 @@ export! {
     /// and give 1: the form's other bodies still run. When it failed, give 0 and leave the
     /// error unwinding.
     fn rt_suspension_hold() -> i32 {
-        with(|runtime| match runtime.raised.take() {
-            Some(Raised::Suspended(wakes)) => {
-                runtime.held.extend(wakes);
-                1
-            }
-            other => {
-                runtime.raised = other;
-                0
+        with(|runtime| {
+            let depth = runtime.handles.depth();
+            match runtime.raised.take() {
+                Some(Raised::Suspended(wakes)) => {
+                    runtime.held.extend(wakes.into_iter().map(|w| (depth, w)));
+                    1
+                }
+                other => {
+                    runtime.raised = other;
+                    0
+                }
             }
         })
     }
@@ -1183,7 +1193,16 @@ export! {
     /// what would wake each of them.
     fn rt_suspension_release() {
         with(|runtime| {
-            let wakes = std::mem::take(&mut runtime.held);
+            let depth = runtime.handles.depth();
+            let mut wakes = Vec::new();
+            runtime.held.retain(|(owner, wake)| {
+                if *owner >= depth {
+                    wakes.push(wake.clone());
+                    false
+                } else {
+                    true
+                }
+            });
             runtime.raised = Some(Raised::Suspended(wakes));
         });
     }
@@ -1219,6 +1238,7 @@ export! {
         with(|runtime| {
             runtime.handles.unwind(depth as usize);
             runtime.free_buffers(depth as usize);
+            runtime.held.retain(|(owner, _)| *owner <= depth as usize);
         });
     }
 }

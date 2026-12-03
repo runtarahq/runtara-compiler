@@ -19,3 +19,6 @@ libm = "0.2"
 # `runtara.time`: the bundled time-zone data only, never the host's, so every
 # build agrees.
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
+[dev-dependencies]
+proptest = "1"
