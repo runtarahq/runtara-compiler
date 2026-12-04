@@ -3,10 +3,17 @@ name: Preview
 # A pre-release for each `preview-*` tag, with the two runtime modules this
 # repository builds attached. An embedder pins the tag's revision for the
 # crates and takes a runtime module from the release, or builds its own.
+#
+# A `vX.Y.Z` tag is the compiler of runtara X.Y.Z: runtara, its console, this
+# compiler and fenders are released together, at one version, by Runtara
+# Cloud's scripts/release-upstream.sh, which tags the revision runtara X.Y.Z
+# pins (runtara's Cargo.toml) and publishes the four once they are checked
+# together. Its release is a pre-release until then too.
 on:
   push:
     tags:
       - 'preview-*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
 
 permissions:
   contents: write
@@ -35,7 +42,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: >
-          gh release create "$TAG" --prerelease --title "$TAG"
-          --notes "Unstable preview. See docs/embedding.md at this tag."
+          gh release create "$TAG" --prerelease --latest=false --title "$TAG"
+          --notes "${{ startsWith(github.ref_name, 'v') && format('The compiler of runtara {0}. See docs/embedding.md at this tag.', github.ref_name) || 'Unstable preview. See docs/embedding.md at this tag.' }}"
           target/wasm32-unknown-unknown/wasm-release/runtara_rt_plain.wasm
           target/wasm32-unknown-unknown/wasm-release/runtara_rt_durable.wasm
