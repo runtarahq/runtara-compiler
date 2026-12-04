@@ -10,6 +10,8 @@
 //! - Container scope variables (`split` item/index, `loop` bindings, `try` err)
 //! - `(defn- ...)` helper call attribution (`calls_helpers`) and argument read tracking
 //! - Transitive bridging (`"x → y"`) when pure `Binding` chips are collapsed
+//! - State a run keeps across its steps, where the embedder has one: a read of it
+//!   depends on each write that may come before ([`StateEffects`])
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use runtara_lisp::ast::*;
 use runtara_lisp::node_ids::{NodeIdMap, step_prefix};
+use runtara_lisp::span::Spanned;
 
 /// Category of a static data-flow dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -30,6 +33,41 @@ pub enum DataFlowKind {
     WorkflowInput,
     /// Container-scoped variable (`split` item/index, `loop` bindings, `try` error, a function's parameters).
     ScopeVar,
+    /// A key of the state a run keeps across its steps, from a step that writes it to one
+    /// that reads the state ([`StateEffects`]).
+    State,
+}
+
+/// What an effect call does to the state a run keeps across its steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StateAccess {
+    /// The call writes these keys of the state.
+    Writes(Vec<String>),
+    /// The call reads the state, all of it.
+    Reads,
+}
+
+/// The effects of an embedder that keep state across a run's steps. The language has no such
+/// state: an embedder with one says which of its effects write it and which read it, and the
+/// analysis draws a [`DataFlowKind::State`] read from every write that may come before a read.
+pub trait StateEffects {
+    /// What `call` does to the state, if anything.
+    fn state_access(&self, call: &EffectCallExpr) -> Option<StateAccess>;
+}
+
+/// For each key of the state, the steps whose write of it may be the last one so far.
+type StateWriters = BTreeMap<String, Vec<String>>;
+
+/// Every writer of `from` joins `into`'s writers of the same key.
+fn join_writers(into: &mut StateWriters, from: &StateWriters) {
+    for (key, writers) in from {
+        let entry = into.entry(key.clone()).or_default();
+        for w in writers {
+            if !entry.contains(w) {
+                entry.push(w.clone());
+            }
+        }
+    }
 }
 
 /// One upstream variable/field read recorded on a `FlowNode`.
@@ -83,12 +121,32 @@ pub fn analyze_dataflow(wf: &LispWorkflow) -> DataFlowAnalysis {
 }
 
 pub fn analyze_dataflow_with_ids(wf: &LispWorkflow, ids: &NodeIdMap) -> DataFlowAnalysis {
+    analyze(wf, ids, None)
+}
+
+/// [`analyze_dataflow_with_ids`], with the state `state` says the embedder's effects keep:
+/// a read of it depends on each write of it that may come before.
+pub fn analyze_dataflow_with_state(
+    wf: &LispWorkflow,
+    ids: &NodeIdMap,
+    state: &dyn StateEffects,
+) -> DataFlowAnalysis {
+    analyze(wf, ids, Some(state))
+}
+
+fn analyze(
+    wf: &LispWorkflow,
+    ids: &NodeIdMap,
+    state: Option<&dyn StateEffects>,
+) -> DataFlowAnalysis {
     let mut analyzer = Analyzer {
         ids,
         reads_by_node: BTreeMap::new(),
         writes_by_node: BTreeMap::new(),
         calls_helpers_by_node: BTreeMap::new(),
         pure_binding_nodes: ids.pure_binding_ids.clone(),
+        state,
+        state_writers: StateWriters::new(),
     };
 
     let mut scope: HashMap<String, Producer> = HashMap::new();
@@ -358,9 +416,102 @@ struct Analyzer<'a> {
     writes_by_node: BTreeMap<String, Vec<String>>,
     calls_helpers_by_node: BTreeMap<String, Vec<String>>,
     pure_binding_nodes: BTreeSet<String>,
+    state: Option<&'a dyn StateEffects>,
+    /// The state's writers where the walk is: a branch starts from its entry's, and the
+    /// writers after a choice are those of every way through it.
+    state_writers: StateWriters,
 }
 
 impl<'a> Analyzer<'a> {
+    /// What `call` (the step `step_id`) reads of the state, and then writes.
+    fn apply_state_access(&mut self, call: &EffectCallExpr, step_id: &str) {
+        let Some(access) = self.state.and_then(|s| s.state_access(call)) else {
+            return;
+        };
+        match access {
+            StateAccess::Reads => {
+                let writers = self.state_writers.clone();
+                for (key, ws) in writers {
+                    for w in ws {
+                        self.record_read(
+                            step_id,
+                            DataFlowRead {
+                                binding: key.clone(),
+                                path: Vec::new(),
+                                producer_node_id: w,
+                                kind: DataFlowKind::State,
+                            },
+                        );
+                    }
+                }
+            }
+            StateAccess::Writes(keys) => {
+                for key in keys {
+                    self.record_write(step_id, &key);
+                    self.state_writers.insert(key, vec![step_id.to_string()]);
+                }
+            }
+        }
+    }
+
+    /// Walk each of `ways`, each in its own copy of `scope` and from the state's writers
+    /// here, with `consumer` taking its value. The writers after are those of every way, and
+    /// the entry's too when `may_skip` (no way need be taken).
+    fn walk_ways(
+        &mut self,
+        ways: &[&Expr],
+        scope: &HashMap<String, Producer>,
+        consumer: Option<&str>,
+        may_skip: bool,
+    ) {
+        let entry = self.state_writers.clone();
+        let mut after = if may_skip {
+            entry.clone()
+        } else {
+            StateWriters::new()
+        };
+        for way in ways {
+            self.state_writers = entry.clone();
+            let mut way_scope = scope.clone();
+            self.walk_expr(way, &mut way_scope, consumer);
+            join_writers(&mut after, &self.state_writers);
+        }
+        self.state_writers = after;
+    }
+
+    /// Walk a body that may run any number of times (a loop's, a mapping form's, a function's
+    /// given to a call): it sees the writes of its own later runs, and may not run at all.
+    fn walk_repeated(&mut self, body: &Expr, walk: impl FnOnce(&mut Self)) {
+        let entry = self.state_writers.clone();
+        let mut seeded = entry.clone();
+        self.state_writes_in(body, &mut seeded);
+        self.state_writers = seeded;
+        walk(self);
+        let mut after = entry;
+        join_writers(&mut after, &self.state_writers);
+        self.state_writers = after;
+    }
+
+    /// Every write of the state in `expr`, by key, as `apply_state_access` records it.
+    fn state_writes_in(&self, expr: &Expr, out: &mut StateWriters) {
+        if let Expr::Call(call) = expr
+            && let Some(StateAccess::Writes(keys)) = self.state.and_then(|s| s.state_access(call))
+        {
+            let step_id = self
+                .ids
+                .expr_node_ids
+                .get(&(expr as *const Expr))
+                .cloned()
+                .unwrap_or_else(|| step_prefix(expr).to_string());
+            let mut writes = StateWriters::new();
+            for key in keys {
+                writes.insert(key, vec![step_id.clone()]);
+            }
+            join_writers(out, &writes);
+        }
+        for_each_child(expr, &mut |child| self.state_writes_in(child, out));
+    }
+
     fn record_read(&mut self, consumer_node_id: &str, read: DataFlowRead) {
         let entry = self
             .reads_by_node
@@ -499,12 +650,20 @@ impl<'a> Analyzer<'a> {
                     .cloned()
                     .unwrap_or_else(|| "parallel".to_string());
                 let mut parallel_branches = BTreeMap::new();
+                // Every branch runs, each from the writers before the group.
+                let entry = self.state_writers.clone();
+                let mut after = StateWriters::new();
                 for br in branches {
+                    self.state_writers = entry.clone();
                     let mut br_scope = scope.clone();
                     let br_out = self.walk_expr(&br.value.node, &mut br_scope, Some(&par_id));
+                    join_writers(&mut after, &self.state_writers);
                     if let Some(term_id) = br_out.terminal_node_id {
                         parallel_branches.insert(br.name.node.clone(), term_id);
                     }
+                }
+                if !branches.is_empty() {
+                    self.state_writers = after;
                 }
                 ExprOutcome {
                     terminal_node_id: Some(par_id),
@@ -523,16 +682,14 @@ impl<'a> Analyzer<'a> {
                     .cloned()
                     .unwrap_or_else(|| "if".to_string());
                 self.collect_pure_reads(&cond.node, &if_id, scope);
-                let mut then_scope = scope.clone();
-                self.walk_expr(
-                    &then_branch.node,
-                    &mut then_scope,
+                let mut ways = vec![&then_branch.node];
+                ways.extend(else_branch.iter().map(|el| &el.node));
+                self.walk_ways(
+                    &ways,
+                    scope,
                     tail_consumer.or(Some(&if_id)),
+                    else_branch.is_none(),
                 );
-                if let Some(el) = else_branch {
-                    let mut else_scope = scope.clone();
-                    self.walk_expr(&el.node, &mut else_scope, tail_consumer.or(Some(&if_id)));
-                }
                 ExprOutcome {
                     terminal_node_id: Some(if_id),
                     parallel_branches: BTreeMap::new(),
@@ -545,19 +702,17 @@ impl<'a> Analyzer<'a> {
                     .get(&(expr as *const Expr))
                     .cloned()
                     .unwrap_or_else(|| "cond".to_string());
-                for (test_expr, arm_expr) in arms {
+                for (test_expr, _) in arms {
                     self.collect_pure_reads(&test_expr.node, &cond_id, scope);
-                    let mut arm_scope = scope.clone();
-                    self.walk_expr(
-                        &arm_expr.node,
-                        &mut arm_scope,
-                        tail_consumer.or(Some(&cond_id)),
-                    );
                 }
-                if let Some(el) = else_branch {
-                    let mut else_scope = scope.clone();
-                    self.walk_expr(&el.node, &mut else_scope, tail_consumer.or(Some(&cond_id)));
-                }
+                let mut ways: Vec<&Expr> = arms.iter().map(|(_, arm)| &arm.node).collect();
+                ways.extend(else_branch.iter().map(|el| &el.node));
+                self.walk_ways(
+                    &ways,
+                    scope,
+                    tail_consumer.or(Some(&cond_id)),
+                    else_branch.is_none(),
+                );
                 ExprOutcome {
                     terminal_node_id: Some(cond_id),
                     parallel_branches: BTreeMap::new(),
@@ -575,18 +730,14 @@ impl<'a> Analyzer<'a> {
                     .cloned()
                     .unwrap_or_else(|| "case".to_string());
                 self.collect_pure_reads(&scrutinee.node, &case_id, scope);
-                for (_, arm_expr) in arms {
-                    let mut arm_scope = scope.clone();
-                    self.walk_expr(
-                        &arm_expr.node,
-                        &mut arm_scope,
-                        tail_consumer.or(Some(&case_id)),
-                    );
-                }
-                if let Some(el) = else_branch {
-                    let mut else_scope = scope.clone();
-                    self.walk_expr(&el.node, &mut else_scope, tail_consumer.or(Some(&case_id)));
-                }
+                let mut ways: Vec<&Expr> = arms.iter().map(|(_, arm)| &arm.node).collect();
+                ways.extend(else_branch.iter().map(|el| &el.node));
+                self.walk_ways(
+                    &ways,
+                    scope,
+                    tail_consumer.or(Some(&case_id)),
+                    else_branch.is_none(),
+                );
                 ExprOutcome {
                     terminal_node_id: Some(case_id),
                     parallel_branches: BTreeMap::new(),
@@ -604,8 +755,13 @@ impl<'a> Analyzer<'a> {
                     .get(&(expr as *const Expr))
                     .cloned()
                     .unwrap_or_else(|| "try".to_string());
+                let entry = self.state_writers.clone();
                 let mut body_scope = scope.clone();
                 self.walk_expr(&body.node, &mut body_scope, tail_consumer.or(Some(&try_id)));
+                // A handler runs after any part of the body: what the body wrote may have
+                // been written, or not.
+                let after_body = std::mem::replace(&mut self.state_writers, entry);
+                join_writers(&mut self.state_writers, &after_body);
 
                 let mut catch_scope = scope.clone();
                 if error_var.node != "_" {
@@ -615,19 +771,22 @@ impl<'a> Analyzer<'a> {
                     );
                     self.record_write(&try_id, &error_var.node);
                 }
-                for (cond_expr, handler_expr) in catch_arms {
+                for (cond_expr, _) in catch_arms {
                     self.collect_pure_reads(&cond_expr.node, &try_id, &catch_scope);
-                    let mut h_scope = catch_scope.clone();
-                    self.walk_expr(
-                        &handler_expr.node,
-                        &mut h_scope,
-                        tail_consumer.or(Some(&try_id)),
-                    );
                 }
-                if let Some(el) = else_branch {
-                    let mut el_scope = catch_scope;
-                    self.walk_expr(&el.node, &mut el_scope, tail_consumer.or(Some(&try_id)));
-                }
+                let mut handlers: Vec<&Expr> = catch_arms
+                    .iter()
+                    .map(|(_, handler)| &handler.node)
+                    .collect();
+                handlers.extend(else_branch.iter().map(|el| &el.node));
+                self.walk_ways(
+                    &handlers,
+                    &catch_scope,
+                    tail_consumer.or(Some(&try_id)),
+                    false,
+                );
+                // After the `try`: the body ran through, or a handler did.
+                join_writers(&mut self.state_writers, &after_body);
                 ExprOutcome {
                     terminal_node_id: Some(try_id),
                     parallel_branches: BTreeMap::new(),
@@ -765,7 +924,9 @@ impl<'a> Analyzer<'a> {
                                 );
                                 self.record_write(step_id, &param.node);
                             }
-                            self.walk_expr(&body.node, &mut body_scope, Some(step_id));
+                            self.walk_repeated(&body.node, |this| {
+                                this.walk_expr(&body.node, &mut body_scope, Some(step_id));
+                            });
                         }
                         other if other.is_effectful() => {
                             let mut arg_scope = scope.clone();
@@ -774,6 +935,7 @@ impl<'a> Analyzer<'a> {
                         other => self.collect_pure_reads(other, step_id, scope),
                     }
                 }
+                self.apply_state_access(call, step_id);
             }
             Expr::Split(s) => {
                 if s.collection.node.is_effectful() {
@@ -802,7 +964,9 @@ impl<'a> Analyzer<'a> {
                     );
                     self.record_write(step_id, &idx.node);
                 }
-                self.walk_expr(&s.body.node, &mut body_scope, Some(step_id));
+                self.walk_repeated(&s.body.node, |this| {
+                    this.walk_expr(&s.body.node, &mut body_scope, Some(step_id));
+                });
             }
             Expr::Loop(l) => {
                 if let Some(t) = &l.timeout_ms {
@@ -828,7 +992,9 @@ impl<'a> Analyzer<'a> {
                         }
                     }
                 }
-                self.walk_expr(&l.body.node, &mut loop_scope, Some(step_id));
+                self.walk_repeated(&l.body.node, |this| {
+                    this.walk_expr(&l.body.node, &mut loop_scope, Some(step_id));
+                });
             }
             _ => {}
         }
@@ -1040,6 +1206,140 @@ impl<'a> Analyzer<'a> {
 /// Unwrap nested static map lookups (`(:k target)`, `(get target :k)`, `(get-in target [:a :b])`,
 /// and `PathExpr` segments) rooted at a `PathExpr`, returning the flattened path plus any default
 /// expressions that must also be scanned for reads.
+/// Call `f` with each expression directly inside `expr`.
+fn for_each_child(expr: &Expr, f: &mut dyn FnMut(&Expr)) {
+    let each = |es: &[Spanned<Expr>], f: &mut dyn FnMut(&Expr)| {
+        for e in es {
+            f(&e.node);
+        }
+    };
+    match expr {
+        Expr::Nil
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::BigInt(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Keyword(_)
+        | Expr::Path(_) => {}
+        Expr::Vector(items) | Expr::Set(items) | Expr::Do(items) | Expr::Recur(items) => {
+            each(items, f)
+        }
+        Expr::Map(entries) => {
+            for (_, v) in entries {
+                f(&v.node);
+            }
+        }
+        Expr::KeywordLookup {
+            target, default, ..
+        } => {
+            f(&target.node);
+            if let Some(d) = default {
+                f(&d.node);
+            }
+        }
+        Expr::PureCall { args, .. } => each(args, f),
+        Expr::HelperCall { inlined, .. } => f(&inlined.node),
+        Expr::Coll {
+            body,
+            collection,
+            init,
+            ..
+        } => {
+            f(&collection.node);
+            if let Some(i) = init {
+                f(&i.node);
+            }
+            f(&body.node);
+        }
+        Expr::Let { bindings, body } => {
+            for b in bindings {
+                for d in b.pattern.default_exprs() {
+                    f(&d.node);
+                }
+                f(&b.value.node);
+            }
+            f(&body.node);
+        }
+        Expr::Parallel { branches } => {
+            for br in branches {
+                f(&br.value.node);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            f(&cond.node);
+            f(&then_branch.node);
+            if let Some(e) = else_branch {
+                f(&e.node);
+            }
+        }
+        Expr::Case {
+            scrutinee,
+            arms,
+            else_branch,
+        } => {
+            f(&scrutinee.node);
+            for (_, a) in arms {
+                f(&a.node);
+            }
+            if let Some(e) = else_branch {
+                f(&e.node);
+            }
+        }
+        Expr::Cond { arms, else_branch } => {
+            for (c, a) in arms {
+                f(&c.node);
+                f(&a.node);
+            }
+            if let Some(e) = else_branch {
+                f(&e.node);
+            }
+        }
+        Expr::Try {
+            body,
+            catch_arms,
+            else_branch,
+            ..
+        } => {
+            f(&body.node);
+            for (c, h) in catch_arms {
+                f(&c.node);
+                f(&h.node);
+            }
+            if let Some(e) = else_branch {
+                f(&e.node);
+            }
+        }
+        Expr::Call(call) => {
+            each(&call.args, f);
+            for (_, v) in &call.options {
+                f(&v.node);
+            }
+        }
+        Expr::Fn { body, .. } => f(&body.node),
+        Expr::Split(s) => {
+            f(&s.collection.node);
+            if let Some(t) = &s.timeout_ms {
+                f(&t.node);
+            }
+            f(&s.body.node);
+        }
+        Expr::Loop(l) => {
+            for b in &l.bindings {
+                f(&b.value.node);
+            }
+            if let Some(t) = &l.timeout_ms {
+                f(&t.node);
+            }
+            f(&l.body.node);
+        }
+    }
+}
+
 fn extract_static_path_chain<'a>(expr: &'a Expr) -> Option<(PathExpr, Vec<&'a Expr>)> {
     let mut rev_segments: Vec<String> = Vec::new();
     let mut defaults: Vec<&'a Expr> = Vec::new();

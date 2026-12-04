@@ -1720,3 +1720,118 @@ fn a_branch_added_to_a_futures_group_splices_after_the_last_future() {
     let reparsed = parse_workflow(&spliced).expect("reparses");
     assert_eq!(format_workflow(&reparsed), format_workflow(&edited));
 }
+
+/// An embedder's state: `memo/put` writes the keys of the map it is given, `memo/all`
+/// reads the state.
+struct Memo;
+
+impl StateEffects for Memo {
+    fn state_access(&self, call: &EffectCallExpr) -> Option<StateAccess> {
+        match (call.namespace.as_str(), call.member.as_str()) {
+            ("memo", "put") => Some(StateAccess::Writes(
+                match call.args.first().map(|a| &a.node) {
+                    Some(Expr::Map(entries)) => entries
+                        .iter()
+                        .map(|(k, _)| k.node.as_str().to_string())
+                        .collect(),
+                    _ => Vec::new(),
+                },
+            )),
+            ("memo", "all") => Some(StateAccess::Reads),
+            _ => None,
+        }
+    }
+}
+
+/// The state's edges of `body` (`(defn run [data] body)`), as (from, to, key).
+fn state_edges(body: &str) -> Vec<(String, String, String)> {
+    let src = format!("(ns t (:require [memo :as memo]))\n(defn run [data]\n  {body})");
+    let wf = parse_workflow(&src).expect("parses");
+    let ids = runtara_lisp::node_ids::NodeIdMap::build(&wf);
+    let plain = analyze_dataflow_with_ids(&wf, &ids);
+    assert!(
+        plain.edges.iter().all(|e| e.kind != DataFlowKind::State),
+        "no state without the embedder's: {:?}",
+        plain.edges
+    );
+    let mut edges: Vec<_> = analyze_dataflow_with_state(&wf, &ids, &Memo)
+        .edges
+        .into_iter()
+        .filter(|e| e.kind == DataFlowKind::State)
+        .map(|e| (e.from_node_id, e.to_node_id, e.binding))
+        .collect();
+    edges.sort();
+    edges
+}
+
+fn edge(from: &str, to: &str, key: &str) -> (String, String, String) {
+    (from.into(), to.into(), key.into())
+}
+
+#[test]
+fn a_read_of_the_state_depends_on_the_writes_that_may_come_before() {
+    // In order: the last write of a key is the one read.
+    assert_eq!(
+        state_edges(
+            r#"(do (memo/put {:a 1} {:id "a1"})
+                   (memo/put {:a 2 :b 2} {:id "a2"})
+                   (memo/all {} {:id "read"}))"#
+        ),
+        [edge("a2", "read", "a"), edge("a2", "read", "b")]
+    );
+    // A write that comes after is no source.
+    assert_eq!(
+        state_edges(r#"(do (memo/all {} {:id "read"}) (memo/put {:a 1} {:id "a1"}))"#),
+        []
+    );
+    // A conditional's write may or may not have been made.
+    assert_eq!(
+        state_edges(
+            r#"(do (memo/put {:a 1} {:id "a1"})
+                   (if (:x data) (memo/put {:a 2} {:id "a2"}))
+                   (memo/all {} {:id "read"}))"#
+        ),
+        [edge("a1", "read", "a"), edge("a2", "read", "a")]
+    );
+    // Each arm's, when every arm writes.
+    assert_eq!(
+        state_edges(
+            r#"(do (memo/put {:a 1} {:id "a1"})
+                   (if (:x data) (memo/put {:a 2} {:id "a2"}) (memo/put {:a 3} {:id "a3"}))
+                   (memo/all {} {:id "read"}))"#
+        ),
+        [edge("a2", "read", "a"), edge("a3", "read", "a")]
+    );
+    // A loop's body reads what its own later passes write.
+    assert_eq!(
+        state_edges(
+            r#"(loop [i 0]
+                 (if (< i 3)
+                   (do (memo/all {} {:id "read"})
+                       (memo/put {:n i} {:id "count"})
+                       (recur (inc i)))
+                   i))"#
+        ),
+        [edge("count", "read", "n")]
+    );
+    // A handler runs after any part of the body.
+    assert_eq!(
+        state_edges(
+            r#"(do (memo/put {:a 1} {:id "a1"})
+                   (try
+                     (fn [] (memo/put {:a 2} {:id "a2"}))
+                     (fn [e] (memo/all {} {:id "read"}))))"#
+        ),
+        [edge("a1", "read", "a"), edge("a2", "read", "a")]
+    );
+    // Parallel branches each write; after them both writes may be the last.
+    assert_eq!(
+        state_edges(
+            r#"(let [x (future (memo/put {:a 1} {:id "left"}))
+                     y (future (memo/put {:a 2} {:id "right"}))
+                     r (memo/all {} {:id "read"})]
+                 [@x @y r])"#
+        ),
+        [edge("left", "read", "a"), edge("right", "read", "a")]
+    );
+}
