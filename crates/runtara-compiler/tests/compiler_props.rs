@@ -91,57 +91,40 @@ proptest! {
             "[{}]",
             xs.iter().map(i64::to_string).collect::<Vec<_>>().join(" ")
         );
-        // Forms 0..=4 expand without `__` locals (directly reparsable canonical Lisp);
-        // forms 5..=7 expand with internal `__` locals and round-trip via `SurfaceForms`.
-        let (expr, check_stripped_canonical) = match kind {
-            0 => (format!("(-> {a} (+ {b}) (* 2) inc)"), true),
-            1 => (format!("(->> {vec_lit} (filter even?) (mapv #(+ % {a})))"), true),
-            2 => (format!("(when {flag} (+ {a} {b}))"), true),
-            3 => (format!("(when-not {flag} (+ {a} {b}))"), true),
-            4 => (format!("(if-not {flag} {a} {b})"), true),
-            5 => (format!("(some-> (if {flag} {a} nil) (+ {b}) inc)"), false),
-            6 => (format!("(sort (fn [x y] (- y x)) {vec_lit})"), false),
-            _ => (format!("(let [x {a}] (or (and {flag} (+ x {b})) {b}))"), false),
+        // All 8 sugar forms — even those that expand using internal `__` locals — must format
+        // cleanly to valid, reparsable canonical Lisp and evaluate identically in compiled wasm!
+        let expr = match kind {
+            0 => format!("(-> {a} (+ {b}) (* 2) inc)"),
+            1 => format!("(->> {vec_lit} (filter even?) (mapv #(+ % {a})))"),
+            2 => format!("(when {flag} (+ {a} {b}))"),
+            3 => format!("(when-not {flag} (+ {a} {b}))"),
+            4 => format!("(if-not {flag} {a} {b})"),
+            5 => format!("(some-> (if {flag} {a} nil) (+ {b}) inc)"),
+            6 => format!("(sort (fn [x y] (- y x)) {vec_lit})"),
+            _ => format!("(let [x {a}] (or (and {flag} (+ x {b})) {b}))"),
         };
 
         let wf_src = format!(
             "(ns workflow.sugar-eq\n  (:require [runtara.string :as str]))\n\n(defn run [data]\n  {expr})\n"
         );
         let mut wf = parse_workflow(&wf_src).expect("parses");
-        let formatted_wf = format_workflow(&wf);
-        let reparsed_fmt = parse_workflow(&formatted_wf).expect("formatted workflow reparses");
-
-        if check_stripped_canonical {
-            wf.surface = Default::default();
-            let canonical_wf = format_workflow(&wf);
-            let reparsed = parse_workflow(&canonical_wf).expect("canonical parses");
-            let canonical_expr = runtara_lisp_analysis::format_expr(&reparsed.body.node);
-            let outs = eval_pure_batch(&[("s", &expr), ("c", &canonical_expr)]);
-            let with_sugar = outs[0].clone().expect("sugar runs");
-            let with_canon = outs[1].clone().unwrap_or_else(|e| {
-                panic!("canonical expansion failed: {e}\n  sugar: {expr}\n  canon: {canonical_expr}")
-            });
-            prop_assert_eq!(
-                with_sugar,
-                with_canon,
-                "sugar vs canonical mismatch:\n  sugar: {}\n  canon: {}",
-                expr,
-                canonical_expr
-            );
-        } else {
-            let (engine, rt) = engine_and_rt();
-            let ir_orig = lower_pure_expr(&wf.body.node, &EvalContext::default()).unwrap();
-            let ir_fmt = lower_pure_expr(&reparsed_fmt.body.node, &EvalContext::default()).unwrap();
-            let compiled = pure::compile(rt, &[("s", &ir_orig), ("f", &ir_fmt)]).unwrap();
-            let module = Module::new(engine, &compiled.bytes).unwrap();
-            let s_val: Value =
-                serde_json::from_str(&run_expression(engine, &module, "s", "{}").outcome.unwrap())
-                    .unwrap();
-            let f_val: Value =
-                serde_json::from_str(&run_expression(engine, &module, "f", "{}").outcome.unwrap())
-                    .unwrap();
-            prop_assert_eq!(s_val, f_val, "sugar vs formatted mismatch for {}", expr);
-        }
+        wf.surface = Default::default();
+        let canonical_wf = format_workflow(&wf);
+        let reparsed = parse_workflow(&canonical_wf)
+            .unwrap_or_else(|d| panic!("canonical expansion failed to reparse: {d}\n{canonical_wf}"));
+        let canonical_expr = runtara_lisp_analysis::format_expr(&reparsed.body.node);
+        let outs = eval_pure_batch(&[("s", &expr), ("c", &canonical_expr)]);
+        let with_sugar = outs[0].clone().expect("sugar runs");
+        let with_canon = outs[1].clone().unwrap_or_else(|e| {
+            panic!("canonical expansion failed: {e}\n  sugar: {expr}\n  canon: {canonical_expr}")
+        });
+        prop_assert_eq!(
+            with_sugar,
+            with_canon,
+            "sugar vs canonical mismatch:\n  sugar: {}\n  canon: {}",
+            expr,
+            canonical_expr
+        );
     }
 
     /// For `runtara.time` units, modes, and fields, literal parse-time validation must match

@@ -962,7 +962,7 @@ export! {
                 _ => None,
             };
             match (whole(now), whole(millis)) {
-                (Some(now), Some(millis)) => {
+                (Some(now), Some(millis)) if millis >= 0 => {
                     let expiry = now.saturating_add(millis);
                     let expiry = runtime.deadlines.last().map_or(expiry, |outer| expiry.min(*outer));
                     runtime.deadlines.push(expiry);
@@ -970,8 +970,8 @@ export! {
                 }
                 _ => {
                     runtime.error = Some(
-                        "a deadline needs the clock's time and its own length as whole numbers \
-                         of milliseconds"
+                        "a deadline needs the clock's time as a whole number and its own length \
+                         as a non-negative whole number of milliseconds"
                             .to_string(),
                     );
                     0

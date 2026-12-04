@@ -26,6 +26,9 @@ struct FormatCtx<'a> {
     recorder: Option<RefCell<Recorder>>,
     /// Sugar forms as written; `None` prints every form canonically.
     surface: Option<&'a SurfaceForms>,
+    /// Active `(original, sanitized)` renames for synthetic `__`-prefixed locals emitted when
+    /// formatting expanded sugar forms so formatted output is always valid reparsable source.
+    renames: RefCell<Vec<(String, String)>>,
 }
 
 /// What a formatted range is: the identity the splicer matches old and new renders by, and the
@@ -104,7 +107,26 @@ impl<'a> FormatCtx<'a> {
             emitted: RefCell::new(BTreeSet::new()),
             recorder: None,
             surface: self.surface,
+            renames: RefCell::new(self.renames.borrow().clone()),
         }
+    }
+
+    fn push_rename(&self, orig: &str) -> Option<String> {
+        if !orig.starts_with("__") {
+            return None;
+        }
+        let safe = format!("_s_{}", orig.trim_start_matches('_'));
+        self.renames
+            .borrow_mut()
+            .push((orig.to_string(), safe.clone()));
+        Some(safe)
+    }
+
+    fn resolve_name(&self, name: &str) -> String {
+        if let Some((_, renamed)) = self.renames.borrow().iter().rev().find(|(o, _)| o == name) {
+            return renamed.clone();
+        }
+        name.to_string()
     }
 
     fn begin(&self, kind: RecKind, outer: usize, start: usize) -> Option<usize> {
@@ -153,6 +175,7 @@ impl Default for FormatCtx<'static> {
             emitted: RefCell::new(BTreeSet::new()),
             recorder: None,
             surface: None,
+            renames: RefCell::new(Vec::new()),
         }
     }
 }
@@ -174,6 +197,7 @@ fn format_workflow_ctx(wf: &LispWorkflow) -> FormatCtx<'_> {
         emitted: RefCell::new(BTreeSet::new()),
         recorder: None,
         surface: Some(&wf.surface),
+        renames: RefCell::new(Vec::new()),
     }
 }
 
@@ -349,6 +373,20 @@ fn meta_form(
     matches!(&head.node, SExpr::Symbol(s) if s == "^").then_some((meta, form))
 }
 
+/// A `@x` the reader expanded into `(deref x)`.
+fn deref_form(
+    spanned: &Spanned<runtara_lisp::sexpr::SExpr>,
+) -> Option<&Spanned<runtara_lisp::sexpr::SExpr>> {
+    use runtara_lisp::sexpr::SExpr;
+    let SExpr::List(items) = &spanned.node else {
+        return None;
+    };
+    let [head, target] = items.as_slice() else {
+        return None;
+    };
+    matches!(&head.node, SExpr::Symbol(s) if s == "deref").then_some(target)
+}
+
 const SEXPR_WIDTH: usize = 80;
 
 /// Print a form as written: on one line when it fits, otherwise the head and first argument on
@@ -373,6 +411,11 @@ fn write_sexpr(out: &mut String, spanned: &Spanned<runtara_lisp::sexpr::SExpr>, 
         write_sexpr(out, meta, indent + 1);
         push_indent(out, indent);
         write_sexpr(out, form, indent);
+        return;
+    }
+    if let Some(target) = deref_form(spanned) {
+        out.push('@');
+        write_sexpr(out, target, indent + 1);
         return;
     }
     match sexpr {
@@ -487,6 +530,11 @@ fn write_sexpr_flat_in(
         write_sexpr_flat_in(out, meta, params);
         out.push(' ');
         write_sexpr_flat_in(out, form, params);
+        return;
+    }
+    if let Some(target) = deref_form(spanned) {
+        out.push('@');
+        write_sexpr_flat_in(out, target, params);
         return;
     }
     let seq = |out: &mut String, items: &[Spanned<SExpr>]| {
@@ -640,12 +688,14 @@ fn write_workflow(wf: &LispWorkflow, fctx: &FormatCtx<'_>) -> String {
         out.push_str("(defn- ");
         out.push_str(&helper.name.node);
         out.push_str(" [");
+        let rename_mark = fctx.renames.borrow().len();
         let params: Vec<&Spanned<String>> = helper.params.iter().collect();
         let (rendered, body) = written_params(&params, &helper.body, fctx);
         out.push_str(&rendered.join(" "));
         out.push_str("]\n  ");
         write_spanned(&mut out, &body, 2, fctx);
         out.push(')');
+        fctx.renames.borrow_mut().truncate(rename_mark);
         fctx.end(helper_rec, out.len());
     }
 
@@ -867,6 +917,11 @@ fn written_params<'b>(
             };
         }
     }
+    for p in &mut rendered {
+        if let Some(safe) = fctx.push_rename(p) {
+            *p = safe;
+        }
+    }
     (rendered, body)
 }
 
@@ -914,7 +969,13 @@ fn write_let_pattern_inner(
 ) {
     match pattern {
         LetPattern::Wildcard => out.push('_'),
-        LetPattern::Ident(n) => out.push_str(&n.node),
+        LetPattern::Ident(n) => {
+            if let Some(safe) = fctx.push_rename(&n.node) {
+                out.push_str(&safe);
+            } else {
+                out.push_str(&n.node);
+            }
+        }
         LetPattern::Keys { keys, defaults } => {
             out.push_str("{:keys [");
             for (j, k) in keys.iter().enumerate() {
@@ -982,7 +1043,18 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
             out.push(':');
             out.push_str(k);
         }
-        Expr::Path(p) => out.push_str(&p.to_dotted()),
+        Expr::Path(p) => {
+            let root = fctx.resolve_name(&p.root);
+            if p.segments.is_empty() {
+                out.push_str(&root);
+            } else {
+                out.push_str(&root);
+                for seg in &p.segments {
+                    out.push('.');
+                    out.push_str(seg);
+                }
+            }
+        }
         Expr::Vector(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -1101,11 +1173,13 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
                 other => other.symbol(),
             });
             out.push(' ');
+            let rename_mark = fctx.renames.borrow().len();
             let params: Vec<&Spanned<String>> = params.iter().collect();
             let body = write_fn_open(out, &params, body, fctx);
             out.push(' ');
             write_spanned(out, &body, indent + 2, fctx);
             out.push(')');
+            fctx.renames.borrow_mut().truncate(rename_mark);
             if let Some(init_expr) = init {
                 out.push(' ');
                 write_spanned(out, init_expr, indent + 2, fctx);
@@ -1118,6 +1192,7 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
             }
         }
         Expr::Let { bindings, body } => {
+            let rename_mark = fctx.renames.borrow().len();
             out.push_str("(let [");
             let mut skip_next = false;
             for (i, b) in bindings.iter().enumerate() {
@@ -1185,9 +1260,19 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
                     outer,
                     out.len(),
                 );
-                write_let_pattern(out, &b.pattern, indent + 6, fctx);
-                out.push(' ');
-                write_spanned(out, &b.value, indent + 8, fctx);
+                if let LetPattern::Ident(n) = &b.pattern
+                    && n.node.starts_with("__")
+                {
+                    let safe = format!("_s_{}", n.node.trim_start_matches('_'));
+                    out.push_str(&safe);
+                    out.push(' ');
+                    write_spanned(out, &b.value, indent + 8, fctx);
+                    fctx.renames.borrow_mut().push((n.node.clone(), safe));
+                } else {
+                    write_let_pattern(out, &b.pattern, indent + 6, fctx);
+                    out.push(' ');
+                    write_spanned(out, &b.value, indent + 8, fctx);
+                }
                 fctx.end(rec, out.len());
             }
             out.push(']');
@@ -1205,6 +1290,7 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
                 }
             }
             out.push(')');
+            fctx.renames.borrow_mut().truncate(rename_mark);
         }
         Expr::Do(exprs) => {
             out.push_str("(do");
@@ -1283,6 +1369,10 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
             out.push(')');
         }
         Expr::Cond { arms, else_branch } => {
+            if arms.is_empty() && else_branch.is_none() {
+                out.push_str("nil");
+                return;
+            }
             out.push_str("(cond");
             for (test, expr) in arms {
                 push_indent(out, indent + 2);
@@ -1311,15 +1401,24 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
             write_spanned(out, body, indent + 4, fctx);
             out.push(')');
             push_indent(out, indent + 2);
-            if catch_arms.is_empty()
+            if catch_arms.is_empty() && else_branch.is_none() {
+                out.push_str("(fn [_] nil");
+            } else if catch_arms.is_empty()
                 && let Some(el) = else_branch
             {
+                let rename_mark = fctx.renames.borrow().len();
                 let handler_body = write_fn_open(out, &[error_var], el, fctx);
                 push_indent(out, indent + 4);
                 write_spanned(out, &handler_body, indent + 4, fctx);
+                fctx.renames.borrow_mut().truncate(rename_mark);
             } else {
+                let rename_mark = fctx.renames.borrow().len();
                 out.push_str("(fn [");
-                out.push_str(&error_var.node);
+                if let Some(safe) = fctx.push_rename(&error_var.node) {
+                    out.push_str(&safe);
+                } else {
+                    out.push_str(&error_var.node);
+                }
                 out.push(']');
                 push_indent(out, indent + 4);
                 out.push_str("(cond");
@@ -1336,16 +1435,19 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
                     write_spanned(out, el, indent + 6, fctx);
                 }
                 out.push(')');
+                fctx.renames.borrow_mut().truncate(rename_mark);
             }
             out.push_str("))");
         }
         Expr::Call(call) => write_call(out, call, indent, fctx),
         Expr::Fn { params, body } => {
+            let rename_mark = fctx.renames.borrow().len();
             let refs: Vec<&Spanned<String>> = params.iter().collect();
             let inner = write_fn_open(out, &refs, body, fctx);
             out.push(' ');
             write_spanned(out, &inner, indent + 2, fctx);
             out.push(')');
+            fctx.renames.borrow_mut().truncate(rename_mark);
         }
         Expr::Split(s) => write_split(out, s, indent, fctx),
         Expr::Loop(l) => write_loop(out, l, indent, fctx),
@@ -1442,6 +1544,7 @@ fn write_split(out: &mut String, s: &SplitExpr, indent: usize, fctx: &FormatCtx<
         _ => ("(vec (map-indexed ", "))", 4),
     };
     out.push_str(open);
+    let rename_mark = fctx.renames.borrow().len();
     let mut params = Vec::new();
     params.extend(s.index_var.as_ref());
     params.push(&s.item_var);
@@ -1449,6 +1552,7 @@ fn write_split(out: &mut String, s: &SplitExpr, indent: usize, fctx: &FormatCtx<
     push_indent(out, indent + inner + 2);
     write_spanned(out, &body, indent + inner + 2, fctx);
     out.push(')');
+    fctx.renames.borrow_mut().truncate(rename_mark);
     push_indent(out, indent + inner);
     write_spanned(out, &s.collection, indent + inner, fctx);
     out.push_str(close);
@@ -1483,6 +1587,7 @@ fn write_loop(out: &mut String, l: &LoopExpr, indent: usize, fctx: &FormatCtx<'_
         out.push('}');
         push_indent(out, indent);
     }
+    let rename_mark = fctx.renames.borrow().len();
     out.push_str("(loop [");
     for (i, b) in l.bindings.iter().enumerate() {
         if i > 0 {
@@ -1498,9 +1603,19 @@ fn write_loop(out: &mut String, l: &LoopExpr, indent: usize, fctx: &FormatCtx<'_
             outer,
             out.len(),
         );
-        write_let_pattern(out, &b.pattern, indent + 7, fctx);
-        out.push(' ');
-        write_spanned(out, &b.value, indent + 9, fctx);
+        if let LetPattern::Ident(n) = &b.pattern
+            && n.node.starts_with("__")
+        {
+            let safe = format!("_s_{}", n.node.trim_start_matches('_'));
+            out.push_str(&safe);
+            out.push(' ');
+            write_spanned(out, &b.value, indent + 9, fctx);
+            fctx.renames.borrow_mut().push((n.node.clone(), safe));
+        } else {
+            write_let_pattern(out, &b.pattern, indent + 7, fctx);
+            out.push(' ');
+            write_spanned(out, &b.value, indent + 9, fctx);
+        }
         fctx.end(rec, out.len());
     }
     out.push(']');
@@ -1517,6 +1632,7 @@ fn write_loop(out: &mut String, l: &LoopExpr, indent: usize, fctx: &FormatCtx<'_
         }
     }
     out.push(')');
+    fctx.renames.borrow_mut().truncate(rename_mark);
 }
 
 /// A call of an effect: its arguments as written, then its options, the step's `:id` and

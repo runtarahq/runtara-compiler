@@ -644,3 +644,36 @@ fn durable_replay_and_fail_preserve_bigint_large_double_set_and_map() {
     assert_eq!(replayed, Ended::Value(expected));
     assert_eq!(replay_host.calls.len(), 0);
 }
+
+/// Every workflow in `examples/plain/*.rt` must compile cleanly to valid wasm and produce
+/// identical wasm bytes before and after `format_workflow`.
+#[test]
+fn plain_examples_compile_identically_before_and_after_formatting() {
+    let plain_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plain");
+    let empty_decls = EffectDeclarations::new();
+    let mut count = 0;
+    for entry in fs::read_dir(&plain_dir).expect("read examples/plain") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rt") {
+            continue;
+        }
+        let src = fs::read_to_string(&path).expect("read example");
+        let wf = parse_workflow(&src).unwrap_or_else(|d| panic!("{}: {d}", path.display()));
+        let formatted = format_workflow(&wf);
+        let c1 = compile(&src, &empty_decls, runtime_bytes())
+            .unwrap_or_else(|e| panic!("{}: raw compile failed: {e}", path.display()));
+        let c2 = compile(&formatted, &empty_decls, runtime_bytes())
+            .unwrap_or_else(|e| panic!("{}: formatted compile failed: {e}", path.display()));
+        wasmparser::Validator::new()
+            .validate_all(&c1.module)
+            .unwrap_or_else(|e| panic!("{}: invalid wasm: {e}", path.display()));
+        assert_eq!(
+            c1.module,
+            c2.module,
+            "{}: wasm bytes changed after format_workflow",
+            path.display()
+        );
+        count += 1;
+    }
+    assert!(count >= 8, "expected >=8 plain examples, found {count}");
+}

@@ -776,7 +776,12 @@ impl<'a> Analyzer<'a> {
                 }
             }
             Expr::Split(s) => {
-                self.collect_pure_reads(&s.collection.node, step_id, scope);
+                if s.collection.node.is_effectful() {
+                    let mut coll_scope = scope.clone();
+                    self.walk_expr(&s.collection.node, &mut coll_scope, Some(step_id));
+                } else {
+                    self.collect_pure_reads(&s.collection.node, step_id, scope);
+                }
                 if let Some(t) = &s.timeout_ms {
                     self.collect_pure_reads(&t.node, step_id, scope);
                 }

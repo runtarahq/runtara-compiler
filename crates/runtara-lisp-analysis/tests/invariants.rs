@@ -224,3 +224,51 @@ fn lexer_and_sexpr_edge_cases_produce_clean_diagnostics() {
         );
     }
 }
+
+#[test]
+fn every_plain_example_validates_with_zero_errors_and_formats_idempotently() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("examples/plain");
+    let mut count = 0;
+    for entry in std::fs::read_dir(&dir).expect("read examples/plain") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rt") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read example");
+        let wf = parse_workflow(&src).unwrap_or_else(|d| panic!("{}: {d}", path.display()));
+        let diags = validate_workflow(&wf, None);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == runtara_lisp::DiagnosticSeverity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "{}: validation errors: {errors:#?}",
+            path.display()
+        );
+        let formatted = format_workflow(&wf);
+        let reparsed = parse_workflow(&formatted)
+            .unwrap_or_else(|d| panic!("{}: formatted failed to reparse: {d}", path.display()));
+        assert_eq!(
+            format_workflow(&reparsed),
+            formatted,
+            "{}: format not idempotent",
+            path.display()
+        );
+        count += 1;
+    }
+    assert!(count >= 8, "expected >=8 plain examples, found {count}");
+}
+
+#[test]
+fn deref_inside_sugar_form_formats_with_at_prefix() {
+    let src = "(ns t)\n(defn run [data]\n  (let [a (future 1)]\n    (when (:ok data) @a)))\n";
+    let wf = parse_workflow(src).unwrap();
+    let formatted = format_workflow(&wf);
+    assert!(formatted.contains("@a"), "{formatted}");
+    assert!(!formatted.contains("(deref a)"), "{formatted}");
+}

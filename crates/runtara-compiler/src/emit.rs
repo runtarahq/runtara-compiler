@@ -837,6 +837,10 @@ impl<'a, 'd> Emit<'a, 'd> {
             return;
         };
         let (now, length) = (self.local(), self.local());
+        // Evaluate `millis` before reading the clock so a failing length expression does not
+        // call and record the clock effect.
+        self.expr(millis, depth);
+        self.op(I::LocalSet(length));
         self.effect(
             &EffectCall {
                 effect: clock,
@@ -845,9 +849,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             },
             depth,
         );
-        self.op(I::LocalSet(now));
-        self.expr(millis, depth);
-        self.ops([I::LocalSet(length), I::LocalGet(now), I::LocalGet(length)]);
+        self.ops([I::LocalSet(now), I::LocalGet(now), I::LocalGet(length)]);
         self.rt("rt_deadline_enter");
         self.ops([I::I32Eqz, I::If(BlockType::Empty)]);
         self.fail();
@@ -949,11 +951,15 @@ impl<'a, 'd> Emit<'a, 'd> {
         // The form's scope: it holds what is carried, and only the result leaves it.
         self.rt("rt_scope_enter");
         // The first values are bound as a `let`'s: each sees the names before it.
-        for (binding, value) in bindings.iter().zip(&carried) {
+        // Skip binding the last pattern before the loop since no later initializer can read it
+        // and the loop body binds every pattern on pass 0.
+        for (idx, (binding, value)) in bindings.iter().zip(&carried).enumerate() {
             self.expr(&binding.value, depth);
             self.rt("rt_dup");
             self.op(I::LocalSet(*value));
-            self.bind(&binding.pattern, *value, depth, &mut locals);
+            if idx + 1 < bindings.len() {
+                self.bind(&binding.pattern, *value, depth, &mut locals);
+            }
         }
         self.bound.truncate(in_scope);
         // The block gives the loop's value. Inside the wasm loop, a `recur` branches back

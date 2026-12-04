@@ -238,7 +238,20 @@ impl<'a> Runtime<'a> {
                     rt.initial_pages = u32::try_from(memory.initial).map_err(runtime_error)?;
                     rt.memories = Some(section);
                 }
-                Payload::GlobalSection(section) => rt.globals = Some(section),
+                Payload::GlobalSection(section) => {
+                    for global in section.clone() {
+                        let global = global.map_err(runtime_error)?;
+                        let mut reader = global.init_expr.get_operators_reader();
+                        while !reader.eof() {
+                            if let Operator::RefFunc { function_index } =
+                                reader.read().map_err(runtime_error)?
+                            {
+                                rt.table_functions.push(function_index);
+                            }
+                        }
+                    }
+                    rt.globals = Some(section);
+                }
                 Payload::ExportSection(section) => {
                     for export in section {
                         rt.exports.push(export.map_err(runtime_error)?);
