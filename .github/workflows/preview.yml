@@ -3,6 +3,12 @@ name: Preview
 # A pre-release for each `preview-*` tag, with the two runtime modules this
 # repository builds attached. An embedder pins the tag's revision for the
 # crates and takes a runtime module from the release, or builds its own.
+#
+# A `vX.Y.Z` tag names the compiler of runtara X.Y.Z and builds nothing:
+# runtara, its console and fenders are released together by promoting builds
+# of main unchanged (Runtara Cloud's Promote workflow), and runtara builds
+# this compiler from the revision it pins (its Cargo.toml), which the
+# workflow tags.
 on:
   push:
     tags:
