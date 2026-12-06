@@ -48,6 +48,12 @@ pub struct Group {
     /// The group this one is directly inside: the step whose recorded outcome stands for
     /// this one's as well. `None` for a group no other is around.
     pub parent: Option<u32>,
+    /// Whether the step ID was made from a name (an `:id`, or the name the step is bound
+    /// to), not numbered after the step's kind.
+    pub named: bool,
+    /// The step this one continues, where it is a copy of another made to carry on its work.
+    /// The compiler makes no such copy: it is `None` in every table the compiler writes.
+    pub continuation_of: Option<String>,
 }
 
 /// A program's tables.
@@ -86,6 +92,8 @@ impl Tables {
                     "name": g.name,
                     "path": g.path,
                     "parent": g.parent,
+                    "named": g.named,
+                    "continuationOf": g.continuation_of,
                 })
             })
             .collect();
@@ -153,6 +161,11 @@ impl Tables {
                     .get("parent")
                     .and_then(Value::as_u64)
                     .map(|g| g as u32),
+                named: group.get("named").and_then(Value::as_bool).unwrap_or(false),
+                continuation_of: group
+                    .get("continuationOf")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
             });
         }
         // Tables written before a program could carry anything carry nothing.
@@ -181,6 +194,11 @@ pub fn site(id: u32) -> Option<Site> {
 /// The entry of a group.
 pub fn group(id: u32) -> Option<Group> {
     TABLES.with(|slot| slot.borrow().groups.get(id as usize).cloned())
+}
+
+/// `f` of the running program's tables, without a copy.
+pub fn with<R>(f: impl FnOnce(&Tables) -> R) -> R {
+    TABLES.with(|slot| f(&slot.borrow()))
 }
 
 /// What the embedder had the running program carry, once the program has handed over its
@@ -217,6 +235,8 @@ mod tests {
                 name: None,
                 path: vec![Some(0), None],
                 parent: Some(3),
+                named: true,
+                continuation_of: Some("order-1".to_string()),
             }],
             carried: Some("report-steps".to_string()),
         };

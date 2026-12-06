@@ -179,6 +179,30 @@ fn validator_catches_scope_purity_step_ids_and_run_starts() {
             .any(|d| d.code == "E152")
     );
 
+    // An `:id` that is no step ID (E153), with the nearest one that is in its hint. A name
+    // a step is bound to is made into one, and is no error.
+    let wf = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+           (defn run [_]
+             (let [order_total (http/http-request {:url "https://a"})
+                   again  (http/http-request {:url "https://b"} {:id "Notify_Me"})]
+               [order_total again]))"#,
+    )
+    .unwrap();
+    let diagnostics = validate_workflow(&wf, Some(&catalog));
+    let bad: Vec<_> = diagnostics.iter().filter(|d| d.code == "E153").collect();
+    assert_eq!(bad.len(), 1, "{diagnostics:?}");
+    assert!(bad[0].message.contains("`Notify_Me`"), "{:?}", bad[0]);
+    assert!(
+        bad[0]
+            .hint
+            .as_deref()
+            .unwrap()
+            .contains(":id \"notify-me\""),
+        "{:?}",
+        bad[0]
+    );
+
     // A run started in a split with a constant label (W074) and a target not known until it runs (W077)
     let wf = parse_workflow(
         r#"(ns t (:require [runtara.core :as wf] [control :as control]))
@@ -730,12 +754,12 @@ fn dataflow_analyzer_covers_scopes_shadowing_parallel_containers_state_and_bridg
             && r.kind == DataFlowKind::Binding)
     );
 
-    // Lexical shadowing: `right` branch sees second `x` (`x:2`), NOT first `x`
+    // Lexical shadowing: `right` branch sees second `x` (`x-2`), NOT first `x`
     let right_reads = &analysis.reads_by_node["right"];
     assert!(
         right_reads
             .iter()
-            .any(|r| r.binding == "x" && r.producer_node_id == "x:2")
+            .any(|r| r.binding == "x" && r.producer_node_id == "x-2")
     );
     assert!(!right_reads.iter().any(|r| r.producer_node_id == "x"));
 

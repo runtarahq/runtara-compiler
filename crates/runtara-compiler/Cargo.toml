@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+runtara-durable-keys = { path = "../runtara-durable-keys" }
 runtara-lisp = { path = "../runtara-lisp" }
 runtara-lisp-forms = { path = "../runtara-lisp-forms" }
 runtara-lisp-rt = { path = "../runtara-lisp-rt" }

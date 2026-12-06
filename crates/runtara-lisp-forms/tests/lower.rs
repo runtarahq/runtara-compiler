@@ -196,7 +196,7 @@ fn with_no_positional_inputs_the_one_argument_is_the_inputs() {
 fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
     for (body, expected) in [
         ("(wf/delay 5 {:id \"nap\"})", "Delay nap"),
-        ("(wf/delay 5)", "Delay Call:1"),
+        ("(wf/delay 5)", "Delay call-1"),
         (
             "(wf/get-state {} {:id \"before\"})",
             "runtara.core/get-state before",
@@ -221,9 +221,22 @@ fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
     };
     let step = step.unwrap();
     assert_eq!(
-        (step.id.as_str(), step.name.as_deref()),
-        ("nap", Some("A short nap"))
+        (step.id.as_str(), step.name.as_deref(), step.named),
+        ("nap", Some("A short nap"), true)
     );
+    // A step with no name is numbered after its kind, and says so.
+    let GExpr::Group { step, .. } = lower(&workflow("(wf/delay 5)")).unwrap() else {
+        panic!("not a group");
+    };
+    assert!(!step.unwrap().named);
+    // An `:id` that is no step ID is refused, with the nearest one that is.
+    let error = lower(&workflow("(wf/delay 5 {:id \"Long Nap!\"})")).unwrap_err();
+    assert!(
+        matches!(&error, LowerError::StepId { id, nearest, .. }
+            if id == "Long Nap!" && nearest == "long-nap"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("`long-nap`"), "{error}");
 }
 
 /// A call that is the whole of a `try`'s handler is at the `try`'s place once expanded. It is
@@ -233,15 +246,15 @@ fn a_step_is_never_named_as_a_construct_that_is_no_step() {
     for (body, expected) in [
         (
             "(try (fn [] (wf/delay 1)) (fn [e] (wf/delay 2)))",
-            vec!["try e", "Delay Call:2", "Delay Call:3"],
+            vec!["try e", "Delay call-2", "Delay call-3"],
         ),
         (
             "(let [kept (try (fn [] (wf/delay 1)) (fn [e] (wf/delay 2)))] kept)",
-            vec!["try e", "Delay Call:1", "Delay Call:2"],
+            vec!["try e", "Delay call-1", "Delay call-2"],
         ),
         (
             "(if (:a data) (try (fn [] (wf/delay 1)) (fn [e] (wf/delay 2))) (wf/delay 3))",
-            vec!["try e", "Delay Call:3", "Delay Call:4", "Delay Call:5"],
+            vec!["try e", "Delay call-3", "Delay call-4", "Delay call-5"],
         ),
     ] {
         let lowered = lower(&workflow(body)).unwrap_or_else(|e| panic!("{body}: {e}"));
@@ -274,7 +287,7 @@ fn try_is_a_group_with_a_handler_and_fail_is_an_operator() {
     .unwrap();
     assert_eq!(
         outline(&lowered),
-        ["try e", "store/get-order Call:2", "store/get-order"]
+        ["try e", "store/get-order call-2", "store/get-order"]
     );
     let mut fails = 0;
     lowered.walk(&mut |e| {
@@ -374,9 +387,9 @@ fn an_embedder_s_form_takes_a_call_no_effect_is_declared_for() {
         outline(&lowered),
         [
             "flow/twice both",
-            "store/get-order Call:1",
+            "store/get-order call-1",
             "store/get-order",
-            "store/get-order Call:1",
+            "store/get-order call-1",
             "store/get-order",
         ]
     );
@@ -384,7 +397,7 @@ fn an_embedder_s_form_takes_a_call_no_effect_is_declared_for() {
     let plain = lower_with_twice("(store/get-order {:id 1})").unwrap();
     assert_eq!(
         outline(&plain),
-        ["store/get-order Call:1", "store/get-order"]
+        ["store/get-order call-1", "store/get-order"]
     );
     // A form refuses what it cannot make sense of.
     let error = lower_with_twice("(flow/twice 5)").unwrap_err();
@@ -409,13 +422,13 @@ fn a_program_brought_into_another_keeps_its_steps_apart_and_reads_the_other_s_va
         "(let [o (store/get-order {:id (:id data)})] (:total o))",
     ))
     .unwrap();
-    child.rename_steps(&|id| format!("parent/{id}"));
+    child.rename_steps(&|id| format!("parent-{id}"));
     child.replace_refs(&|path| {
         (path == "data").then(|| GExpr::Local {
             name: "given".to_string(),
         })
     });
-    assert_eq!(outline(&child)[0], "store/get-order parent/o");
+    assert_eq!(outline(&child)[0], "store/get-order parent-o");
     let mut refs = 0;
     let mut locals = Vec::new();
     child.walk(&mut |e| match e {

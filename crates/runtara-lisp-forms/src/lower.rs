@@ -27,7 +27,7 @@ use runtara_lisp::ast::{
     CtxParam, DataParam, EffectCallExpr, LispWorkflow, MapKey, Parallelism, PathExpr,
 };
 use runtara_lisp::kernel::{Control, KExpr, expand};
-use runtara_lisp::node_ids::step_ids;
+use runtara_lisp::node_ids::{StepId, nearest_step_id, step_ids};
 use runtara_lisp::pure_expr::{PureExprIr, PureLetPattern};
 use runtara_lisp::pure_ir::{get_chain, kernel_to_pure_ir, let_pattern_to_pure_ir};
 use runtara_lisp::span::{Span, Spanned};
@@ -50,6 +50,12 @@ pub enum LowerError {
     },
     /// Something the general kernel cannot hold.
     Unsupported { what: String, at: Span },
+    /// An `:id` that is no step ID: `nearest` is the one closest to it that is.
+    StepId {
+        id: String,
+        nearest: String,
+        at: Span,
+    },
 }
 
 impl fmt::Display for LowerError {
@@ -62,6 +68,13 @@ impl fmt::Display for LowerError {
                 write!(f, "line {}: `{effect}` {what}", at.line)
             }
             Self::Unsupported { what, at } => write!(f, "line {}: {what}", at.line),
+            Self::StepId { id, nearest, at } => write!(
+                f,
+                "line {}: `{id}` is not a step ID: use lowercase letters, digits and `-`, \
+                 at most {} characters, such as `{nearest}`",
+                at.line,
+                runtara_durable_keys::MAX_STEP_ID_LEN
+            ),
         }
     }
 }
@@ -74,7 +87,7 @@ struct Lower<'a> {
     workflow: &'a LispWorkflow,
     effects: &'a EffectDeclarations,
     forms: &'a dyn Forms,
-    ids: BTreeMap<(usize, usize), String>,
+    ids: BTreeMap<(usize, usize), StepId>,
     taken: HashSet<String>,
 }
 
@@ -98,7 +111,7 @@ pub fn lower_workflow_with(
         workflow,
         effects,
         forms,
-        taken: ids.values().cloned().collect(),
+        taken: ids.values().map(|step| step.id.clone()).collect(),
         ids,
     };
     let body = expand(&workflow.body);
@@ -318,7 +331,7 @@ impl Lower<'_> {
                     body: Box::new(self.expr(&looped.body, &inner)?),
                 };
                 let body = self.within(&looped.timeout_ms, body, locals)?;
-                self.step(expr.span, looped.id.as_deref(), "Loop", &looped.name, body)
+                self.step(expr.span, looped.id.as_deref(), "Loop", &looped.name, body)?
             }
             KExpr::Control(Control::Split(split)) => {
                 let collection = self.expr(&split.collection, locals)?;
@@ -341,7 +354,7 @@ impl Lower<'_> {
                     body: Box::new(self.expr(&split.body, &inner)?),
                 };
                 let body = self.within(&split.timeout_ms, body, locals)?;
-                self.step(expr.span, split.id.as_deref(), "Each", &split.name, body)
+                self.step(expr.span, split.id.as_deref(), "Each", &split.name, body)?
             }
             KExpr::Control(Control::Parallel(branches)) => GExpr::Parallel {
                 bodies: branches
@@ -369,8 +382,17 @@ impl Lower<'_> {
 
     /// The step id of the form at `at`: the one the construct ids give it. Where expansion
     /// moved the form's span outward (a `try`'s body is its `fn`), it is the first id not
-    /// yet given that lies inside.
-    fn step_id(&mut self, at: Span, explicit: Option<&str>) -> String {
+    /// yet given that lies inside. An `:id` that is no step ID is refused.
+    fn step_id(&mut self, at: Span, explicit: Option<&str>) -> Result<StepId, LowerError> {
+        if let Some(id) = explicit
+            && runtara_durable_keys::validate_step_id(id).is_err()
+        {
+            return Err(LowerError::StepId {
+                id: id.to_string(),
+                nearest: nearest_step_id(id),
+                at,
+            });
+        }
         let exact = (at.start, at.end);
         let inside = || {
             self.ids
@@ -383,29 +405,28 @@ impl Lower<'_> {
             .contains_key(&exact)
             .then_some(exact)
             .or_else(inside);
-        if let Some(id) = found.and_then(|key| self.ids.remove(&key)) {
-            self.taken.insert(id.clone());
-            return id;
+        if let Some(step) = found.and_then(|key| self.ids.remove(&key)) {
+            self.taken.insert(step.id.clone());
+            return Ok(step);
         }
         if let Some(id) = explicit {
-            if self.taken.insert(id.to_string()) {
-                return id.to_string();
-            }
+            let mut cand = id.to_string();
             let mut n = 2;
-            loop {
-                let cand = format!("{id}:{n}");
-                if self.taken.insert(cand.clone()) {
-                    return cand;
-                }
+            while !self.taken.insert(cand.clone()) {
+                cand = runtara_durable_keys::numbered_step_id(id, n);
                 n += 1;
             }
+            return Ok(StepId {
+                id: cand,
+                named: true,
+            });
         }
         // A call the expansion made, which the source has no place for.
         let mut n = 1;
         loop {
-            let id = format!("Call:{n}");
+            let id = runtara_durable_keys::numbered_step_id("call", n);
             if self.taken.insert(id.clone()) {
-                return id;
+                return Ok(StepId { id, named: false });
             }
             n += 1;
         }
@@ -435,16 +456,18 @@ impl Lower<'_> {
         kind: &str,
         name: &Option<String>,
         body: GExpr,
-    ) -> GExpr {
-        GExpr::Group {
+    ) -> Lowered {
+        let StepId { id, named } = self.step_id(at, explicit)?;
+        Ok(GExpr::Group {
             step: Some(Step {
-                id: self.step_id(at, explicit),
+                id,
                 kind: kind.to_string(),
                 name: name.clone(),
+                named,
             }),
             handler: None,
             body: Box::new(body),
-        }
+        })
     }
 
     /// An argument or an option of a call: a value, or a function with its body lowered.
@@ -480,13 +503,15 @@ impl Lower<'_> {
         for (key, value) in &call.options {
             options.push((key.clone(), self.arg(value, locals)?));
         }
+        let StepId { id, named } = self.step_id(at, call.id.as_deref())?;
         let form = FormCall {
             step: Step {
-                id: self.step_id(at, call.id.as_deref()),
+                id,
                 kind: declared
                     .and_then(|d| d.kind.clone())
                     .unwrap_or_else(|| effect.to_string()),
                 name: call.name.clone(),
+                named,
             },
             effect,
             declared,
