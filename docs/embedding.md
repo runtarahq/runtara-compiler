@@ -163,10 +163,13 @@ body in the call's step. The general kernel has what a form is built from:
 | `Effect` | A call of an effect, which must be declared |
 
 A workflow brought into another, as a child run in place, is lowered with
-`lower_workflow_with` and then made to fit: `rename_steps` keeps its step
-ids apart from the other's, and `replace_refs` gives it the caller's values
-where it read its own input. Each copy has effect sites of its own, so a
-plug records each apart.
+`lower_workflow_with` and then made to fit: `replace_refs` gives it the
+caller's values where it read its own input. Its steps keep their ids. They
+are inside the calling step, so a durability key names them under it: the
+child's `send`, run by step `notify`, is `notify.send`. Each copy has effect
+sites of its own, so a plug records each apart. `rename_steps` gives every
+step inside a new id, for an embedder that wants one; an id it makes must
+still be a step ID.
 
 The fingerprint does not cover the forms. An embedder whose forms change
 has, as far as a compiled module goes, a new compiler.
@@ -215,7 +218,8 @@ and name its declaration gave:
   program the call is. It is the same on every run of the same module, so a
   host that must not act twice on a replay can use it as the call's
   identity. The path has an entry for each loop iteration, each item of a
-  mapping form and each parallel body the call is inside.
+  mapping form and each parallel body the call is inside. The durability
+  key of the place (below) names the same call by the steps around it.
 - `args` is JSON text: an object with `input`, the call's inputs, and
   `options` when the call has any, with their keys as the workflow wrote
   them (`timeout-ms`, not `timeoutMs`).
@@ -348,7 +352,24 @@ module's two imports are that store:
   and length at `out`; 0 when it has not;
 - `put(key: i32, key_len: i32, value: i32, value_len: i32)`.
 
-Keys are text: `e/3` for effect site 3, `g/1` for step 1.
+Keys are durability keys (`runtara_durable_keys`): text in `a-z`, `0-9`,
+`-`, `.`, `~` and `_`, which never needs encoding. A step's result is under
+its frame path: the steps around it, outermost first, each with the pass it
+is on, then its own ID. `each-order~3.charge` is step `charge` on pass 3 of
+loop `each-order`. An effect's outcome is under the frame path where it is
+and `_e<site>`: `each-order~3.charge_e7`, or `_e4` outside every step. A
+step inside a child workflow run in place is under the step that runs it:
+`notify.send`.
+
+The pass of a path entry goes on the step whose form counts it
+(`tables::Group::path`). An entry no step counts is left out: only a
+parallel form outside every step makes one, and the steps in its bodies
+have IDs of their own. So a loop or a mapping form an embedder's form makes
+must be inside a step. A key names steps by ID and holds no group number,
+so the same step at the same place has the same keys in a new version.
+`runtara_durable_keys` also parses keys and gives the prefix ranges a store
+can drop when a step ends: its own records (`X_`), everything inside it
+(`X.`, `X~`) and everything inside one pass (`X~3.`, `X~3~`, `X~3_`).
 
 ### An embedder's own runtime module
 
@@ -482,7 +503,19 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   the effect's name), `name` (`Group::name`). Step ids come from
   `runtara_lisp::node_ids::step_ids` (which builds
   `runtara_lisp::node_ids::NodeIdMap` and extracts step ids, assigning
-  synthetic `Call:N` ids for expansion-generated calls). `path`
+  synthetic `call-N` ids for expansion-generated calls). Every step id is
+  lowercase letters, digits and `-`, 1 to 64 characters
+  (`runtara_durable_keys::validate_step_id`). An `:id` outside that rule
+  does not compile (`LowerError::StepId`, and `E153` in validation, with
+  the nearest valid id). A name a step is bound to is normalized:
+  `order_total` is `order-total`, `valid?` is `valid`. A second step that
+  asks for an id already taken is numbered, `order-2`; a step with no name
+  is numbered after its kind, `call-1`. A kernel an embedder makes is held
+  to the same rule (`CompileError::StepId`). `named` (`Group::named`) says
+  whether the id was made from a name (an `:id` or a binding) rather than
+  numbered. `continuationOf` (`Group::continuation_of`) is the id of the
+  step a copy continues; the compiler makes no copies, so it is `null`.
+  `path`
   (`Group::path`) says what the step's path counts: for each entry,
   outermost first, the index in `steps` of the step around the loop, the
   mapping form or the parallel bodies that number it, or `null` where no
