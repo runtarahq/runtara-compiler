@@ -1037,6 +1037,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "runtara-durable-keys"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "runtara-lisp"
 version = "0.0.0"
 dependencies = [
