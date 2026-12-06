@@ -7,10 +7,11 @@ mod common;
 
 use common::{durable_runtime_bytes, runtime_bytes};
 use runtara_compiler::workflow::{
-    CompileError, Compiled, compile, compile_kernel, compile_kernel_carrying,
+    CompileError, Compiled, compile, compile_kernel, compile_kernel_carrying, compile_with,
 };
 use runtara_lisp::EffectName;
 use runtara_lisp_forms::{EffectCall, GExpr, Handler, LowerError, Step};
+use runtara_test_host::forms::TestForms;
 use runtara_test_host::{Answer, Ended, Host, declarations, run};
 use serde_json::{Value, json};
 use wasmtime::{Engine, Module};
@@ -92,8 +93,9 @@ fn the_description_names_steps_sites_and_imports() {
         json!({
             "steps": [
                 {"stepId": "order", "kind": "store/get-order", "name": null, "path": [],
-                 "parent": null},
-                {"stepId": "Call:1", "kind": "Log", "name": null, "path": [], "parent": null},
+                 "parent": null, "named": true, "continuationOf": null},
+                {"stepId": "call-1", "kind": "Log", "name": null, "path": [], "parent": null,
+                 "named": false, "continuationOf": null},
             ],
             "sites": [
                 {"effect": "store/get-order", "group": 0,
@@ -147,11 +149,8 @@ fn the_description_names_steps_sites_and_imports() {
     assert_eq!(exports, ["memory", "alloc", "run"]);
 }
 
-/// A step says what each entry of its path counts: the step around the loop, the mapping
-/// form or the futures that number it.
-#[test]
-fn a_step_knows_which_step_each_entry_of_its_path_is_counted_in() {
-    let source = r#"
+/// Steps inside a mapping form and a loop, and steps in futures.
+const NESTED: &str = r#"
 (ns orders.each
   (:require [runtara.core :as wf]
             [store :as store]))
@@ -170,7 +169,12 @@ fn a_step_knows_which_step_each_entry_of_its_path_is_counted_in() {
                    (:ids data))]
     {:rows rows}))
 "#;
-    let description = compiled(source, durable_runtime_bytes()).description;
+
+/// A step says what each entry of its path counts: the step around the loop, the mapping
+/// form or the futures that number it.
+#[test]
+fn a_step_knows_which_step_each_entry_of_its_path_is_counted_in() {
+    let description = compiled(NESTED, durable_runtime_bytes()).description;
     let at = |id: &str| {
         description
             .steps
@@ -219,6 +223,100 @@ fn a_step_knows_which_step_each_entry_of_its_path_is_counted_in() {
     );
 }
 
+/// Each record is under the steps around it, each with its pass: a durability key.
+#[test]
+fn a_durable_run_keys_each_record_by_the_steps_around_it() {
+    let compiled = compiled(NESTED, durable_runtime_bytes());
+    let mut host = Host::default();
+    for _ in 0..5 {
+        host.script("store/get-order", Answer::Value(order()));
+    }
+    let (ended, host) = run_once(&compiled, host, json!({"ids": [7, 8]}));
+    assert!(matches!(ended, Ended::Value(_)), "{ended:?}");
+    let keys: Vec<String> = host
+        .store
+        .keys()
+        .map(|k| String::from_utf8(k.clone()).unwrap())
+        .collect();
+    for key in &keys {
+        runtara_durable_keys::parse(key).unwrap_or_else(|e| panic!("{key}: {e}"));
+    }
+    assert_eq!(
+        keys,
+        [
+            // The futures are outside every step: their bodies count nothing a key holds.
+            "a",
+            "a_e1",
+            "b",
+            "b_e2",
+            "head",
+            "head_e0",
+            "rows",
+            "rows~0.order",
+            "rows~0.order_e3",
+            "rows~0.while-1",
+            "rows~0.while-1~0.call-3",
+            "rows~0.while-1~0.call-3_e4",
+            "rows~1.order",
+            "rows~1.order_e3",
+            "rows~1.while-1",
+            "rows~1.while-1~0.call-3",
+            "rows~1.while-1~0.call-3_e4",
+        ]
+    );
+}
+
+/// An embedder's form keeps the steps it makes under the call's: a child workflow's steps
+/// under the step that runs it, and each attempt of a retried call on a pass of its own.
+#[test]
+fn a_form_s_steps_are_keyed_under_the_call_s() {
+    let source = r#"
+(ns case (:require [workflow.pricing :as pricing] [store :as store]))
+(defn run [data]
+  (let [priced (pricing/run {:id 1})
+        fetched (store/get-order {:id 2} {:max-retries 2 :retry-delay-ms 50})]
+    [(:price priced) (:total fetched)]))
+"#;
+    let child = r#"
+(ns workflow.pricing (:require [store :as store]))
+(defn run [data]
+  (let [order (store/get-order {:id (:id data)})]
+    {:price (* 2 (:total order))}))
+"#;
+    let effects = declarations(&["store/get-order"], &[]);
+    let mut forms = TestForms::new(&effects);
+    forms
+        .children
+        .insert("workflow.pricing".to_string(), child.to_string());
+    let compiled = compile_with(source, &effects, &forms, durable_runtime_bytes()).unwrap();
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Value(json!({"total": 3})));
+    host.script("store/get-order", Answer::Error(json!({"code": "BUSY"})));
+    host.script("store/get-order", Answer::Value(json!({"total": 4})));
+    let (ended, host) = run_once(&compiled, host, json!({}));
+    assert_eq!(ended, Ended::Value(json!([6, 4])));
+    let keys: Vec<String> = host
+        .store
+        .keys()
+        .map(|k| String::from_utf8(k.clone()).unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "fetched",
+            "fetched~0.fetched-attempt",
+            // The failed attempt's call, and the delay its handler waited.
+            "fetched~0.fetched-attempt_e1",
+            "fetched~0.fetched-attempt_e2",
+            "fetched~1.fetched-attempt",
+            "fetched~1.fetched-attempt_e1",
+            "priced",
+            "priced.order",
+            "priced.order_e0",
+        ]
+    );
+}
+
 #[test]
 fn a_recorded_run_replays_without_calling_an_effect() {
     let compiled = compiled(SOURCE, durable_runtime_bytes());
@@ -233,7 +331,7 @@ fn a_recorded_run_replays_without_calling_an_effect() {
         .keys()
         .map(|k| String::from_utf8(k.clone()).unwrap())
         .collect();
-    assert_eq!(keys, ["e/0", "e/1", "g/0", "g/1"]);
+    assert_eq!(keys, ["call-1", "call-1_e1", "order", "order_e0"]);
 
     let gets = host.gets;
     let (again, host) = run_once(&compiled, host, json!({"id": "o1"}));
@@ -271,6 +369,31 @@ fn what_does_not_compile_says_why() {
     let error = compile(&given, &effects, runtime_bytes()).unwrap_err();
     assert!(matches!(error, CompileError::Lower(_)), "{error}");
     assert!(error.to_string().contains("function"), "{error}");
+
+    // A program in the general kernel with a step whose id is no step ID.
+    let misnamed = GExpr::Group {
+        step: Some(Step {
+            id: "Get/Order".to_string(),
+            kind: "Get".to_string(),
+            name: None,
+            named: true,
+        }),
+        handler: None,
+        body: Box::new(call("store/get-order", "id", GExpr::string("x"))),
+    };
+    let error = compile_kernel(&misnamed, "x", &effects, runtime_bytes()).unwrap_err();
+    assert!(
+        matches!(&error, CompileError::StepId(id) if id == "Get/Order"),
+        "{error}"
+    );
+
+    // An `:id` that is no step ID, with the nearest one that is.
+    let misnamed = SOURCE.replace("{:timeout-ms 500}", "{:id \"Get Order\"}");
+    let error = compile(&misnamed, &effects, runtime_bytes()).unwrap_err();
+    assert!(
+        matches!(&error, CompileError::Lower(LowerError::StepId { nearest, .. }) if nearest == "get-order"),
+        "{error}"
+    );
 
     // A program in the general kernel that calls an effect nobody declared.
     let undeclared = call("store/unknown", "id", GExpr::string("x"));
@@ -364,6 +487,7 @@ fn a_named_group_records_its_outcome_after_its_handler() {
             id: "guarded".to_string(),
             kind: "Guarded".to_string(),
             name: None,
+            named: true,
         }),
         handler: Some(Handler {
             error: "e".to_string(),
@@ -402,7 +526,7 @@ fn a_named_group_records_its_outcome_after_its_handler() {
         }
         // The step's record is the handler's value, not the body's error: on replay the
         // step is skipped whole, and neither effect is looked up.
-        assert_eq!(host.store.get(b"g/0".as_slice()).unwrap()[0], b'v');
+        assert_eq!(host.store.get(b"guarded".as_slice()).unwrap()[0], b'v');
         let gets = host.gets;
         let (again, host) = run_once(&compiled, host, json!({}));
         assert_eq!(again, ended);
@@ -418,6 +542,7 @@ fn a_named_group_whose_handler_fails_records_that_error() {
             id: "guarded".to_string(),
             kind: "Guarded".to_string(),
             name: None,
+            named: true,
         }),
         handler: Some(Handler {
             error: "e".to_string(),
@@ -434,7 +559,7 @@ fn a_named_group_whose_handler_fails_records_that_error() {
     host.script("store/get-order", Answer::Error(json!({"code": "GONE"})));
     let (ended, host) = run_once(&compiled, host, json!({}));
     assert_eq!(ended, Ended::Error(json!({"code": "GAVE_UP"})));
-    assert_eq!(host.store.get(b"g/0".as_slice()).unwrap()[0], b'e');
+    assert_eq!(host.store.get(b"guarded".as_slice()).unwrap()[0], b'e');
     let (again, host) = run_once(&compiled, host, json!({}));
     assert_eq!(again, ended);
     assert_eq!(host.calls.len(), 1);

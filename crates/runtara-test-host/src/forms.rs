@@ -42,6 +42,16 @@ impl<'a> TestForms<'a> {
 /// the last attempt's value has it.
 const RETRY: &str = "__retry";
 
+/// The step ID of an attempt of the step `id`: `id-attempt`, with `id` cut so the whole
+/// stays a step ID.
+fn attempt_id(id: &str) -> String {
+    const SUFFIX: &str = "-attempt";
+    let keep = id
+        .len()
+        .min(runtara_durable_keys::MAX_STEP_ID_LEN - SUFFIX.len());
+    format!("{}{SUFFIX}", id[..keep].trim_end_matches('-'))
+}
+
 fn local(name: &str) -> GExpr {
     GExpr::Local {
         name: name.to_string(),
@@ -119,9 +129,10 @@ impl TestForms<'_> {
             limit: None,
             body: Box::new(GExpr::Group {
                 step: Some(Step {
-                    id: format!("{}/attempt", call.step.id),
+                    id: attempt_id(&call.step.id),
                     kind: call.step.kind.clone(),
                     name: None,
+                    named: false,
                 }),
                 handler: Some(Handler {
                     error: "__failure".to_string(),
@@ -134,7 +145,8 @@ impl TestForms<'_> {
     }
 
     /// A child workflow run in place: its body, with the call's input where the child reads
-    /// its own. Its steps keep their ids, under the call's.
+    /// its own. Its steps keep their ids. They are inside the call's step, so a durability
+    /// key names them under it: the child's `send`, run by `notify`, is `notify.send`.
     fn embedded(&self, call: &FormCall<'_>, source: &str) -> Result<GExpr, LowerError> {
         let input = match call.args.as_slice() {
             [] => GExpr::map([]),
@@ -146,8 +158,6 @@ impl TestForms<'_> {
             at: call.at,
         })?;
         let mut body = lower_workflow_with(&child, self.effects, self)?;
-        let prefix = call.step.id.clone();
-        body.rename_steps(&|id| format!("{prefix}/{id}"));
         body.replace_refs(&|path| (path == "data").then(|| local("__child_input")));
         Ok(call.as_step(GExpr::Let {
             bindings: vec![GBinding {

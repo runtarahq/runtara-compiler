@@ -729,6 +729,7 @@ dependencies = [
 name = "runtara-compiler"
 version = "0.0.0"
 dependencies = [
+ "runtara-durable-keys",
  "runtara-lisp",
  "runtara-lisp-forms",
  "runtara-lisp-rt",
@@ -739,6 +740,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "runtara-durable-keys"
+version = "0.0.0"
+
+[[package]]
 name = "runtara-lisp"
 version = "0.0.0"
 dependencies = [
@@ -747,6 +752,7 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
+ "runtara-durable-keys",
  "runtara-lisp-rt",
  "serde",
  "serde_json",
@@ -756,6 +762,7 @@ dependencies = [
 name = "runtara-lisp-forms"
 version = "0.0.0"
 dependencies = [
+ "runtara-durable-keys",
  "runtara-lisp",
  "serde_json",
 ]
@@ -776,6 +783,7 @@ dependencies = [
 name = "runtara-plug-durable"
 version = "0.0.0"
 dependencies = [
+ "runtara-durable-keys",
  "runtara-lisp-rt",
 ]
 

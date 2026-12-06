@@ -13,12 +13,18 @@
 //!
 //! The plug needs two things of its host, [`Store::get`] and [`Store::put`]. An embedder's
 //! own plug may wrap this one: it is an ordinary [`Hook`].
+//!
+//! Records are kept under durability keys (`runtara_durable_keys`), built from the place
+//! and the program's tables: a group's under its step's frame path, `each-order~3.charge`,
+//! and an effect site's under the frame path where it is, with its site, `charge_e7`.
 
 use std::collections::HashSet;
 
+use runtara_durable_keys as keys;
 use runtara_lisp_rt::hook::{
     After, Before, GroupEnter, GroupOutcome, Hook, Outcome, Place, Settled,
 };
+use runtara_lisp_rt::tables::{self, Tables};
 
 /// Where outcomes are kept: a map from a key to bytes that outlives a run.
 pub trait Store {
@@ -35,14 +41,48 @@ pub struct Durable<S> {
     replayed: HashSet<(u32, Vec<u32>)>,
 }
 
-/// The key of a place: `e` for an effect site or `g` for a group, its id, and its path.
-/// Text, so a store can be read by eye: `e/3`, `g/1/0/2`.
-pub fn key(kind: char, place: Place<'_>) -> Vec<u8> {
-    let mut key = format!("{kind}/{}", place.id);
-    for entry in place.path {
-        key.push_str(&format!("/{entry}"));
+/// The program's tables, as the keys read them.
+struct View<'a>(&'a Tables);
+
+impl keys::Tables for View<'_> {
+    fn group(&self, id: u32) -> Option<keys::Group<'_>> {
+        self.0.groups.get(id as usize).map(|group| keys::Group {
+            step_id: &group.step_id,
+            parent: group.parent,
+            path: &group.path,
+        })
     }
-    key.into_bytes()
+
+    fn site_group(&self, site: u32) -> Option<Option<u32>> {
+        self.0.sites.get(site as usize).map(|site| site.group)
+    }
+}
+
+/// The key a group's outcome is recorded under, in the running program: its step's frame
+/// path, such as `each-order~3.charge`.
+///
+/// # Panics
+///
+/// Where the program's tables do not describe the place. The compiler writes tables that
+/// describe every place it calls the hook with.
+pub fn group_key(group: Place<'_>) -> Vec<u8> {
+    tables::with(|tables| keys::group_key(group.id, group.path, &View(tables), None))
+        .unwrap_or_else(|e| panic!("group {}: {e}", group.id))
+        .to_string()
+        .into_bytes()
+}
+
+/// The key an effect site's outcome is recorded under, in the running program: the frame
+/// path where it is and its site, such as `each-order~3.charge_e7`.
+///
+/// # Panics
+///
+/// As [`group_key`].
+pub fn site_key(site: Place<'_>) -> Vec<u8> {
+    tables::with(|tables| keys::site_key(site.id, site.path, &View(tables)))
+        .unwrap_or_else(|e| panic!("site {}: {e}", site.id))
+        .to_string()
+        .into_bytes()
 }
 
 const VALUE: u8 = b'v';
@@ -82,7 +122,7 @@ impl<S: Store> Hook for Durable<S> {
     fn before_effect(&mut self, site: Place<'_>, _expiry: Option<i64>, _: &[u8]) -> Before {
         let place_key = (site.id, site.path.to_vec());
         self.replayed.remove(&place_key);
-        let stored = self.store.get(&key('e', site));
+        let stored = self.store.get(&site_key(site));
         match stored.as_deref().and_then(read) {
             Some((tag, bytes)) => {
                 self.replayed.insert(place_key);
@@ -105,7 +145,7 @@ impl<S: Store> Hook for Durable<S> {
                         Outcome::Value(bytes) => record(VALUE, bytes),
                         Outcome::Error(bytes) => record(ERROR, bytes),
                     };
-                    self.store.put(&key('e', site), &record);
+                    self.store.put(&site_key(site), &record);
                 }
                 After::Continue(outcome.clone())
             }
@@ -114,7 +154,7 @@ impl<S: Store> Hook for Durable<S> {
     }
 
     fn group_enter(&mut self, group: Place<'_>) -> GroupEnter {
-        let stored = self.store.get(&key('g', group));
+        let stored = self.store.get(&group_key(group));
         match stored.as_deref().and_then(read) {
             Some((VALUE, bytes)) => GroupEnter::Skip(GroupOutcome::Value(bytes.to_vec())),
             Some((_, bytes)) => GroupEnter::Skip(GroupOutcome::Error(bytes.to_vec())),
@@ -127,7 +167,7 @@ impl<S: Store> Hook for Durable<S> {
             GroupOutcome::Value(bytes) => record(VALUE, bytes),
             GroupOutcome::Error(bytes) => record(ERROR, bytes),
         };
-        self.store.put(&key('g', group), &record);
+        self.store.put(&group_key(group), &record);
     }
 }
 
@@ -153,20 +193,61 @@ mod tests {
         }
     }
 
+    /// A site in step `charge`, inside a loop step whose passes each run parallel bodies.
     const SITE: Place<'static> = Place {
         id: 3,
         path: &[0, 2],
     };
 
+    /// The plug with the tables of a program: step `each-order` around step `charge`, and
+    /// steps `save` and `notify` at the root. Sites 0 to 2 are outside every step, and site
+    /// 3 is `charge`'s.
+    fn plug() -> Durable<Memory> {
+        let group = |step_id: &str, parent, path: Vec<Option<u32>>| tables::Group {
+            step_id: step_id.to_string(),
+            kind: "Call".to_string(),
+            name: None,
+            path,
+            parent,
+            named: true,
+            continuation_of: None,
+        };
+        let site = |group| tables::Site {
+            effect: "store/get-order".to_string(),
+            group,
+            required: Vec::new(),
+        };
+        tables::set(Tables {
+            sites: vec![site(None), site(None), site(None), site(Some(1))],
+            groups: vec![
+                group("each-order", None, vec![]),
+                group("charge", Some(0), vec![Some(0), Some(0)]),
+                group("save", None, vec![]),
+                group("notify", None, vec![]),
+            ],
+            carried: None,
+        });
+        Durable::new(Memory::default())
+    }
+
     #[test]
-    fn a_key_names_the_kind_the_id_and_the_path() {
-        assert_eq!(key('e', SITE), b"e/3/0/2");
-        assert_eq!(key('g', Place { id: 1, path: &[] }), b"g/1");
+    fn a_key_names_the_steps_around_the_place_and_their_passes() {
+        let _ = plug();
+        assert_eq!(site_key(SITE), b"each-order~0~2.charge_e3");
+        assert_eq!(
+            group_key(Place {
+                id: 1,
+                path: &[4, 1]
+            }),
+            b"each-order~4~1.charge"
+        );
+        assert_eq!(group_key(Place { id: 0, path: &[] }), b"each-order");
+        assert_eq!(site_key(Place { id: 2, path: &[] }), b"_e2");
     }
 
     #[test]
     fn an_outcome_is_recorded_once_and_replayed_after() {
-        let mut plug = Durable::new(Memory::default());
+        let mut plug = plug();
         assert_eq!(plug.before_effect(SITE, None, b"{}"), Before::Run);
         let value = Outcome::Value(b"1".to_vec());
         assert_eq!(
@@ -184,13 +265,16 @@ mod tests {
         );
         assert_eq!(plug.store().puts, 1);
         // Another pass through the same site is another record.
-        let other = Place { id: 3, path: &[1] };
+        let other = Place {
+            id: 3,
+            path: &[1, 0],
+        };
         assert_eq!(plug.before_effect(other, None, b"{}"), Before::Run);
     }
 
     #[test]
     fn an_error_is_recorded_like_a_value() {
-        let mut plug = Durable::new(Memory::default());
+        let mut plug = plug();
         let error = Outcome::Error(b"{\"code\":\"GONE\"}".to_vec());
         plug.before_effect(SITE, None, b"{}");
         plug.after_effect(SITE, Settled::Outcome(&error));
@@ -199,7 +283,7 @@ mod tests {
 
     #[test]
     fn not_yet_suspends_and_records_nothing() {
-        let mut plug = Durable::new(Memory::default());
+        let mut plug = plug();
         plug.before_effect(SITE, None, b"{}");
         assert_eq!(
             plug.after_effect(SITE, Settled::NotYet { wake: b"timer" }),
@@ -211,8 +295,8 @@ mod tests {
 
     #[test]
     fn a_group_that_ended_is_skipped_with_its_outcome() {
-        let mut plug = Durable::new(Memory::default());
-        let group = Place { id: 9, path: &[] };
+        let mut plug = plug();
+        let group = Place { id: 2, path: &[] };
         assert_eq!(plug.group_enter(group), GroupEnter::Run);
         plug.group_exit(group, &GroupOutcome::Value(b"[1,2]".to_vec()));
         assert_eq!(
@@ -221,7 +305,7 @@ mod tests {
         );
         // A group and an effect site with the same id do not share a record.
         assert_eq!(plug.before_effect(group, None, b"{}"), Before::Run);
-        let failed = Place { id: 10, path: &[] };
+        let failed = Place { id: 3, path: &[] };
         plug.group_exit(failed, &GroupOutcome::Error(b"boom".to_vec()));
         assert_eq!(
             plug.group_enter(failed),
@@ -231,10 +315,10 @@ mod tests {
 
     #[test]
     fn a_record_that_is_not_the_plug_s_counts_as_absent() {
-        let mut plug = Durable::new(Memory::default());
-        plug.store().put(b"e/3/0/2", b"");
+        let mut plug = plug();
+        plug.store().put(b"each-order~0~2.charge_e3", b"");
         assert_eq!(plug.before_effect(SITE, None, b"{}"), Before::Run);
-        plug.store().put(b"e/3/0/2", b"?x");
+        plug.store().put(b"each-order~0~2.charge_e3", b"?x");
         assert_eq!(plug.before_effect(SITE, None, b"{}"), Before::Run);
     }
 }
