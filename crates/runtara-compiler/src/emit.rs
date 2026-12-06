@@ -340,6 +340,8 @@ impl<'d> Module<'d> {
             name: step.name.clone(),
             path: path.to_vec(),
             parent,
+            named: step.named,
+            continuation_of: None,
         });
         self.tables.groups.len() as u32 - 1
     }

@@ -18,6 +18,12 @@ update the documentation in the same change.
 - `crates/runtara-rt-plain` is that runtime as a wasm module with no plug.
   Its tests build it for `wasm32-unknown-unknown` and run it in wasmtime, so
   `cargo test` needs that target installed (`rust-toolchain.toml` names it).
+- `crates/runtara-durable-keys` is the one implementation of durability
+  keys: the grammar, the record kinds, keys built from a place and the
+  tables, parsing and the prefix ranges, and the step ID rule (`[a-z0-9-]`,
+  1 to 64 characters) with its normalization. It has no dependencies:
+  Runtara's store and server use it as it is. No other code joins or splits
+  a key.
 - `crates/runtara-plug-durable` is the durable plug, a `Hook` over a store.
   `crates/runtara-rt-durable` is the runtime with that plug as a wasm
   module; its store is two imports.

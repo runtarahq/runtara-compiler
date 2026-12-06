@@ -556,6 +556,26 @@ impl<'a> Validator<'a> {
             return;
         }
 
+        // An `:id` is a step ID as it is written in a durability key. A name a step is bound
+        // to is made into one, and needs no check.
+        if expr.node.is_effect_step()
+            && let Some(id) = expr.node.explicit_id()
+            && let Err(error) = runtara_durable_keys::validate_step_id(id)
+        {
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E153",
+                    format!("`{id}` is not a step id: {error}"),
+                    expr.span,
+                )
+                .with_hint(format!(
+                    "use lowercase letters, digits and `-`, at most {} characters: `:id \"{}\"`",
+                    runtara_durable_keys::MAX_STEP_ID_LEN,
+                    runtara_lisp::node_ids::nearest_step_id(id)
+                )),
+            );
+        }
+
         // A step's id is its `:id` or the name it is bound to. Two steps at one position may
         // not share one.
         if expr.node.is_effect_step()

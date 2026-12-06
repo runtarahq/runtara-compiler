@@ -8,7 +8,7 @@ Pure-Rust compiler, language frontend, and WebAssembly runtime for **Runtara Lis
 
 - **Single-module WebAssembly output**: Emits core Wasm functions and links them directly with a prebuilt runtime module (`runtara-rt-plain`, `runtara-rt-durable`, or a custom embedder runtime), pruning unreachable runtime functions and placing program constants in dedicated pages.
 - **Embedder-defined effects and forms**: The language has no hardcoded effect names (`try` and `fail` are language primitives; namespaces such as `runtara.core` or `store` are declared by the embedder via `EffectDeclarations`). Embedders can also expand custom call options or patterns into the general kernel (`GExpr`) through `runtara_lisp_forms::Forms`.
-- **Durable execution via plugs**: Runtime modules can install a `runtara_lisp_rt::Hook` implementation (such as `runtara-plug-durable`) to record step and effect outcomes and deterministically replay suspended or resumed runs over a key-value store.
+- **Durable execution via plugs**: Runtime modules can install a `runtara_lisp_rt::Hook` implementation (such as `runtara-plug-durable`) to record step and effect outcomes and deterministically replay suspended or resumed runs over a key-value store. Records are stored under durability keys (`runtara-durable-keys`), such as `each-order~3.charge_e7`, which never need encoding.
 - **Editor & analysis tooling**: `runtara-lisp-analysis` provides formatting, comment attachment, splicing, validation against effect declarations, data-flow inspection, lints, and language reference data.
 
 ## Prerequisites
@@ -118,7 +118,8 @@ Every directory under `crates/` is a workspace member:
 | `runtara-lisp-forms` | General kernel (`GExpr`), workflow lowering (`lower_workflow_with`), and embedder custom form expansion (`Forms`) | — |
 | `runtara-lisp-rt` | Runtime core: shared values, 105 pure operators, JSON codec, handle scopes, `Hook` trait, tables, and Wasm ABI exports | — |
 | `runtara-rt-plain` | Prebuilt `wasm32-unknown-unknown` runtime module with no plug and zero imports (`publish = false`) | — |
-| `runtara-plug-durable` | Durable `Hook` (`Durable`) recording and replaying step and effect outcomes over a store | — |
+| `runtara-durable-keys` | Durability keys: the key grammar, record kinds, keys built from a place and the tables, parsing, prefix ranges, and the step ID rule. No dependencies | — |
+| `runtara-plug-durable` | Durable `Hook` (`Durable`) recording and replaying step and effect outcomes over a store, under durability keys | — |
 | `runtara-rt-durable` | Prebuilt `wasm32-unknown-unknown` runtime module embedding `runtara-plug-durable` (`durable.get`, `durable.put`) (`publish = false`) | — |
 | `runtara-lisp-run` | CLI runner compiling pure expressions or `.rt` workflows against `runtara-rt-plain` in `wasmtime` (`publish = false`) | — |
 | `runtara-test-host` | Fake `wasmtime` host with scripted effects, a clock, and an in-memory store for workflow tests | — |

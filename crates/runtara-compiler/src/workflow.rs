@@ -57,6 +57,9 @@ pub enum CompileError {
     Undeclared(Vec<EffectName>),
     /// The program has a deadline, and no effect is declared as the clock.
     NoClock,
+    /// A step's id is no step ID (`runtara_durable_keys::validate_step_id`): a kernel an
+    /// embedder made, or a form of its own, named it so.
+    StepId(String),
     /// The runtime module cannot be linked with, or the emitted code did not link.
     Link(LinkError),
 }
@@ -73,6 +76,12 @@ impl fmt::Display for CompileError {
             Self::NoClock => write!(
                 f,
                 "the program has a deadline, and no effect is declared as the clock"
+            ),
+            Self::StepId(id) => write!(
+                f,
+                "`{id}` is not a step ID: use lowercase letters, digits and `-`, at most {} \
+                 characters",
+                runtara_durable_keys::MAX_STEP_ID_LEN
             ),
             Self::Link(e) => write!(f, "{e}"),
         }
@@ -291,6 +300,15 @@ pub fn compile_kernel_carrying(
     }
     if module.no_clock {
         return Err(CompileError::NoClock);
+    }
+    // Every durability key is made of step IDs.
+    if let Some(group) = module
+        .tables
+        .groups
+        .iter()
+        .find(|group| runtara_durable_keys::validate_step_id(&group.step_id).is_err())
+    {
+        return Err(CompileError::StepId(group.step_id.clone()));
     }
     module.tables.carried = carried.map(str::to_string);
     let tables = module.tables.to_json().to_string();

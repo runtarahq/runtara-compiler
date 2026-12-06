@@ -28,10 +28,14 @@ pub struct EffectCall {
 /// record its outcome and skip it after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
+    /// A step ID as `runtara_durable_keys` has it: lowercase letters, digits and `-`.
     pub id: String,
     /// What kind of step it is, for a plug's events.
     pub kind: String,
     pub name: Option<String>,
+    /// Whether the id was made from a name (the step's `:id`, or the name it is bound to),
+    /// not numbered after the step's kind.
+    pub named: bool,
 }
 
 /// What a group does when its body fails: `body` runs with the error bound to `error`, and
