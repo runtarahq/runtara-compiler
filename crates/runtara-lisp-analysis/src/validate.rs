@@ -630,24 +630,19 @@ impl<'a> Validator<'a> {
             Expr::KeywordLookup {
                 target, default, ..
             } => {
-                self.check_expr(target, None, env, scope, checkpoint_ids, true);
+                self.check_expr(target, None, env, scope, checkpoint_ids, must_be_pure);
                 if let Some(def) = default {
-                    self.check_expr(def, None, env, scope, checkpoint_ids, true);
+                    self.check_expr(def, None, env, scope, checkpoint_ids, must_be_pure);
                 }
             }
-            Expr::PureCall { op, args } => {
-                let arg_pure = if *op == PureOp::Assoc {
-                    must_be_pure
-                } else {
-                    true
-                };
+            Expr::PureCall { args, .. } => {
                 for a in args {
-                    self.check_expr(a, None, env, scope, checkpoint_ids, arg_pure);
+                    self.check_expr(a, None, env, scope, checkpoint_ids, must_be_pure);
                 }
             }
             Expr::HelperCall { args, .. } => {
                 for a in args {
-                    self.check_expr(a, None, env, scope, checkpoint_ids, true);
+                    self.check_expr(a, None, env, scope, checkpoint_ids, must_be_pure);
                 }
             }
             Expr::Coll {
