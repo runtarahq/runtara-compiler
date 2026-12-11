@@ -1859,3 +1859,106 @@ fn a_read_of_the_state_depends_on_the_writes_that_may_come_before() {
         [edge("left", "read", "a"), edge("right", "read", "a")]
     );
 }
+
+#[test]
+fn try_inside_split_does_not_leak_scope_reads_or_invert_edges() {
+    let src = r#"(ns workflow.repro
+  (:require [runtara.core :as wf]
+            [conversation :as conv]))
+
+(defn run [data]
+  (let [failures (:failures data)
+        fail-notices (mapv (fn [f]
+                             (try
+                               (fn [] (assoc (conv/reply {:text (:orderId f)} {:id "erp-alert"})
+                                             :notified true))
+                               (fn [err] {:orderId (:orderId f)
+                                          :notified false
+                                          :reason (get err :code "no-conversation")})))
+                           failures)]
+    {:notices fail-notices}))"#;
+    let wf = parse_workflow(src).expect("parses");
+    let analysis = analyze_dataflow(&wf);
+
+    // No inverted child -> parent edge from try-1 to fail-notices.
+    assert!(
+        !analysis
+            .edges
+            .iter()
+            .any(|e| e.from_node_id == "try-1" && e.to_node_id == "fail-notices"),
+        "unexpected inverted edge: {:?}",
+        analysis.edges
+    );
+    // fail-notices itself only reads `failures`, never inner scope vars `f` or `err`.
+    let split_reads = &analysis.reads_by_node["fail-notices"];
+    assert!(
+        split_reads.iter().all(|r| r.binding == "failures"),
+        "leaked reads on fail-notices: {split_reads:?}"
+    );
+    // Catch slot reads belong to try-1's catch:else slot (both `f` and `err`).
+    let catch_reads = &analysis.slot_reads_by_node["try-1"]["catch:else"];
+    assert!(
+        catch_reads
+            .iter()
+            .any(|r| r.binding == "f" && r.producer_node_id == "fail-notices"),
+        "{catch_reads:?}"
+    );
+    assert!(
+        catch_reads
+            .iter()
+            .any(|r| r.binding == "err" && r.producer_node_id == "try-1"),
+        "{catch_reads:?}"
+    );
+    // Nested effectful call inside `assoc` still records its read of `f`.
+    let alert_reads = &analysis.reads_by_node["erp-alert"];
+    assert!(
+        alert_reads
+            .iter()
+            .any(|r| r.binding == "f" && r.producer_node_id == "fail-notices"),
+        "{alert_reads:?}"
+    );
+}
+
+#[test]
+fn format_spanned_expr_preserves_zipmap_and_remove_surface_syntax() {
+    let src = r#"(ns workflow.surface)
+(defn- priority? [d] (> (:total d) 200))
+(defn run [data]
+  (let [docs (:docs data)
+        standard-docs (remove priority? docs)
+        erp-index (zipmap (mapv :erpId docs) docs)]
+    {:standard standard-docs :index erp-index}))"#;
+    let wf = parse_workflow(src).expect("parses");
+    let Expr::Let { bindings, .. } = &wf.body.node else {
+        panic!("expected let");
+    };
+    let std_fmt = crate::format_spanned_expr_in_workflow(&wf, &bindings[1].value);
+    assert_eq!(std_fmt, "(remove priority? docs)");
+    let zip_fmt = crate::format_spanned_expr_in_workflow(&wf, &bindings[2].value);
+    assert_eq!(zip_fmt, "(zipmap (mapv :erpId docs) docs)");
+}
+
+#[test]
+fn pure_wrappers_around_effects_validate_in_effect_positions_and_fail_in_pure_positions() {
+    let ok_src = r#"(ns workflow.wrap
+  (:require [conversation :as conv]))
+(defn run [data]
+  (let [a (merge (conv/reply {:text "a"} {:id "r1"}) {:ok true})
+        b (get (conv/reply {:text "b"} {:id "r2"}) :id)
+        c (:id (conv/reply {:text "c"} {:id "r3"}))]
+    [a b c]))"#;
+    let ok_wf = parse_workflow(ok_src).expect("parses");
+    let diags = validate_workflow(&ok_wf, None);
+    assert!(diags.is_empty(), "expected no errors, got: {diags:?}");
+
+    let bad_src = r#"(ns workflow.wrap-bad
+  (:require [conversation :as conv]))
+(defn run [data]
+  (if (get (conv/reply {:text "a"} {:id "r1"}) :ok) 1 2))"#;
+    let bad_wf = parse_workflow(bad_src).expect("parses");
+    assert!(
+        validate_workflow(&bad_wf, None)
+            .iter()
+            .any(|d| d.code == "L030")
+    );
+}

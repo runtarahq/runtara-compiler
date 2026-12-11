@@ -27,7 +27,10 @@ mod tests;
 use runtara_lisp::ast::LispWorkflow;
 use runtara_lisp::span::Diagnostic;
 
-pub use format::{format_expr, format_expr_in_workflow, format_workflow, format_workflow_helper};
+pub use format::{
+    format_expr, format_expr_in_workflow, format_spanned_expr_in_workflow, format_workflow,
+    format_workflow_helper,
+};
 pub use notes::ResolvedRun;
 pub use reference::language_reference;
 pub use validate::{ValidationOptions, fold_constant, validate_workflow, validate_workflow_with};

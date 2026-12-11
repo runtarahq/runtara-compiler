@@ -1275,6 +1275,14 @@ pub struct LispHelper {
     pub span: Span,
 }
 
+impl LispHelper {
+    /// Returns true if calling this helper can raise an uncaught `(fail ...)` (directly or
+    /// through another `defn-` helper it calls).
+    pub fn can_fail(&self) -> bool {
+        self.body.node.can_fail()
+    }
+}
+
 /// Module import entry declared in `(ns ... (:require [common.utils :as utils] ...))`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequireSpec {
@@ -1735,6 +1743,337 @@ impl Expr {
         match self {
             Expr::Call(_) | Expr::Split(_) => true,
             Expr::Loop(l) => l.is_effectful(),
+            _ => false,
+        }
+    }
+
+    /// Returns true if this expression directly contains `(fail ...)` (without descending into
+    /// inlined `defn-` helper bodies or pure `loop` bodies).
+    pub fn contains_direct_fail(&self) -> bool {
+        match self {
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::BigInt(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Keyword(_)
+            | Expr::Path(_)
+            | Expr::Fn { .. } => false,
+            Expr::PureCall {
+                op: PureOp::Fail, ..
+            } => true,
+            Expr::PureCall { args, .. }
+            | Expr::HelperCall { args, .. }
+            | Expr::Vector(args)
+            | Expr::Set(args)
+            | Expr::Do(args)
+            | Expr::Recur(args) => args.iter().any(|a| a.node.contains_direct_fail()),
+            Expr::Map(entries) => entries.iter().any(|(_, v)| v.node.contains_direct_fail()),
+            Expr::KeywordLookup {
+                target, default, ..
+            } => {
+                target.node.contains_direct_fail()
+                    || default
+                        .as_ref()
+                        .is_some_and(|d| d.node.contains_direct_fail())
+            }
+            Expr::Coll {
+                op,
+                body,
+                collection,
+                init,
+                ..
+            } => {
+                init.as_ref().is_some_and(|i| i.node.contains_direct_fail())
+                    || collection.node.contains_direct_fail()
+                    || (matches!(op, CollOp::Mapv { .. } | CollOp::MapIndexed { .. })
+                        && body.node.contains_direct_fail())
+            }
+            Expr::Let { bindings, body } => {
+                bindings.iter().any(|b| {
+                    b.value.node.contains_direct_fail()
+                        || b.pattern
+                            .default_exprs()
+                            .iter()
+                            .any(|d| d.node.contains_direct_fail())
+                }) || body.node.contains_direct_fail()
+            }
+            Expr::Parallel { branches } => {
+                branches.iter().any(|b| b.value.node.contains_direct_fail())
+            }
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cond.node.contains_direct_fail()
+                    || then_branch.node.contains_direct_fail()
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.contains_direct_fail())
+            }
+            Expr::Case {
+                scrutinee,
+                arms,
+                else_branch,
+            } => {
+                scrutinee.node.contains_direct_fail()
+                    || arms.iter().any(|(_, b)| b.node.contains_direct_fail())
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.contains_direct_fail())
+            }
+            Expr::Cond { arms, else_branch } => {
+                arms.iter()
+                    .any(|(c, b)| c.node.contains_direct_fail() || b.node.contains_direct_fail())
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.contains_direct_fail())
+            }
+            Expr::Try {
+                body,
+                catch_arms,
+                else_branch,
+                ..
+            } => {
+                body.node.contains_direct_fail()
+                    || catch_arms.iter().any(|(c, b)| {
+                        c.node.contains_direct_fail() || b.node.contains_direct_fail()
+                    })
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.contains_direct_fail())
+            }
+            Expr::Call(call) => {
+                call.args.iter().any(|a| a.node.contains_direct_fail())
+                    || call
+                        .options
+                        .iter()
+                        .any(|(_, v)| v.node.contains_direct_fail())
+            }
+            Expr::Split(s) => {
+                s.collection.node.contains_direct_fail()
+                    || s.timeout_ms
+                        .as_ref()
+                        .is_some_and(|t| t.node.contains_direct_fail())
+                    || s.body.node.contains_direct_fail()
+            }
+            Expr::Loop(l) => {
+                l.is_effectful()
+                    && (l.bindings.iter().any(|b| {
+                        b.value.node.contains_direct_fail()
+                            || b.pattern
+                                .default_exprs()
+                                .iter()
+                                .any(|d| d.node.contains_direct_fail())
+                    }) || l
+                        .timeout_ms
+                        .as_ref()
+                        .is_some_and(|t| t.node.contains_direct_fail())
+                        || l.body.node.contains_direct_fail())
+            }
+        }
+    }
+
+    /// Returns true if this expression should project as structured flow nodes rather than a
+    /// single pure binding chip: either it is effectful, or it directly contains `(fail ...)`.
+    /// Unlike [`Expr::is_effectful`], this does not affect durability or lowering.
+    pub fn has_flow_nodes(&self) -> bool {
+        self.is_effectful() || self.contains_direct_fail()
+    }
+
+    /// Returns true if evaluating this expression can raise an uncaught `(fail ...)` (directly or
+    /// transitively through a `defn-` helper call).
+    pub fn can_fail(&self) -> bool {
+        match self {
+            Expr::Nil
+            | Expr::Bool(_)
+            | Expr::Int(_)
+            | Expr::BigInt(_)
+            | Expr::Float(_)
+            | Expr::Str(_)
+            | Expr::Keyword(_)
+            | Expr::Path(_)
+            | Expr::Fn { .. } => false,
+            Expr::PureCall {
+                op: PureOp::Fail | PureOp::NoMatchingClause,
+                ..
+            } => true,
+            Expr::PureCall { args, .. }
+            | Expr::Vector(args)
+            | Expr::Set(args)
+            | Expr::Do(args)
+            | Expr::Recur(args) => args.iter().any(|a| a.node.can_fail()),
+            Expr::HelperCall { args, inlined, .. } => {
+                args.iter().any(|a| a.node.can_fail()) || inlined.node.can_fail()
+            }
+            Expr::Map(entries) => entries.iter().any(|(_, v)| v.node.can_fail()),
+            Expr::KeywordLookup {
+                target, default, ..
+            } => target.node.can_fail() || default.as_ref().is_some_and(|d| d.node.can_fail()),
+            Expr::Coll {
+                body,
+                collection,
+                init,
+                ..
+            } => {
+                init.as_ref().is_some_and(|i| i.node.can_fail())
+                    || collection.node.can_fail()
+                    || body.node.can_fail()
+            }
+            Expr::Let { bindings, body } => {
+                bindings.iter().any(|b| {
+                    b.value.node.can_fail()
+                        || b.pattern.default_exprs().iter().any(|d| d.node.can_fail())
+                }) || body.node.can_fail()
+            }
+            Expr::Parallel { branches } => branches.iter().any(|b| b.value.node.can_fail()),
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cond.node.can_fail()
+                    || then_branch.node.can_fail()
+                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail())
+            }
+            Expr::Case {
+                scrutinee,
+                arms,
+                else_branch,
+            } => {
+                scrutinee.node.can_fail()
+                    || arms.iter().any(|(_, b)| b.node.can_fail())
+                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail())
+            }
+            Expr::Cond { arms, else_branch } => {
+                arms.iter()
+                    .any(|(c, b)| c.node.can_fail() || b.node.can_fail())
+                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail())
+            }
+            Expr::Try {
+                body,
+                catch_arms,
+                else_branch,
+                ..
+            } => {
+                let handlers_can_fail = catch_arms
+                    .iter()
+                    .any(|(c, b)| c.node.can_fail() || b.node.can_fail())
+                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail());
+                if else_branch.is_some() {
+                    handlers_can_fail
+                } else {
+                    body.node.can_fail() || handlers_can_fail
+                }
+            }
+            Expr::Call(call) => {
+                call.args.iter().any(|a| a.node.can_fail())
+                    || call.options.iter().any(|(_, v)| v.node.can_fail())
+            }
+            Expr::Split(s) => {
+                s.collection.node.can_fail()
+                    || s.timeout_ms.as_ref().is_some_and(|t| t.node.can_fail())
+                    || s.body.node.can_fail()
+            }
+            Expr::Loop(l) => {
+                l.bindings.iter().any(|b| {
+                    b.value.node.can_fail()
+                        || b.pattern.default_exprs().iter().any(|d| d.node.can_fail())
+                }) || l.timeout_ms.as_ref().is_some_and(|t| t.node.can_fail())
+                    || l.body.node.can_fail()
+            }
+        }
+    }
+
+    /// Returns true if this expression contains pure error-handling / mapping control flow over
+    /// calls that can fail (such as `(try ...)` or `(mapv (fn [x] (try ...)) xs)` over a `defn-`
+    /// helper that calls `(fail ...)`), used when `expand_pure_control_flow` is enabled.
+    pub fn has_expandable_control_flow(&self) -> bool {
+        if self.has_flow_nodes() {
+            return true;
+        }
+        match self {
+            Expr::Try {
+                body,
+                catch_arms,
+                else_branch,
+                ..
+            } => {
+                body.node.can_fail()
+                    || body.node.has_expandable_control_flow()
+                    || catch_arms.iter().any(|(c, b)| {
+                        c.node.can_fail()
+                            || b.node.can_fail()
+                            || b.node.has_expandable_control_flow()
+                    })
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.can_fail() || e.node.has_expandable_control_flow())
+            }
+            Expr::Coll {
+                op: CollOp::Mapv { .. } | CollOp::MapIndexed { .. },
+                body,
+                collection,
+                init,
+                ..
+            } => {
+                init.as_ref()
+                    .is_some_and(|i| i.node.has_expandable_control_flow())
+                    || collection.node.has_expandable_control_flow()
+                    || body.node.has_expandable_control_flow()
+                    || body.node.can_fail()
+            }
+            Expr::Let { bindings, body } => {
+                bindings
+                    .iter()
+                    .any(|b| b.value.node.has_expandable_control_flow())
+                    || body.node.has_expandable_control_flow()
+            }
+            Expr::Do(items) | Expr::Vector(items) | Expr::Set(items) | Expr::Recur(items) => {
+                items.iter().any(|e| e.node.has_expandable_control_flow())
+            }
+            Expr::Map(entries) => entries
+                .iter()
+                .any(|(_, v)| v.node.has_expandable_control_flow()),
+            Expr::PureCall { args, .. } | Expr::HelperCall { args, .. } => {
+                args.iter().any(|a| a.node.has_expandable_control_flow())
+            }
+            Expr::KeywordLookup {
+                target, default, ..
+            } => {
+                target.node.has_expandable_control_flow()
+                    || default
+                        .as_ref()
+                        .is_some_and(|d| d.node.has_expandable_control_flow())
+            }
+            Expr::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                then_branch.node.has_expandable_control_flow()
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.has_expandable_control_flow())
+            }
+            Expr::Case {
+                arms, else_branch, ..
+            } => {
+                arms.iter()
+                    .any(|(_, b)| b.node.has_expandable_control_flow())
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.has_expandable_control_flow())
+            }
+            Expr::Cond { arms, else_branch } => {
+                arms.iter()
+                    .any(|(_, b)| b.node.has_expandable_control_flow())
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.has_expandable_control_flow())
+            }
             _ => false,
         }
     }

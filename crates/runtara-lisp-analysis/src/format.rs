@@ -779,6 +779,15 @@ pub fn format_expr_in_workflow(wf: &LispWorkflow, expr: &Expr) -> String {
     out
 }
 
+/// Format a `Spanned<Expr>` using `wf`'s `:require` prefixes and recorded surface forms,
+/// preserving sugar syntax such as `zipmap`, `remove`, threading macros, and point-free callbacks.
+pub fn format_spanned_expr_in_workflow(wf: &LispWorkflow, expr: &Spanned<Expr>) -> String {
+    let mut out = String::new();
+    let fctx = format_workflow_ctx(wf);
+    write_spanned(&mut out, expr, 0, &fctx);
+    out
+}
+
 /// Format a top-level `(defn- ...)` helper declaration using `wf`'s `:require` prefixes.
 pub fn format_workflow_helper(wf: &LispWorkflow, helper: &LispHelper) -> String {
     let fctx = format_workflow_ctx(wf);
