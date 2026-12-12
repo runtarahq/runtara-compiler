@@ -1,0 +1,16 @@
+(ns upgrade.new-effect-unused
+  (:require [runtara.core :as wf]
+            [billing :as billing]
+            [crm :as crm]
+            [shipping :as shipping]))
+
+(def config {:name "New unused side effect v2"})
+
+(defn run [data]
+  (let [charge (billing/charge {:amount (:amount data)} {:id "charge-deposit"})
+        ;; New side effect before the wait whose result is discarded (`resultUsed: false`):
+        ;; operator may choose `skip` (record v1 Skipped marker) or `run` (execute now).
+        _      (crm/notify-sales {:order (:id data) :charge (:chargeId charge)} {:id "notify-sales"})
+        _      (wf/delay 86400000 {:id "wait-ship"})
+        ship   (shipping/create {:charge (:chargeId charge)} {:id "create-shipment"})]
+    {:charge (:chargeId charge) :shipment (:trackingId ship)}))

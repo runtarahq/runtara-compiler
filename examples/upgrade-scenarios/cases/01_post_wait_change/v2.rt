@@ -1,0 +1,18 @@
+(ns upgrade.post-wait
+  (:require [runtara.core :as wf]
+            [store :as store]
+            [mail :as mail]
+            [crm :as crm]))
+
+(def config {:name "Order follow-up v2"})
+
+(defn run [data]
+  (let [order   (store/get-order {:id (:id data)} {:id "get-order"})
+        welcome (mail/send {:to (:email order) :subject "Welcome"} {:id "send-welcome"})
+        _       (wf/delay 86400000 {:id "wait-followup"})
+        remind  (mail/send {:to (:email order) :subject "Reminder v2 (improved)"} {:id "send-reminder"})
+        logged  (crm/record-followup {:order (:id data) :message (:messageId remind)} {:id "record-followup"})]
+    {:version 2
+     :welcome (:messageId welcome)
+     :reminder (:messageId remind)
+     :crm (:entryId logged)}))
