@@ -8,5 +8,6 @@
 
 mod emit;
 pub mod link;
+mod liveness;
 pub mod pure;
 pub mod workflow;

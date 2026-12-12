@@ -47,7 +47,7 @@
 //! parameter, last, on its call and its start: the index in the module's function table of
 //! that function, which the module imports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use runtara_lisp::pure_expr::CollOp;
 use runtara_lisp::{CoreType, EffectDeclarations, EffectName, HandedImport, ImportName};
@@ -57,6 +57,7 @@ use serde_json::Value;
 use wasm_encoder::{BlockType, Function, Instruction as I, MemArg, ValType};
 
 use crate::link::{Program, Signature};
+use crate::liveness::StepLiveness;
 
 /// `nil`'s handle, and the booleans': see `runtara_lisp_rt::handles`.
 const NIL: i32 = 1;
@@ -150,6 +151,8 @@ pub(crate) struct Module<'d> {
     waits: Option<(u32, u32)>,
     /// Where an import writes the address and length of its answer.
     out: u32,
+    /// Next 0-based site ordinal per enclosing group (`None` for sites outside every group).
+    site_ordinals: BTreeMap<Option<u32>, u32>,
     /// The effects called that are not declared.
     pub(crate) undeclared: Vec<EffectName>,
     /// Whether a deadline was met with no effect declared as the clock.
@@ -173,6 +176,7 @@ impl<'d> Module<'d> {
             has_plug,
             tables: Tables::default(),
             out: program.scratch(8),
+            site_ordinals: BTreeMap::new(),
             undeclared: Vec::new(),
             no_clock: false,
         }
@@ -293,9 +297,14 @@ impl<'d> Module<'d> {
                 Some(import)
             }
         };
+        let enclosing = group.copied();
+        let entry = self.site_ordinals.entry(enclosing).or_insert(0);
+        let ordinal = *entry;
+        *entry += 1;
         self.tables.sites.push(tables::Site {
             effect: name.to_string(),
-            group: group.copied(),
+            group: enclosing,
+            ordinal,
             required: declared
                 .signature
                 .required_inputs()
@@ -333,15 +342,24 @@ impl<'d> Module<'d> {
     }
 
     /// A new group: its id.
-    fn group(&mut self, step: &Step, path: &[Option<u32>], parent: Option<u32>) -> u32 {
+    fn group(
+        &mut self,
+        step: &Step,
+        path: &[Option<u32>],
+        parent: Option<u32>,
+        liveness: StepLiveness,
+    ) -> u32 {
         self.tables.groups.push(tables::Group {
             step_id: step.id.clone(),
             kind: step.kind.clone(),
+            effect: step.effect.clone(),
             name: step.name.clone(),
             path: path.to_vec(),
             parent,
             named: step.named,
             continuation_of: None,
+            result_used: liveness.result_used,
+            caught: liveness.caught,
         });
         self.tables.groups.len() as u32 - 1
     }
@@ -397,6 +415,8 @@ pub(crate) struct Emit<'a, 'd> {
     /// The pure loops around the expression being emitted, innermost last: where a `recur`
     /// goes back to.
     iterating: Vec<Iterating>,
+    /// Static per-step liveness facts keyed by `GExpr::Group` pointer address.
+    liveness: HashMap<*const GExpr, StepLiveness>,
 }
 
 /// A pure loop being emitted.
@@ -408,7 +428,11 @@ struct Iterating {
 }
 
 impl<'a, 'd> Emit<'a, 'd> {
-    pub(crate) fn new(program: &'a mut Program, module: &'a mut Module<'d>) -> Self {
+    pub(crate) fn new(
+        program: &'a mut Program,
+        module: &'a mut Module<'d>,
+        liveness: HashMap<*const GExpr, StepLiveness>,
+    ) -> Self {
         Self {
             program,
             module,
@@ -425,6 +449,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             path_groups: Vec::new(),
             ids: Vec::new(),
             iterating: Vec::new(),
+            liveness,
         }
     }
 
@@ -468,13 +493,15 @@ impl<'a, 'd> Emit<'a, 'd> {
         }
     }
 
-    fn group_id(&mut self, step: &Step) -> u32 {
+    fn group_id(&mut self, step: &Step, liveness: StepLiveness) -> u32 {
         let level = self.ids.len();
         match self.given(level, &mut |emit| {
-            Given::Group(
-                emit.module
-                    .group(step, &emit.path_groups, emit.groups.last().copied()),
-            )
+            Given::Group(emit.module.group(
+                step,
+                &emit.path_groups,
+                emit.groups.last().copied(),
+                liveness,
+            ))
         }) {
             Given::Group(id) => id,
             Given::Site(_) => unreachable!("a body is emitted the same way twice"),
@@ -530,6 +557,15 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.path_depth += 1;
         self.deepest_path = self.deepest_path.max(self.path_depth);
         self.path_groups.push(self.groups.last().copied());
+    }
+
+    /// Go one level deeper in the path for a parallel form: the runtime path still carries
+    /// the branch index (for ticket and group-enter tables), while durability keys omit it
+    /// because sibling parallel branches have distinct step IDs.
+    fn enter_parallel_path(&mut self) {
+        self.path_depth += 1;
+        self.deepest_path = self.deepest_path.max(self.path_depth);
+        self.path_groups.push(None);
     }
 
     fn leave_path(&mut self) {
@@ -719,7 +755,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 step,
                 handler,
                 body,
-            } => self.group(step.as_ref(), handler.as_ref(), body, depth),
+            } => self.group(expr, step.as_ref(), handler.as_ref(), body, depth),
             GExpr::Loop {
                 prev,
                 index,
@@ -1158,7 +1194,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.rt("rt_scope_enter");
         self.rt("rt_scope_depth");
         self.op(I::LocalSet(scopes));
-        self.enter_path();
+        self.enter_parallel_path();
         self.waves(
             |emit, wave| {
                 for (k, (_, body)) in bodies.iter().enumerate() {
@@ -1433,8 +1469,20 @@ impl<'a, 'd> Emit<'a, 'd> {
 
     /// A group. With a name and a plug, its outcome after its handler is told to the plug,
     /// which may have it already and skip the body and the handler.
-    fn group(&mut self, step: Option<&Step>, handler: Option<&Handler>, body: &GExpr, depth: u32) {
-        let id = step.map(|step| self.group_id(step));
+    fn group(
+        &mut self,
+        node: &GExpr,
+        step: Option<&Step>,
+        handler: Option<&Handler>,
+        body: &GExpr,
+        depth: u32,
+    ) {
+        let liveness = self
+            .liveness
+            .get(&(node as *const GExpr))
+            .copied()
+            .unwrap_or_default();
+        let id = step.map(|step| self.group_id(step, liveness));
         self.groups.extend(id);
         let Some(id) = id.filter(|_| self.module.has_plug) else {
             self.handled(body, handler, depth);

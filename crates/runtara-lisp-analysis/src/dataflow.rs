@@ -877,6 +877,17 @@ impl<'a> Analyzer<'a> {
                     .cloned()
                     .unwrap_or_else(|| step_prefix(step).to_string());
                 self.walk_effect_step(step, &step_id, scope);
+                if let Some(target) = tail_target {
+                    self.record_target_read(
+                        target,
+                        DataFlowRead {
+                            binding: step_id.clone(),
+                            path: Vec::new(),
+                            producer_node_id: step_id.clone(),
+                            kind: DataFlowKind::Binding,
+                        },
+                    );
+                }
                 ExprOutcome {
                     terminal_node_id: Some(step_id),
                     parallel_branches: BTreeMap::new(),
@@ -954,7 +965,7 @@ impl<'a> Analyzer<'a> {
                 let mut pure_siblings = Vec::new();
                 for item in items {
                     if self.is_expanded(&item.node) {
-                        let out = self.walk_expr(&item.node, scope, None);
+                        let out = self.walk_expr(&item.node, scope, tail_target);
                         if out.terminal_node_id.is_some() {
                             last = out;
                         }
@@ -979,7 +990,7 @@ impl<'a> Analyzer<'a> {
                 let mut pure_siblings = Vec::new();
                 for (_, val) in entries {
                     if self.is_expanded(&val.node) {
-                        let out = self.walk_expr(&val.node, scope, None);
+                        let out = self.walk_expr(&val.node, scope, tail_target);
                         if out.terminal_node_id.is_some() {
                             last = out;
                         }
@@ -1004,7 +1015,7 @@ impl<'a> Analyzer<'a> {
                 let mut pure_siblings = Vec::new();
                 for a in args {
                     if self.is_expanded(&a.node) {
-                        let out = self.walk_expr(&a.node, scope, None);
+                        let out = self.walk_expr(&a.node, scope, tail_target);
                         if out.terminal_node_id.is_some() {
                             last = out;
                         }
@@ -1033,7 +1044,7 @@ impl<'a> Analyzer<'a> {
                 let mut pure_siblings = Vec::new();
                 for a in args {
                     if self.is_expanded(&a.node) {
-                        let out = self.walk_expr(&a.node, scope, None);
+                        let out = self.walk_expr(&a.node, scope, tail_target);
                         if out.terminal_node_id.is_some() {
                             last = out;
                         }
@@ -1070,7 +1081,7 @@ impl<'a> Analyzer<'a> {
                 let mut pure_siblings: Vec<&Expr> = Vec::new();
                 if let Some(i) = init {
                     if self.is_expanded(&i.node) {
-                        let out = self.walk_expr(&i.node, scope, None);
+                        let out = self.walk_expr(&i.node, scope, tail_target);
                         if out.terminal_node_id.is_some() {
                             last = out;
                         }
@@ -1079,7 +1090,7 @@ impl<'a> Analyzer<'a> {
                     }
                 }
                 if self.is_expanded(&collection.node) {
-                    let out = self.walk_expr(&collection.node, scope, None);
+                    let out = self.walk_expr(&collection.node, scope, tail_target);
                     if out.terminal_node_id.is_some() {
                         last = out;
                     }
@@ -1109,7 +1120,7 @@ impl<'a> Analyzer<'a> {
                 let mut last = ExprOutcome::default();
                 let mut pure_siblings = Vec::new();
                 if self.is_expanded(&target.node) {
-                    let out = self.walk_expr(&target.node, scope, None);
+                    let out = self.walk_expr(&target.node, scope, tail_target);
                     if out.terminal_node_id.is_some() {
                         last = out;
                     }
@@ -1118,7 +1129,7 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(def) = default {
                     if self.is_expanded(&def.node) {
-                        let out = self.walk_expr(&def.node, scope, None);
+                        let out = self.walk_expr(&def.node, scope, tail_target);
                         if out.terminal_node_id.is_some() {
                             last = out;
                         }

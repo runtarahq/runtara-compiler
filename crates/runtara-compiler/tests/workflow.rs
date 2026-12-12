@@ -92,15 +92,17 @@ fn the_description_names_steps_sites_and_imports() {
         plain.to_json(),
         json!({
             "steps": [
-                {"stepId": "order", "kind": "store/get-order", "name": null, "path": [],
-                 "parent": null, "named": true, "continuationOf": null},
-                {"stepId": "call-1", "kind": "Log", "name": null, "path": [], "parent": null,
-                 "named": false, "continuationOf": null},
+                {"stepId": "order", "kind": "store/get-order", "effect": "store/get-order",
+                 "name": null, "path": [], "parent": null, "named": true,
+                 "continuationOf": null, "resultUsed": true, "caught": false},
+                {"stepId": "call-1", "kind": "Log", "effect": "runtara.core/log",
+                 "name": null, "path": [], "parent": null, "named": false,
+                 "continuationOf": null, "resultUsed": false, "caught": false},
             ],
             "sites": [
-                {"effect": "store/get-order", "group": 0,
+                {"effect": "store/get-order", "group": 0, "ordinal": 0,
                  "required": [{"name": "id", "type": "any"}]},
-                {"effect": "runtara.core/log", "group": 1, "required": []},
+                {"effect": "runtara.core/log", "group": 1, "ordinal": 0, "required": []},
             ],
             "imports": [
                 {"module": "effects", "name": "store/get-order", "effect": "store/get-order",
@@ -246,22 +248,22 @@ fn a_durable_run_keys_each_record_by_the_steps_around_it() {
         [
             // The futures are outside every step: their bodies count nothing a key holds.
             "a",
-            "a_e1",
+            "a_e0",
             "b",
-            "b_e2",
+            "b_e0",
             "head",
             "head_e0",
             "rows",
             "rows~0.order",
-            "rows~0.order_e3",
+            "rows~0.order_e0",
             "rows~0.while-1",
-            "rows~0.while-1~0.call-3",
-            "rows~0.while-1~0.call-3_e4",
+            "rows~0.while-1~0.call-2",
+            "rows~0.while-1~0.call-2_e0",
             "rows~1.order",
-            "rows~1.order_e3",
+            "rows~1.order_e0",
             "rows~1.while-1",
-            "rows~1.while-1~0.call-3",
-            "rows~1.while-1~0.call-3_e4",
+            "rows~1.while-1~0.call-2",
+            "rows~1.while-1~0.call-2_e0",
         ]
     );
 }
@@ -306,10 +308,10 @@ fn a_form_s_steps_are_keyed_under_the_call_s() {
             "fetched",
             "fetched~0.fetched-attempt",
             // The failed attempt's call, and the delay its handler waited.
+            "fetched~0.fetched-attempt_e0",
             "fetched~0.fetched-attempt_e1",
-            "fetched~0.fetched-attempt_e2",
             "fetched~1.fetched-attempt",
-            "fetched~1.fetched-attempt_e1",
+            "fetched~1.fetched-attempt_e0",
             "priced",
             "priced.order",
             "priced.order_e0",
@@ -331,7 +333,7 @@ fn a_recorded_run_replays_without_calling_an_effect() {
         .keys()
         .map(|k| String::from_utf8(k.clone()).unwrap())
         .collect();
-    assert_eq!(keys, ["call-1", "call-1_e1", "order", "order_e0"]);
+    assert_eq!(keys, ["call-1", "call-1_e0", "order", "order_e0"]);
 
     let gets = host.gets;
     let (again, host) = run_once(&compiled, host, json!({"id": "o1"}));
@@ -375,6 +377,7 @@ fn what_does_not_compile_says_why() {
         step: Some(Step {
             id: "Get/Order".to_string(),
             kind: "Get".to_string(),
+            effect: None,
             name: None,
             named: true,
         }),
@@ -486,6 +489,7 @@ fn a_named_group_records_its_outcome_after_its_handler() {
         step: Some(Step {
             id: "guarded".to_string(),
             kind: "Guarded".to_string(),
+            effect: None,
             name: None,
             named: true,
         }),
@@ -526,7 +530,10 @@ fn a_named_group_records_its_outcome_after_its_handler() {
         }
         // The step's record is the handler's value, not the body's error: on replay the
         // step is skipped whole, and neither effect is looked up.
-        assert_eq!(host.store.get(b"guarded".as_slice()).unwrap()[0], b'v');
+        assert_eq!(
+            &host.store.get(b"guarded".as_slice()).unwrap()[..2],
+            &[runtara_plug_durable::RECORD_VERSION, b'v']
+        );
         let gets = host.gets;
         let (again, host) = run_once(&compiled, host, json!({}));
         assert_eq!(again, ended);
@@ -541,6 +548,7 @@ fn a_named_group_whose_handler_fails_records_that_error() {
         step: Some(Step {
             id: "guarded".to_string(),
             kind: "Guarded".to_string(),
+            effect: None,
             name: None,
             named: true,
         }),
@@ -559,7 +567,10 @@ fn a_named_group_whose_handler_fails_records_that_error() {
     host.script("store/get-order", Answer::Error(json!({"code": "GONE"})));
     let (ended, host) = run_once(&compiled, host, json!({}));
     assert_eq!(ended, Ended::Error(json!({"code": "GAVE_UP"})));
-    assert_eq!(host.store.get(b"guarded".as_slice()).unwrap()[0], b'e');
+    assert_eq!(
+        &host.store.get(b"guarded".as_slice()).unwrap()[..2],
+        &[runtara_plug_durable::RECORD_VERSION, b'e']
+    );
     let (again, host) = run_once(&compiled, host, json!({}));
     assert_eq!(again, ended);
     assert_eq!(host.calls.len(), 1);
@@ -771,4 +782,381 @@ fn a_helper_s_parameter_destructures_as_a_let_does() {
         ),
         json!({"total": 60, "swap": [2, 1, 2], "mapped": [[2, 1, 0], [4, 3, 1]], "pick": [7, 1]})
     );
+}
+
+#[test]
+fn per_group_site_ordinals_stay_stable_when_an_earlier_step_is_inserted() {
+    let v1 = r#"
+(ns orders.edit
+  (:require [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [order (store/get-order {:id (:id data)})
+        sent  (mail/send {:to (:email order)})]
+    sent))
+"#;
+    let v2 = r#"
+(ns orders.edit
+  (:require [runtara.core :as wf]
+            [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [_     (wf/log :info "added before")
+        order (store/get-order {:id (:id data)})
+        sent  (mail/send {:to (:email order)})]
+    sent))
+"#;
+    let effects = declarations(&["store/get-order", "mail/send"], &[]);
+    let c1 = compile(v1, &effects, durable_runtime_bytes()).unwrap();
+    let c2 = compile(v2, &effects, durable_runtime_bytes()).unwrap();
+
+    // Every single-effect step keeps ordinal 0 even after a new step is inserted before it.
+    for site in &c1.description.sites {
+        assert_eq!(site.ordinal, 0);
+    }
+    for site in &c2.description.sites {
+        assert_eq!(site.ordinal, 0);
+    }
+
+    // Run v1, then replay v2 against the same store: `order` and `sent` replay without calling
+    // `store/get-order` or `mail/send`, while the new `wf/log` runs once.
+    let mut host = Host::default();
+    host.script(
+        "store/get-order",
+        Answer::Value(json!({"email": "a@example.test"})),
+    );
+    host.script("mail/send", Answer::Value(json!({"id": "m-1"})));
+    let (ended1, host) = run_once(&c1, host, json!({"id": "o1"}));
+    assert_eq!(ended1, Ended::Value(json!({"id": "m-1"})));
+    assert_eq!(host.calls.len(), 2);
+
+    let (ended2, host) = run_once(&c2, host, json!({"id": "o1"}));
+    assert_eq!(ended2, Ended::Value(json!({"id": "m-1"})));
+    let new_calls: Vec<&str> = host.calls[2..].iter().map(|c| c.effect.as_str()).collect();
+    assert_eq!(new_calls, ["runtara.core/log"]);
+}
+
+#[test]
+fn parallel_inside_a_loop_keys_by_step_id_and_replays_across_reordering() {
+    let v1 = r#"
+(ns orders.par-loop
+  (:require [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [rows (mapv (fn [id]
+                     (let [a (future (store/get-order {:id id}))
+                           b (future (mail/send {:to "a"}))]
+                       [@a @b]))
+                   (:ids data))]
+    rows))
+"#;
+    let v2 = r#"
+(ns orders.par-loop
+  (:require [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [rows (mapv (fn [id]
+                     (let [b (future (mail/send {:to "a"}))
+                           a (future (store/get-order {:id id}))]
+                       [@a @b]))
+                   (:ids data))]
+    rows))
+"#;
+    let effects = declarations(&["store/get-order", "mail/send"], &[]);
+    let c1 = compile(v1, &effects, durable_runtime_bytes()).unwrap();
+    let c2 = compile(v2, &effects, durable_runtime_bytes()).unwrap();
+
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Value(json!({"id": 1})));
+    host.script("mail/send", Answer::Value(json!({"sent": 1})));
+    let (ended1, host) = run_once(&c1, host, json!({"ids": [1]}));
+    assert_eq!(ended1, Ended::Value(json!([[{"id": 1}, {"sent": 1}]])));
+
+    let keys: Vec<String> = host
+        .store
+        .keys()
+        .map(|k| String::from_utf8(k.clone()).unwrap())
+        .collect();
+    // Parallel branches inside `rows` carry no branch-index pass (`rows~0.a`, not `rows~0~0.a`).
+    assert_eq!(
+        keys,
+        ["rows", "rows~0.a", "rows~0.a_e0", "rows~0.b", "rows~0.b_e0",]
+    );
+
+    // Reordering the parallel branches in v2 replays cleanly without making any new calls.
+    let (ended2, host) = run_once(&c2, host, json!({"ids": [1]}));
+    assert_eq!(ended2, ended1);
+    assert_eq!(host.calls.len(), 2);
+}
+
+#[test]
+fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
+    let effects = declarations(&["store/get-order"], &[]);
+    let step = |id: &str| {
+        Some(Step {
+            id: id.to_string(),
+            kind: "store/get-order".to_string(),
+            effect: Some("store/get-order".to_string()),
+            name: None,
+            named: true,
+        })
+    };
+
+    // Two parallel branches introducing the same step ID are refused.
+    let dup = GExpr::Parallel {
+        bodies: vec![
+            (
+                "b1".to_string(),
+                GExpr::Group {
+                    step: step("same"),
+                    handler: None,
+                    body: Box::new(call("store/get-order", "id", GExpr::string("1"))),
+                },
+            ),
+            (
+                "b2".to_string(),
+                GExpr::Group {
+                    step: step("same"),
+                    handler: None,
+                    body: Box::new(call("store/get-order", "id", GExpr::string("2"))),
+                },
+            ),
+        ],
+    };
+    let err = compile_kernel(&dup, "dup", &effects, durable_runtime_bytes()).unwrap_err();
+    assert!(
+        matches!(&err, CompileError::DuplicateParallelStep(id) if id == "same"),
+        "{err}"
+    );
+
+    // Same inner step ID nested under distinct parent steps in each branch is allowed because
+    // the parent step ID disambiguates the keys (`left.inner` vs `right.inner`).
+    let scoped = GExpr::Parallel {
+        bodies: vec![
+            (
+                "b1".to_string(),
+                GExpr::Group {
+                    step: step("left"),
+                    handler: None,
+                    body: Box::new(GExpr::Group {
+                        step: step("inner"),
+                        handler: None,
+                        body: Box::new(call("store/get-order", "id", GExpr::string("1"))),
+                    }),
+                },
+            ),
+            (
+                "b2".to_string(),
+                GExpr::Group {
+                    step: step("right"),
+                    handler: None,
+                    body: Box::new(GExpr::Group {
+                        step: step("inner"),
+                        handler: None,
+                        body: Box::new(call("store/get-order", "id", GExpr::string("2"))),
+                    }),
+                },
+            ),
+        ],
+    };
+    assert!(compile_kernel(&scoped, "scoped", &effects, durable_runtime_bytes()).is_ok());
+}
+
+#[test]
+fn description_carries_step_effect_liveness_and_caught_flags() {
+    let source = r#"
+(ns orders.liveness
+  (:require [runtara.core :as wf]
+            [store :as store]
+            [mail :as mail]))
+
+(defn run [data]
+  (let [_       (wf/log :info "discarded" {:id "log-wild"})
+        unused  (store/get-order {:id 1} {:id "unused-let"})
+        deadref (store/get-order {:id 2} {:id "dead-pure-ref"})
+        _pure   (+ (:total deadref) 1)
+        {:keys [id]} (store/get-order {:id 3} {:id "destructured"})
+        caught  (try
+                  (fn [] (mail/send {:to "a"} {:id "inside-try"}))
+                  (fn [e] (wf/log :warn (:code e) {:id "in-handler"})))
+        rows    (mapv (fn [x] (store/get-order {:id x} {:id "loop-tail"})) [id])]
+    {:caught caught :rows rows}))
+"#;
+    let effects = declarations(&["store/get-order", "mail/send"], &[]);
+    let desc = compiled_with(source, &effects, durable_runtime_bytes()).description;
+    let step = |id: &str| {
+        desc.steps
+            .iter()
+            .find(|s| s.step_id == id)
+            .unwrap_or_else(|| panic!("no step `{id}` in {:?}", desc.steps))
+    };
+
+    assert_eq!(step("log-wild").effect.as_deref(), Some("runtara.core/log"));
+    assert!(!step("log-wild").result_used);
+    assert!(!step("log-wild").caught);
+
+    assert_eq!(
+        step("unused-let").effect.as_deref(),
+        Some("store/get-order")
+    );
+    assert!(!step("unused-let").result_used);
+    assert!(!step("unused-let").caught);
+
+    // Conservative liveness: referenced by a pure binding whose result is discarded -> true.
+    assert!(step("dead-pure-ref").result_used);
+    assert!(step("destructured").result_used);
+
+    assert_eq!(step("inside-try").effect.as_deref(), Some("mail/send"));
+    assert!(step("inside-try").result_used);
+    assert!(step("inside-try").caught);
+
+    // Handler body is outside the try's own catch scope.
+    assert!(!step("in-handler").caught);
+    assert!(step("in-handler").result_used);
+
+    // Structural container step has `effect: None`; its tail-position body step has `result_used`.
+    assert_eq!(step("rows").effect, None);
+    assert!(step("rows").result_used);
+    assert!(step("loop-tail").result_used);
+}
+
+fn compiled_with(
+    source: &str,
+    effects: &runtara_lisp::EffectDeclarations,
+    runtime: &[u8],
+) -> Compiled {
+    let compiled = compile(source, effects, runtime).unwrap_or_else(|e| panic!("{e}"));
+    wasmparser::Validator::new()
+        .validate_all(&compiled.module)
+        .unwrap_or_else(|e| panic!("the compiled module is not valid: {e}"));
+    compiled
+}
+
+#[test]
+fn a_skipped_record_yields_nil_without_calling_the_effect() {
+    let source = r#"
+(ns orders.skip
+  (:require [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [skipped (mail/send {:to "a"})
+        order   (store/get-order {:id 1})]
+    {:skipped skipped :total (:total order)}))
+"#;
+    let effects = declarations(&["store/get-order", "mail/send"], &[]);
+    let c = compiled_with(source, &effects, durable_runtime_bytes());
+    let mut host = Host::default();
+    let skipped_bytes = runtara_plug_durable::encode_skipped("mail/send");
+    host.store
+        .insert(b"skipped".to_vec(), skipped_bytes.clone());
+    host.script("store/get-order", Answer::Value(json!({"total": 42})));
+
+    let (ended, host) = run_once(&c, host, json!({}));
+    assert_eq!(ended, Ended::Value(json!({"skipped": null, "total": 42})));
+    // `mail/send` was never called, and the skipped record was left intact (not overwritten).
+    let called: Vec<&str> = host.calls.iter().map(|c| c.effect.as_str()).collect();
+    assert_eq!(called, ["store/get-order"]);
+    assert_eq!(host.store.get(b"skipped".as_slice()), Some(&skipped_bytes));
+}
+
+#[test]
+fn incompatible_and_mismatched_records_abort_past_try_and_halt_parallel_waves() {
+    let guarded_source = r#"
+(ns orders.abort
+  (:require [store :as store]))
+(defn run [data]
+  (try
+    (fn []
+      (let [order (store/get-order {:id 1})]
+        (:total order)))
+    (fn [e] "caught")))
+"#;
+    let effects = declarations(&["store/get-order", "mail/send"], &[]);
+    let c = compiled_with(guarded_source, &effects, durable_runtime_bytes());
+
+    // 1. Legacy v0 / corrupt record aborts with RECORD_FORMAT_INCOMPATIBLE and bypasses `try`.
+    for bad in [b"".to_vec(), b"v{\"total\":1}".to_vec()] {
+        let mut host = Host::default();
+        host.store.insert(b"order".to_vec(), bad);
+        let (ended, host) = run_once(&c, host, json!({}));
+        match ended {
+            Ended::Aborted(val) => {
+                assert_eq!(val["code"], "RECORD_FORMAT_INCOMPATIBLE", "{val}");
+            }
+            other => panic!("expected Aborted, got {other:?}"),
+        }
+        assert!(host.calls.is_empty());
+    }
+
+    // 2. Provenance mismatch aborts with RECORD_PROVENANCE_MISMATCH and bypasses `try`.
+    let mut host = Host::default();
+    let wrong_meta = runtara_plug_durable::encode_value("mail/send", br#"{"total":1}"#);
+    host.store.insert(b"order".to_vec(), wrong_meta);
+    let (ended, host) = run_once(&c, host, json!({}));
+    match ended {
+        Ended::Aborted(val) => {
+            assert_eq!(val["code"], "RECORD_PROVENANCE_MISMATCH", "{val}");
+        }
+        other => panic!("expected Aborted, got {other:?}"),
+    }
+    assert!(host.calls.is_empty());
+
+    // 3. Abort inside a parallel wave halts immediately without calling sibling effects.
+    let par_source = r#"
+(ns orders.par-abort
+  (:require [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [a (future (store/get-order {:id 1}))
+        b (future (mail/send {:to "x"}))]
+    [@a @b]))
+"#;
+    let par_effects =
+        runtara_test_host::declarations_that_start(&["store/get-order", "mail/send"], &[], true);
+    let par_c = compiled_with(par_source, &par_effects, durable_runtime_bytes());
+    let mut host = Host::default();
+    host.store.insert(b"a".to_vec(), b"v{\"id\":1}".to_vec());
+    host.script("mail/send", Answer::Value(json!({"id": "m-1"})));
+    let (ended, host) = run_once(&par_c, host, json!({}));
+    match ended {
+        Ended::Aborted(val) => {
+            assert_eq!(val["code"], "RECORD_FORMAT_INCOMPATIBLE", "{val}");
+        }
+        other => panic!("expected Aborted, got {other:?}"),
+    }
+    assert!(
+        host.events.is_empty(),
+        "sibling effect must not start after abort: {:?}",
+        host.events
+    );
+}
+
+#[test]
+fn recorded_effect_replays_before_required_input_check() {
+    let source = r#"
+(ns orders.required-replay
+  (:require [store :as store]))
+(defn run [data]
+  (let [order (store/get-order {:id (:id data)})]
+    (:total order)))
+"#;
+    let effects = declarations(&["store/get-order"], &[("store/get-order", "id")]);
+    let c = compiled_with(source, &effects, durable_runtime_bytes());
+
+    // Without a recorded effect, missing/nil required input fails before calling the import.
+    let (ended, host) = run_once(&c, Host::default(), json!({}));
+    match ended {
+        Ended::Error(val) => assert_eq!(val["code"], "STEP_REQUIRED_INPUT_NULL", "{val}"),
+        other => panic!("expected required-input error, got {other:?}"),
+    }
+    assert!(host.calls.is_empty());
+
+    // With the in-progress effect record `order_e0` already in the store (no group record `order`),
+    // replay uses the recorded outcome before `required::check` runs.
+    let mut host = Host::default();
+    let rec = runtara_plug_durable::encode_value("store/get-order", br#"{"total":99}"#);
+    host.store.insert(b"order_e0".to_vec(), rec);
+    let (ended, host) = run_once(&c, host, json!({}));
+    assert_eq!(ended, Ended::Value(json!(99)));
+    assert!(host.calls.is_empty());
 }

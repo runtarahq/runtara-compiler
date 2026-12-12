@@ -41,6 +41,11 @@ pub enum Before {
     Run,
     /// Do not call it: this is its outcome.
     Use(Outcome),
+    /// Do not call it: the effect was skipped; yield `nil` and do not call `after_effect`.
+    Skipped,
+    /// Stop the program immediately with an uncatchable abort payload (bypasses `try` and
+    /// parallel wave-ahead, ending `run` with status 3).
+    Abort(Vec<u8>),
 }
 
 /// What compiled code has for a site when it calls "after effect".
@@ -59,6 +64,8 @@ pub enum After {
     Continue(Outcome),
     /// Unwind to the entry point and return "suspended".
     Suspend,
+    /// Stop the program immediately with an uncatchable abort payload (status 3).
+    Abort(Vec<u8>),
 }
 
 /// What a group gave: a language value in the runtime's exact encoding, or an error.
@@ -75,6 +82,10 @@ pub enum GroupEnter {
     Run,
     /// Skip the body: this is its recorded outcome.
     Skip(GroupOutcome),
+    /// Skip the body: the step was explicitly skipped; yield `nil` and do not call `group_exit`.
+    Skipped,
+    /// Stop the program immediately with an uncatchable abort payload (status 3).
+    Abort(Vec<u8>),
 }
 
 /// The four calls compiled code makes to a plug.
@@ -146,6 +157,8 @@ mod tests {
     fn effect_site(hook: &mut dyn Hook, site: Place<'_>, import: Option<Outcome>) -> After {
         match hook.before_effect(site, None, b"{}") {
             Before::Use(outcome) => hook.after_effect(site, Settled::Outcome(&outcome)),
+            Before::Skipped => After::Continue(Outcome::Value(b"null".to_vec())),
+            Before::Abort(bytes) => After::Abort(bytes),
             Before::Run => match import {
                 Some(outcome) => hook.after_effect(site, Settled::Outcome(&outcome)),
                 None => hook.after_effect(site, Settled::NotYet { wake: b"signal" }),

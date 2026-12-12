@@ -349,7 +349,7 @@ store/get-order id
 --- require
 store/get-order id
 --- result
-= ["STEP_REQUIRED_INPUT_MISSING", "call-2", "store", "get-order", "id"]
+= ["STEP_REQUIRED_INPUT_MISSING", "call-1", "store", "get-order", "id"]
 
 === a required input that is given passes
 (defn run [data]

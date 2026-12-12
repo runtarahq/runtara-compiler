@@ -1029,6 +1029,7 @@ dependencies = [
  "runtara-lisp-analysis",
  "runtara-lisp-forms",
  "runtara-lisp-rt",
+ "runtara-plug-durable",
  "runtara-test-host",
  "serde_json",
  "sha2",

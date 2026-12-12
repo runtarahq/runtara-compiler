@@ -199,6 +199,7 @@ It exports its memory and two functions.
 | 1 | The workflow's result, as JSON |
 | 0 | The error that ended it, as JSON |
 | 2 | A JSON array of what would wake the suspended program |
+| 3 | An unrecoverable abort raised by a plug, as JSON (not catchable by `try`) |
 
 **An instance runs a workflow once.** To resume a suspended workflow, make a
 new instance and call `run` again with the same input over the same store.
@@ -290,7 +291,9 @@ four sources:
 - an effect's import returned 1. The error is the object it returned, with
   `stepId` added where it has none: the id of the step the call is in;
 - a required input was missing: `code` is `STEP_REQUIRED_INPUT_MISSING` or
-  `STEP_REQUIRED_INPUT_NULL`, with the step and the inputs at fault;
+  `STEP_REQUIRED_INPUT_NULL`, with the step and the inputs at fault. Under
+  a plug, this check runs only when `before_effect` asks to run the import,
+  not when a recorded outcome is replayed;
 - an operator refused its arguments (a division by zero, a number where a
   string must be). This error is only a text;
 - the program called `fail`: the error is the value it was called with.
@@ -330,17 +333,23 @@ calls it around every effect and every step:
 
 | Call | When | It answers |
 |---|---|---|
-| `before_effect` | At an effect site, before its import | Run the import, or use this outcome in its place |
-| `after_effect` | After the import answered, or the plug's outcome was used | Continue with this outcome, or suspend |
-| `group_enter` | Before a step's body | Run it, or skip it with this recorded outcome |
+| `before_effect` | At an effect site, before its import | Run the import, use this outcome in its place, skip (yield `nil`), or abort the run |
+| `after_effect` | After the import answered, or the plug's outcome was used | Continue with this outcome, suspend, or abort the run |
+| `group_enter` | Before a step's body | Run it, skip it with this recorded outcome, skip yielding `nil`, or abort the run |
 | `group_exit` | After a step's body, with its outcome | Nothing |
+
+An `Abort` answer ends the run immediately with status `3`, bypassing every
+enclosing `try` handler and halting any active parallel wave without
+starting further calls. A `Skipped` answer yields `nil` without calling the
+import, running the group body, or writing a new record.
 
 - Each of the two effect calls is made once for a site and path in one run.
 - A plug never calls an effect's import. It is built before any effect is
   declared.
 - A plug learns what a site or a step is from the program's tables, by the
   id its hook was called with: `runtara_lisp_rt::tables::site(id)` and
-  `group(id)` give the effect's name, the step's id, kind and name.
+  `group(id)` give the effect's name, per-group site ordinal, and the
+  step's id, kind, effect, name, `result_used`, and `caught` flags.
 
 The **durable plug** (`runtara_plug_durable::Durable`) records every
 effect's outcome and every step's in a store, and answers from the store
@@ -352,21 +361,37 @@ module's two imports are that store:
   and length at `out`; 0 when it has not;
 - `put(key: i32, key_len: i32, value: i32, value_len: i32)`.
 
+Each record is stored in a versioned binary envelope (version `1`):
+`[version: u8][kind: u8 ('v'|'e'|'s')][meta_len: u16 LE][meta: UTF-8][payload]`,
+where `meta` carries provenance (the effect name for an effect site, or
+the step's `effect` when present else its `kind` for a group) and kind
+`'s'` marks a skipped step whose value is `nil`. `Durable` fails closed
+with `Abort` (`RECORD_FORMAT_INCOMPATIBLE` or
+`RECORD_PROVENANCE_MISMATCH`) if a stored record is empty, unversioned,
+corrupt, of an unknown version, or disagrees with the current step or
+effect site's provenance.
+
 Keys are durability keys (`runtara_durable_keys`): text in `a-z`, `0-9`,
 `-`, `.`, `~` and `_`, which never needs encoding. A step's result is under
 its frame path: the steps around it, outermost first, each with the pass it
 is on, then its own ID. `each-order~3.charge` is step `charge` on pass 3 of
 loop `each-order`. An effect's outcome is under the frame path where it is
-and `_e<site>`: `each-order~3.charge_e7`, or `_e4` outside every step. A
-step inside a child workflow run in place is under the step that runs it:
-`notify.send`.
+and `_e<ordinal>`, where `ordinal` is zero-based within that enclosing step
+(or outside every step): `each-order~3.charge_e0`, or `_e0` outside every
+step. Inserting or removing an effect in another step does not shift this
+step's ordinals. A step inside a child workflow run in place is under the
+step that runs it: `notify.send`.
 
 The pass of a path entry goes on the step whose form counts it
-(`tables::Group::path`). An entry no step counts is left out: only a
-parallel form outside every step makes one, and the steps in its bodies
-have IDs of their own. So a loop or a mapping form an embedder's form makes
-must be inside a step. A key names steps by ID and holds no group number,
-so the same step at the same place has the same keys in a new version.
+(`tables::Group::path`). An entry no step counts is left out — including a
+`Parallel` form whether at root or nested inside a loop — because the steps
+in its branches are keyed by their own step IDs (`each-order~3.a`,
+`each-order~3.b`), so reordering parallel branches preserves their keys;
+duplicate sibling step IDs in a `Parallel` are refused at compile time
+(`CompileError::DuplicateParallelStep`). A loop or a mapping form an
+embedder's form makes must still be inside a step. A key names steps by ID
+and holds no group number or global site index, so the same step at the
+same place keeps the same keys in a new version.
 `runtara_durable_keys` also parses keys and gives the prefix ranges a store
 can drop when a step ends: its own records (`X_`), everything inside it
 (`X.`, `X~`) and everything inside one pass (`X~3.`, `X~3~`, `X~3_`).
@@ -500,26 +525,32 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
 
 - `steps` (Rust `Description::steps: Vec<Group>`): every step, by its id:
   `stepId` (`Group::step_id`), `kind` (`Group::kind`, the declaration's or
-  the effect's name), `name` (`Group::name`). Step ids come from
-  `runtara_lisp::node_ids::step_ids` (which builds
-  `runtara_lisp::node_ids::NodeIdMap` and extracts step ids, assigning
-  synthetic `call-N` ids for expansion-generated calls). Every step id is
-  lowercase letters, digits and `-`, 1 to 64 characters
+  the effect's name), `effect` (`Group::effect`, the canonical effect name
+  for an effect-call step or `null` for structural steps), `name`
+  (`Group::name`). Step ids come from `runtara_lisp::node_ids::step_ids`
+  (which builds `runtara_lisp::node_ids::NodeIdMap` in two passes — steps
+  first, then non-step constructs — so editing pure bindings or control
+  flow never renumbers or renames steps). Every step id is lowercase
+  letters, digits and `-`, 1 to 64 characters
   (`runtara_durable_keys::validate_step_id`). An `:id` outside that rule
   does not compile (`LowerError::StepId`, and `E153` in validation, with
-  the nearest valid id). A name a step is bound to is normalized:
-  `order_total` is `order-total`, `valid?` is `valid`. A second step that
-  asks for an id already taken is numbered, `order-2`; a step with no name
-  is numbered after its kind, `call-1`. A kernel an embedder makes is held
-  to the same rule (`CompileError::StepId`). `named` (`Group::named`) says
-  whether the id was made from a name (an `:id` or a binding) rather than
-  numbered. `continuationOf` (`Group::continuation_of`) is the id of the
-  step a copy continues; the compiler makes no copies, so it is `null`.
-  `path`
-  (`Group::path`) says what the step's path counts: for each entry,
-  outermost first, the index in `steps` of the step around the loop, the
-  mapping form or the parallel bodies that number it, or `null` where no
-  step is around that form. A plug reads the same of a group
+  the nearest valid id); two explicit `:id`s that normalize to the same
+  step id are refused by validation (`E152`). A name a step is bound to is
+  normalized: `order_total` is `order-total`, `valid?` is `valid`. A second
+  step that asks for an id already taken is numbered, `order-2`; a step
+  with no name is numbered after its kind, `call-1`. A kernel an embedder
+  makes is held to the same rule (`CompileError::StepId`). `named`
+  (`Group::named`) says whether the id was made from a name (an `:id` or a
+  binding) rather than numbered. `continuationOf` (`Group::continuation_of`)
+  is the id of the step a copy continues; the compiler makes no copies, so
+  it is `null`. `resultUsed` (`Group::result_used`) is a conservative
+  liveness flag (`false` only when the step's value is provably discarded,
+  such as bound to `_` or an unreferenced local). `caught` (`Group::caught`)
+  says whether the step executes inside a `try` or group error handler.
+  `path` (`Group::path`) says what the step's path counts: for each entry,
+  outermost first, the index in `steps` of the step around the loop or
+  mapping form that numbers it, or `null` where no step counts it (such as
+  parallel bodies). A plug reads the same of a group
   (`tables::Group::path`), so it can name the pass a step is in by the
   steps it is inside. `parent` (`Group::parent`) is the index of the step
   this one is directly inside, or `null`: a step's recorded outcome stands
@@ -528,8 +559,9 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   place in the program are those from its outermost step on;
 - `sites` (Rust `Description::sites: Vec<Site>`): every effect site, by its
   id: `effect` (`Site::effect`), `group` (`Site::group`, the step index it
-  is in or `null`), and `required` (`Site::required: Vec<RequiredInput>`,
-  each emitted in JSON with `"name"` and `"type"` from
+  is in or `null`), `ordinal` (`Site::ordinal`, zero-based within that
+  `group`), and `required` (`Site::required: Vec<RequiredInput>`, each
+  emitted in JSON with `"name"` and `"type"` from
   `RequiredInput::data_type`);
 - `imports` (Rust `Description::imports: Vec<Import>`): every function the
   module imports, in the module's order, each emitted with `module`,

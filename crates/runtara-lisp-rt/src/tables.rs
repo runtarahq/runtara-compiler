@@ -30,6 +30,8 @@ pub struct Site {
     pub effect: String,
     /// The innermost group the site is in.
     pub group: Option<u32>,
+    /// The site's 0-based ordinal within `group`, used for its `_e<ordinal>` durability key.
+    pub ordinal: u32,
     /// The inputs the call must give, checked just before the call.
     pub required: Vec<RequiredInput>,
 }
@@ -40,6 +42,9 @@ pub struct Group {
     pub step_id: String,
     /// The form the step was written as: `Agent`, `Delay`, and so on.
     pub kind: String,
+    /// The primary effect this step calls (`namespace/member`), when the step is a call of an
+    /// effect. `None` for composite control-flow steps (`Loop`, `Each`).
+    pub effect: Option<String>,
     pub name: Option<String>,
     /// For each entry of the group's path, outermost first, the group around the loop,
     /// the mapping form or the parallel bodies that count it: the step whose pass the
@@ -54,6 +59,11 @@ pub struct Group {
     /// The step this one continues, where it is a copy of another made to carry on its work.
     /// The compiler makes no such copy: it is `None` in every table the compiler writes.
     pub continuation_of: Option<String>,
+    /// Whether any downstream expression reads this step's value (conservative: `true` if
+    /// bound to any referenced local, destructured, or in a used tail/argument position).
+    pub result_used: bool,
+    /// Whether an enclosing `GExpr::Group` has an error handler (`try` or custom form handler).
+    pub caught: bool,
 }
 
 /// A program's tables.
@@ -79,7 +89,12 @@ impl Tables {
                     .iter()
                     .map(|r| serde_json::json!({"name": r.name, "type": r.data_type}))
                     .collect();
-                serde_json::json!({"effect": site.effect, "group": site.group, "required": required})
+                serde_json::json!({
+                    "effect": site.effect,
+                    "group": site.group,
+                    "ordinal": site.ordinal,
+                    "required": required,
+                })
             })
             .collect();
         let groups: Vec<Value> = self
@@ -89,11 +104,14 @@ impl Tables {
                 serde_json::json!({
                     "stepId": g.step_id,
                     "kind": g.kind,
+                    "effect": g.effect,
                     "name": g.name,
                     "path": g.path,
                     "parent": g.parent,
                     "named": g.named,
                     "continuationOf": g.continuation_of,
+                    "resultUsed": g.result_used,
+                    "caught": g.caught,
                 })
             })
             .collect();
@@ -121,7 +139,7 @@ impl Tables {
                 .ok_or_else(|| format!("invalid tables: no `{key}`"))
         };
         let mut tables = Self::default();
-        for site in list("sites")? {
+        for (index, site) in list("sites")?.iter().enumerate() {
             let mut required = Vec::new();
             for r in site
                 .get("required")
@@ -137,6 +155,10 @@ impl Tables {
             tables.sites.push(Site {
                 effect: text(site, "effect")?,
                 group: site.get("group").and_then(Value::as_u64).map(|g| g as u32),
+                ordinal: site
+                    .get("ordinal")
+                    .and_then(Value::as_u64)
+                    .map_or(index as u32, |o| o as u32),
                 required,
             });
         }
@@ -144,6 +166,10 @@ impl Tables {
             tables.groups.push(Group {
                 step_id: text(group, "stepId")?,
                 kind: text(group, "kind")?,
+                effect: group
+                    .get("effect")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 name: group
                     .get("name")
                     .and_then(Value::as_str)
@@ -166,6 +192,12 @@ impl Tables {
                     .get("continuationOf")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                // Fail-closed defaults for older tables: assume used and caught.
+                result_used: group
+                    .get("resultUsed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                caught: group.get("caught").and_then(Value::as_bool).unwrap_or(true),
             });
         }
         // Tables written before a program could carry anything carry nothing.
@@ -218,6 +250,7 @@ mod tests {
                 Site {
                     effect: "store/get-order".to_string(),
                     group: Some(0),
+                    ordinal: 0,
                     required: vec![RequiredInput {
                         name: "id".to_string(),
                         data_type: "string".to_string(),
@@ -226,17 +259,21 @@ mod tests {
                 Site {
                     effect: "clock/now".to_string(),
                     group: None,
+                    ordinal: 0,
                     required: Vec::new(),
                 },
             ],
             groups: vec![Group {
                 step_id: "order".to_string(),
                 kind: "Agent".to_string(),
+                effect: Some("store/get-order".to_string()),
                 name: None,
                 path: vec![Some(0), None],
                 parent: Some(3),
                 named: true,
                 continuation_of: Some("order-1".to_string()),
+                result_used: true,
+                caught: false,
             }],
             carried: Some("report-steps".to_string()),
         };
