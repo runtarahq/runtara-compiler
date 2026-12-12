@@ -34,13 +34,16 @@ use crate::ops::{self, for_each_operator};
 use crate::value::{self, RMap, RSet, RValue, RVector};
 use crate::{plug, required, tables};
 
-/// What is unwinding a program: an error on its way to the nearest `try`, or a suspension on
-/// its way to the entry point.
+/// What is unwinding a program: an error on its way to the nearest `try`, a suspension on
+/// its way to the entry point, or an uncatchable plug abort.
 enum Raised {
     Error(RValue),
     /// With what would wake the program, as the effects' imports gave it: one for each
     /// effect that is waiting.
     Suspended(Vec<Vec<u8>>),
+    /// An uncatchable abort raised by a plug (`Hook::Abort`), bypassing `try` and parallel
+    /// wave-ahead and ending `run` with status 3.
+    Aborted(Vec<u8>),
     /// A body run ahead of its turn reached an effect whose outcome is not known yet. It
     /// stops there; nothing catches this but the parallel form that is running it.
     Ahead,
@@ -51,6 +54,8 @@ enum Raised {
 enum Ticketed {
     /// The plug gave the outcome.
     Outcome(Outcome),
+    /// The plug skipped the effect (`Before::Skipped`).
+    Skipped,
     /// The plug said to call the import, and the call was not started: the effect has no
     /// way to start, so it is called when its turn comes.
     Deferred,
@@ -64,6 +69,7 @@ enum Ticketed {
 #[derive(Clone)]
 enum Answer {
     Outcome(Outcome),
+    Skipped,
     NotYet(Vec<u8>),
 }
 
@@ -736,30 +742,19 @@ export! {
         input: Handle,
         options: Handle
     ) -> i32 {
+        if with(|runtime| matches!(runtime.raised, Some(Raised::Aborted(_)))) {
+            with(|runtime| runtime.call = None);
+            return 0;
+        }
         // SAFETY: the caller's promise.
         let path = unsafe { place_path(path, path_len) };
-        let prepared = (|| -> Result<Vec<u8>, RValue> {
+        let prepared = (|| -> Result<(RValue, Vec<u8>), RValue> {
             let refused = |reason: String| refusal_error(&reason);
-            let input = value_of(input).map_err(refused)?;
-            if let Some(facts) = tables::site(site).filter(|facts| !facts.required.is_empty()) {
-                let group = facts.group.and_then(tables::group);
-                let (namespace, member) =
-                    facts.effect.split_once('/').unwrap_or((&facts.effect, ""));
-                let step = required::Step {
-                    id: group.as_ref().map_or("", |g| &g.step_id),
-                    name: group.as_ref().and_then(|g| g.name.as_deref()),
-                    kind: group.as_ref().map_or("Effect", |g| &g.kind),
-                    namespace,
-                    member,
-                };
-                if let Some(error) = required::check(step, &input, &facts.required) {
-                    return Err(value::decode(&error).map_err(|e| refused(e.0))?);
-                }
-            }
+            let input_val = value_of(input).map_err(refused)?;
             let mut envelope = serde_json::Map::new();
             envelope.insert(
                 "input".to_string(),
-                value::encode(&input).map_err(|e| refused(e.0))?,
+                value::encode(&input_val).map_err(|e| refused(e.0))?,
             );
             if options != NO_HANDLE {
                 let options = value_of(options).map_err(refused)?;
@@ -768,10 +763,10 @@ export! {
                     value::encode(&options).map_err(|e| refused(e.0))?,
                 );
             }
-            Ok(Value::Object(envelope).to_string().into_bytes())
+            Ok((input_val, Value::Object(envelope).to_string().into_bytes()))
         })();
-        let arguments = match prepared {
-            Ok(arguments) => arguments,
+        let (input_val, arguments) = match prepared {
+            Ok(pair) => pair,
             Err(error) => {
                 with(|runtime| {
                     runtime.raised = Some(Raised::Error(error));
@@ -787,6 +782,7 @@ export! {
             if ahead {
                 runtime.tickets.get(&key).map(|entry| match entry {
                     Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome.clone())), 0),
+                    Ticketed::Skipped => (Some(Answer::Skipped), 0),
                     Ticketed::Settled(Answer::Outcome(outcome)) => {
                         (Some(Answer::Outcome(outcome.clone())), 0)
                     }
@@ -796,6 +792,7 @@ export! {
             } else {
                 runtime.tickets.remove(&key).map(|entry| match entry {
                     Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome)), 0),
+                    Ticketed::Skipped => (Some(Answer::Skipped), 0),
                     Ticketed::Settled(answer) => (Some(answer), 0),
                     // The call was not made: it is made now, in its turn.
                     Ticketed::Deferred | Ticketed::Started(_) => (None, 1),
@@ -814,8 +811,32 @@ export! {
             None => Before::Run,
         });
         let (answer, run) = match before {
-            // Ahead of its turn a call is started, not made: 2.
-            Before::Run => (None, if ahead { 2 } else { 1 }),
+            // Check required inputs only when the call is actually going to run, so a
+            // recorded outcome, skip, or abort is served before validating new inputs.
+            Before::Run => {
+                if let Some(facts) = tables::site(site).filter(|facts| !facts.required.is_empty()) {
+                    let group = facts.group.and_then(tables::group);
+                    let (namespace, member) =
+                        facts.effect.split_once('/').unwrap_or((&facts.effect, ""));
+                    let step = required::Step {
+                        id: group.as_ref().map_or("", |g| &g.step_id),
+                        name: group.as_ref().and_then(|g| g.name.as_deref()),
+                        kind: group.as_ref().map_or("Effect", |g| &g.kind),
+                        namespace,
+                        member,
+                    };
+                    if let Some(error) = required::check(step, &input_val, &facts.required) {
+                        let error = value::decode(&error).unwrap_or_else(|e| refusal_error(&e.0));
+                        with(|runtime| {
+                            runtime.raised = Some(Raised::Error(error));
+                            runtime.call = None;
+                        });
+                        return 0;
+                    }
+                }
+                // Ahead of its turn a call is started, not made: 2.
+                (None, if ahead { 2 } else { 1 })
+            }
             Before::Use(outcome) => {
                 if ahead {
                     with(|runtime| {
@@ -823,6 +844,21 @@ export! {
                     });
                 }
                 (Some(Answer::Outcome(outcome)), 0)
+            }
+            Before::Skipped => {
+                if ahead {
+                    with(|runtime| {
+                        runtime.tickets.insert(key, Ticketed::Skipped);
+                    });
+                }
+                (Some(Answer::Skipped), 0)
+            }
+            Before::Abort(bytes) => {
+                with(|runtime| {
+                    runtime.raised = Some(Raised::Aborted(bytes));
+                    runtime.call = None;
+                });
+                return 0;
             }
         };
         with(|runtime| runtime.call = Some(Call { site, path, arguments, answer }));
@@ -879,6 +915,9 @@ export! {
         let Some(call) = with(|runtime| runtime.call.take()) else {
             return NO_HANDLE;
         };
+        if matches!(call.answer, Some(Answer::Skipped)) {
+            return with(|runtime| runtime.handles.put(RValue::Nil));
+        }
         // Ahead of its turn the plug is not told: "after effect" is called in order.
         if with(|runtime| !runtime.ahead.is_empty()) {
             let raised = match call.answer {
@@ -905,6 +944,7 @@ export! {
                 "EFFECT_NOT_CALLED",
                 "an effect's import was not called",
             )))),
+            (_, Some(Answer::Skipped)) => unreachable!("handled above"),
             (Some(hook), Some(Answer::Outcome(outcome))) => {
                 hook.after_effect(place, Settled::Outcome(outcome))
             }
@@ -937,6 +977,7 @@ export! {
                 Some(Answer::NotYet(wake)) => vec![wake],
                 _ => Vec::new(),
             }),
+            After::Abort(bytes) => Raised::Aborted(bytes),
         };
         with(|runtime| runtime.raised = Some(raised));
         NO_HANDLE
@@ -1024,11 +1065,14 @@ export! {
 }
 
 export! {
-    /// A body run ahead stopped. Whatever stopped it is forgotten: the ordered run meets it
-    /// again in its turn.
+    /// A body run ahead stopped. Whatever stopped it is forgotten (except an uncatchable
+    /// plug abort, which halts the wave immediately): the ordered run meets it again in its
+    /// turn.
     fn rt_ahead_stopped() {
         with(|runtime| {
-            runtime.raised = None;
+            if !matches!(runtime.raised, Some(Raised::Aborted(_))) {
+                runtime.raised = None;
+            }
             runtime.error = None;
             runtime.call = None;
         });
@@ -1042,6 +1086,11 @@ export! {
     fn rt_ahead_end() -> u32 {
         with(|runtime| {
             let wave = runtime.ahead.pop().unwrap_or_default();
+            if matches!(runtime.raised, Some(Raised::Aborted(_))) {
+                runtime.waited.clear();
+                runtime.taken = 0;
+                return 0;
+            }
             runtime.waited = wave
                 .into_iter()
                 .filter(|ticket| {
@@ -1129,10 +1178,12 @@ export! {
 }
 
 export! {
-    /// How the program ended when it gave no value: 2 for a suspension, 0 for an error.
+    /// How the program ended when it gave no value: 2 for a suspension, 3 for an uncatchable
+    /// plug abort, 0 for an error.
     fn rt_failure_status() -> i32 {
         with(|runtime| match runtime.raised {
             Some(Raised::Suspended(_)) => 2,
+            Some(Raised::Aborted(_)) => 3,
             _ => 0,
         })
     }
@@ -1141,7 +1192,8 @@ export! {
 export! {
     /// What the program ended with when it gave no value, as a string value, and forget it.
     /// For an error, the error as JSON. For a suspension, a JSON array of what would wake
-    /// the program: each as the import gave it when that was JSON, else as a string.
+    /// the program: each as the import gave it when that was JSON, else as a string. For an
+    /// abort, its payload as JSON (or wrapped as a refusal error when not valid JSON).
     fn rt_failure_text() -> Handle {
         with(|runtime| {
             let text = match (runtime.raised.take(), runtime.error.take()) {
@@ -1155,6 +1207,13 @@ export! {
                         })
                         .collect();
                     Value::Array(wakes).to_string().into_bytes()
+                }
+                (Some(Raised::Aborted(bytes)), _) => {
+                    if serde_json::from_slice::<Value>(&bytes).is_ok() {
+                        bytes
+                    } else {
+                        bytes_of_error(&refusal_error(&String::from_utf8_lossy(&bytes)))
+                    }
                 }
                 (Some(Raised::Error(error)), _) => bytes_of_error(&error),
                 (None, Some(reason)) => bytes_of_error(&refusal_error(&reason)),
@@ -1247,6 +1306,9 @@ export! {
     /// Before a group's body: ask the plug. Gives 0 to run the body, and 1 to skip it and
     /// take its recorded outcome from [`rt_group_skipped`]. With no plug it gives 0.
     fn rt_group_enter(group: u32, path: *const u32, path_len: u32) -> i32 {
+        if with(|runtime| matches!(runtime.raised, Some(Raised::Aborted(_)))) {
+            return 1;
+        }
         // SAFETY: the caller's promise.
         let path = unsafe { place_path(path, path_len) };
         // A group entered ahead of its turn is entered again in order: the plug is asked
@@ -1269,6 +1331,14 @@ export! {
         });
         let skipped = match entered {
             GroupEnter::Run => return 0,
+            GroupEnter::Skipped => Ok(RValue::Nil),
+            GroupEnter::Abort(bytes) => {
+                with(|runtime| {
+                    runtime.raised = Some(Raised::Aborted(bytes));
+                    runtime.skipped = None;
+                });
+                return 1;
+            }
             GroupEnter::Skip(GroupOutcome::Value(bytes)) => serde_json::from_slice::<Value>(&bytes)
                 .map_err(|e| e.to_string())
                 .and_then(|stored| value::decode_exact(&stored).map_err(|e| e.0))
@@ -1284,17 +1354,22 @@ export! {
 
 export! {
     /// The recorded outcome of the group being skipped: its value, or [`NO_HANDLE`] with its
-    /// error unwinding.
+    /// error or abort unwinding.
     fn rt_group_skipped() -> Handle {
-        with(|runtime| match runtime.skipped.take() {
-            Some(Ok(value)) => runtime.handles.put(value),
-            Some(Err(error)) => {
-                runtime.raised = Some(Raised::Error(error));
-                NO_HANDLE
+        with(|runtime| {
+            if matches!(runtime.raised, Some(Raised::Aborted(_))) {
+                return NO_HANDLE;
             }
-            None => {
-                runtime.error = Some("no group is being skipped".to_string());
-                NO_HANDLE
+            match runtime.skipped.take() {
+                Some(Ok(value)) => runtime.handles.put(value),
+                Some(Err(error)) => {
+                    runtime.raised = Some(Raised::Error(error));
+                    NO_HANDLE
+                }
+                None => {
+                    runtime.error = Some("no group is being skipped".to_string());
+                    NO_HANDLE
+                }
             }
         })
     }

@@ -171,7 +171,7 @@ pub(crate) fn emit_body(
     module: &mut Module<'_>,
     expr: &GExpr,
 ) -> (u32, u32, u32) {
-    let mut emit = Emit::new(program, module);
+    let mut emit = Emit::new(program, module, crate::liveness::analyze(expr));
     emit.expr(expr, 0);
     let (function, deepest, deepest_path) = emit.finish();
     let body = program.declare(Signature::new(&[I32, I32, I32], &[I32]));

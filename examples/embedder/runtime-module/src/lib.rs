@@ -130,6 +130,8 @@ mod module {
                 match entered {
                     GroupEnter::Run => "started",
                     GroupEnter::Skip(_) => "replayed",
+                    GroupEnter::Skipped => "skipped",
+                    GroupEnter::Abort(_) => "aborted",
                 },
             );
             entered

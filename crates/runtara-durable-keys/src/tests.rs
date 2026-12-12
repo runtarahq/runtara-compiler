@@ -195,10 +195,10 @@ fn numbered_ids_stay_within_the_length() {
 /// A group as a plain tuple: its step ID, parent and path owners.
 type Entry = (&'static str, Option<u32>, Vec<Option<u32>>);
 
-/// Tables as plain lists: the groups, and each site's group.
+/// Tables as plain lists: the groups, and each site's group and per-group ordinal.
 struct Fixed {
     groups: Vec<Entry>,
-    sites: Vec<Option<u32>>,
+    sites: Vec<(Option<u32>, u32)>,
 }
 
 impl Tables for Fixed {
@@ -212,8 +212,10 @@ impl Tables for Fixed {
             })
     }
 
-    fn site_group(&self, site: u32) -> Option<Option<u32>> {
-        self.sites.get(site as usize).copied()
+    fn site(&self, site: u32) -> Option<Site> {
+        self.sites
+            .get(site as usize)
+            .map(|&(group, ordinal)| Site { group, ordinal })
     }
 }
 
@@ -231,9 +233,15 @@ fn fixed() -> Fixed {
             // 4: a call retried in a loop of its own.
             ("x", None, vec![]),
             // 5: a call inside a loop step whose body holds a parallel form.
-            ("c", Some(0), vec![Some(0), Some(0)]),
+            ("c", Some(0), vec![Some(0), None]),
         ],
-        sites: vec![Some(2), None, Some(4), Some(3), None],
+        sites: vec![
+            (Some(2), 0),
+            (None, 0),
+            (Some(4), 0),
+            (Some(3), 0),
+            (None, 1),
+        ],
     }
 }
 
@@ -258,16 +266,15 @@ fn a_place_is_keyed_by_the_steps_around_it() {
         text(site_key(0, &[3, 0], &tables)),
         "each-order~3.lines~0.charge_e0"
     );
-    assert_eq!(text(site_key(1, &[], &tables)), "_e1");
+    assert_eq!(text(site_key(1, &[], &tables)), "_e0");
+    assert_eq!(text(site_key(4, &[], &tables)), "_e1");
     // A parallel form outside every step counts nothing a key holds.
     assert_eq!(text(group_key(3, &[1], &tables, None)), "a");
-    assert_eq!(text(site_key(3, &[1], &tables)), "a_e3");
+    assert_eq!(text(site_key(3, &[1], &tables)), "a_e0");
     // An entry past the group's own path is its own form's.
-    assert_eq!(text(site_key(2, &[2], &tables)), "x~2_e2");
-    assert_eq!(
-        text(group_key(5, &[3, 1], &tables, None)),
-        "each-order~3~1.c"
-    );
+    assert_eq!(text(site_key(2, &[2], &tables)), "x~2_e0");
+    // A parallel form inside a loop step also counts nothing a key holds.
+    assert_eq!(text(group_key(5, &[3, 1], &tables, None)), "each-order~3.c");
 
     assert!(matches!(
         group_key(9, &[], &tables, None),

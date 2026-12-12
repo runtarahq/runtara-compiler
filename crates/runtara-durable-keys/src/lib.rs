@@ -452,13 +452,21 @@ pub struct Group<'a> {
     pub path: &'a [Option<u32>],
 }
 
+/// What [`site_key`] needs to know of an effect site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Site {
+    /// The innermost group around the site, or `None` outside every group.
+    pub group: Option<u32>,
+    /// The site's 0-based ordinal within `group` (independent of sites in other groups).
+    pub ordinal: u32,
+}
+
 /// A program's site and group tables, as far as keys go.
 pub trait Tables {
     /// The group with this id.
     fn group(&self, id: u32) -> Option<Group<'_>>;
-    /// The innermost group around the site with this id: `Some(None)` for a site outside
-    /// every group, `None` for no such site.
-    fn site_group(&self, site: u32) -> Option<Option<u32>>;
+    /// The site with this id, or `None` for no such site.
+    fn site(&self, site: u32) -> Option<Site>;
 }
 
 /// The frames at a place inside `innermost` (or outside every group), with `path`.
@@ -525,10 +533,13 @@ pub fn group_key(
 
 /// The key of an effect site's outcome at `path`.
 pub fn site_key(site: u32, path: &[u32], tables: &impl Tables) -> Result<Key, KeyError> {
-    let group = tables
-        .site_group(site)
+    let info = tables
+        .site(site)
         .ok_or_else(|| KeyError::Tables(format!("there is no site {site}")))?;
-    Key::new(frames(group, path, tables)?, Some(Record::effect(site)))
+    Key::new(
+        frames(info.group, path, tables)?,
+        Some(Record::effect(info.ordinal)),
+    )
 }
 
 /// A range of keys: every key that starts with the prefix.

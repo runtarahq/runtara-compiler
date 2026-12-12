@@ -10,21 +10,201 @@
 //! - An error is recorded as a value is, so a call that failed is not made again.
 //! - A group's outcome is recorded when its body ends, and its body is skipped after.
 //! - "Not yet" records nothing and suspends the program.
+//! - Every record is wrapped in a versioned v1 envelope carrying its provenance (`meta`),
+//!   and `Durable` fails closed (`Abort`) on corrupt, unversioned, unknown-version, or
+//!   provenance-mismatched records.
 //!
 //! The plug needs two things of its host, [`Store::get`] and [`Store::put`]. An embedder's
 //! own plug may wrap this one: it is an ordinary [`Hook`].
 //!
 //! Records are kept under durability keys (`runtara_durable_keys`), built from the place
 //! and the program's tables: a group's under its step's frame path, `each-order~3.charge`,
-//! and an effect site's under the frame path where it is, with its site, `charge_e7`.
+//! and an effect site's under the frame path where it is, with its per-group ordinal,
+//! `each-order~3.charge_e0`.
 
 use std::collections::HashSet;
+use std::fmt;
 
 use runtara_durable_keys as keys;
 use runtara_lisp_rt::hook::{
     After, Before, GroupEnter, GroupOutcome, Hook, Outcome, Place, Settled,
 };
 use runtara_lisp_rt::tables::{self, Tables};
+
+/// Current binary envelope version for durable records.
+///
+/// Layout:
+/// `[version: u8 = 0x01] [kind: u8 = b'v'|b'e'|b's'] [meta_len: u16 LE] [meta: UTF-8] [payload]`
+pub const RECORD_VERSION: u8 = 1;
+
+const KIND_VALUE: u8 = b'v';
+const KIND_ERROR: u8 = b'e';
+const KIND_SKIPPED: u8 = b's';
+
+/// The kind of outcome stored in a durable record envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    Value,
+    Error,
+    Skipped,
+}
+
+/// Decoded view over a v1 durable record envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordView<'a> {
+    pub version: u8,
+    pub kind: RecordKind,
+    pub meta: &'a str,
+    pub payload: &'a [u8],
+}
+
+/// Why a stored record could not be decoded as a valid v1 durable record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordError {
+    Empty,
+    UnsupportedVersion(u8),
+    UnknownKind(u8),
+    Truncated,
+    InvalidMetaUtf8,
+}
+
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => write!(f, "durable record is empty"),
+            Self::UnsupportedVersion(v) => {
+                write!(
+                    f,
+                    "unsupported durable record version {v} (expected {RECORD_VERSION})"
+                )
+            }
+            Self::UnknownKind(k) => write!(f, "unknown durable record kind byte 0x{k:02x}"),
+            Self::Truncated => write!(f, "durable record header is truncated"),
+            Self::InvalidMetaUtf8 => write!(f, "durable record provenance metadata is not UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+/// Canonical provenance string for a group record.
+///
+/// Uses `"{kind}:{effect}"` when `effect` is present and differs from `kind`, or `"{kind}"`
+/// otherwise (composite steps like `"Loop"`/`"Each"`, or steps whose `kind` already equals
+/// their effect name).
+pub fn group_meta(kind: &str, effect: Option<&str>) -> String {
+    match effect {
+        Some(effect) if effect != kind => format!("{kind}:{effect}"),
+        _ => kind.to_string(),
+    }
+}
+
+fn encode_record(kind: u8, meta: &str, payload: &[u8]) -> Vec<u8> {
+    let meta_bytes = meta.as_bytes();
+    let meta_len = u16::try_from(meta_bytes.len()).expect("provenance metadata fits in u16");
+    let mut record = Vec::with_capacity(4 + meta_bytes.len() + payload.len());
+    record.push(RECORD_VERSION);
+    record.push(kind);
+    record.extend_from_slice(&meta_len.to_le_bytes());
+    record.extend_from_slice(meta_bytes);
+    record.extend_from_slice(payload);
+    record
+}
+
+/// Encode a v1 value record carrying `meta` provenance.
+pub fn encode_value(meta: &str, payload: &[u8]) -> Vec<u8> {
+    encode_record(KIND_VALUE, meta, payload)
+}
+
+/// Encode a v1 error record carrying `meta` provenance.
+pub fn encode_error(meta: &str, payload: &[u8]) -> Vec<u8> {
+    encode_record(KIND_ERROR, meta, payload)
+}
+
+/// Encode a v1 skipped sentinel record carrying `meta` provenance.
+pub fn encode_skipped(meta: &str) -> Vec<u8> {
+    encode_record(KIND_SKIPPED, meta, &[])
+}
+
+/// Decode a v1 durable record envelope. Fails closed on empty, legacy/unversioned,
+/// unknown-version, truncated, or invalid records.
+pub fn decode_record(bytes: &[u8]) -> Result<RecordView<'_>, RecordError> {
+    let Some((&version, rest)) = bytes.split_first() else {
+        return Err(RecordError::Empty);
+    };
+    if version != RECORD_VERSION {
+        return Err(RecordError::UnsupportedVersion(version));
+    }
+    if rest.len() < 3 {
+        return Err(RecordError::Truncated);
+    }
+    let kind = match rest[0] {
+        KIND_VALUE => RecordKind::Value,
+        KIND_ERROR => RecordKind::Error,
+        KIND_SKIPPED => RecordKind::Skipped,
+        other => return Err(RecordError::UnknownKind(other)),
+    };
+    let meta_len = u16::from_le_bytes([rest[1], rest[2]]) as usize;
+    let body = &rest[3..];
+    if body.len() < meta_len {
+        return Err(RecordError::Truncated);
+    }
+    let meta = std::str::from_utf8(&body[..meta_len]).map_err(|_| RecordError::InvalidMetaUtf8)?;
+    let payload = &body[meta_len..];
+    Ok(RecordView {
+        version,
+        kind,
+        meta,
+        payload,
+    })
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn format_abort(key: &[u8], err: &RecordError) -> Vec<u8> {
+    let key_text = String::from_utf8_lossy(key);
+    let message = format!("incompatible durable record at `{key_text}`: {err}");
+    let mut json = String::from("{\"code\":\"RECORD_FORMAT_INCOMPATIBLE\",\"message\":");
+    push_json_str(&mut json, &message);
+    json.push_str(",\"key\":");
+    push_json_str(&mut json, &key_text);
+    json.push('}');
+    json.into_bytes()
+}
+
+fn provenance_abort(key: &[u8], expected: &str, found: &str) -> Vec<u8> {
+    let key_text = String::from_utf8_lossy(key);
+    let message = format!(
+        "durable record provenance mismatch at `{key_text}`: expected `{expected}`, found `{found}`"
+    );
+    let mut json = String::from("{\"code\":\"RECORD_PROVENANCE_MISMATCH\",\"message\":");
+    push_json_str(&mut json, &message);
+    json.push_str(",\"key\":");
+    push_json_str(&mut json, &key_text);
+    json.push_str(",\"expected\":");
+    push_json_str(&mut json, expected);
+    json.push_str(",\"found\":");
+    push_json_str(&mut json, found);
+    json.push('}');
+    json.into_bytes()
+}
 
 /// Where outcomes are kept: a map from a key to bytes that outlives a run.
 pub trait Store {
@@ -53,8 +233,11 @@ impl keys::Tables for View<'_> {
         })
     }
 
-    fn site_group(&self, site: u32) -> Option<Option<u32>> {
-        self.0.sites.get(site as usize).map(|site| site.group)
+    fn site(&self, site: u32) -> Option<keys::Site> {
+        self.0.sites.get(site as usize).map(|site| keys::Site {
+            group: site.group,
+            ordinal: site.ordinal,
+        })
     }
 }
 
@@ -73,7 +256,7 @@ pub fn group_key(group: Place<'_>) -> Vec<u8> {
 }
 
 /// The key an effect site's outcome is recorded under, in the running program: the frame
-/// path where it is and its site, such as `each-order~3.charge_e7`.
+/// path where it is and its per-group ordinal, such as `each-order~3.charge_e0`.
 ///
 /// # Panics
 ///
@@ -85,23 +268,14 @@ pub fn site_key(site: Place<'_>) -> Vec<u8> {
         .into_bytes()
 }
 
-const VALUE: u8 = b'v';
-const ERROR: u8 = b'e';
-
-fn record(tag: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut record = Vec::with_capacity(bytes.len() + 1);
-    record.push(tag);
-    record.extend_from_slice(bytes);
-    record
+fn site_meta(site_id: u32) -> String {
+    tables::site(site_id).map(|s| s.effect).unwrap_or_default()
 }
 
-/// A record's tag and bytes. A record that is empty or has another tag is not one of ours
-/// and counts as absent.
-fn read(record: &[u8]) -> Option<(u8, &[u8])> {
-    match record.split_first() {
-        Some((tag @ (&VALUE | &ERROR), bytes)) => Some((*tag, bytes)),
-        _ => None,
-    }
+fn group_expected_meta(group_id: u32) -> String {
+    tables::group(group_id)
+        .map(|g| group_meta(&g.kind, g.effect.as_deref()))
+        .unwrap_or_default()
 }
 
 impl<S: Store> Durable<S> {
@@ -122,17 +296,28 @@ impl<S: Store> Hook for Durable<S> {
     fn before_effect(&mut self, site: Place<'_>, _expiry: Option<i64>, _: &[u8]) -> Before {
         let place_key = (site.id, site.path.to_vec());
         self.replayed.remove(&place_key);
-        let stored = self.store.get(&site_key(site));
-        match stored.as_deref().and_then(read) {
-            Some((tag, bytes)) => {
+        let key = site_key(site);
+        let Some(stored) = self.store.get(&key) else {
+            return Before::Run;
+        };
+        let view = match decode_record(&stored) {
+            Ok(view) => view,
+            Err(err) => return Before::Abort(format_abort(&key, &err)),
+        };
+        let expected = site_meta(site.id);
+        if view.meta != expected {
+            return Before::Abort(provenance_abort(&key, &expected, view.meta));
+        }
+        match view.kind {
+            RecordKind::Value => {
                 self.replayed.insert(place_key);
-                Before::Use(if tag == VALUE {
-                    Outcome::Value(bytes.to_vec())
-                } else {
-                    Outcome::Error(bytes.to_vec())
-                })
+                Before::Use(Outcome::Value(view.payload.to_vec()))
             }
-            None => Before::Run,
+            RecordKind::Error => {
+                self.replayed.insert(place_key);
+                Before::Use(Outcome::Error(view.payload.to_vec()))
+            }
+            RecordKind::Skipped => Before::Skipped,
         }
     }
 
@@ -141,9 +326,10 @@ impl<S: Store> Hook for Durable<S> {
         match settled {
             Settled::Outcome(outcome) => {
                 if !replayed {
+                    let meta = site_meta(site.id);
                     let record = match outcome {
-                        Outcome::Value(bytes) => record(VALUE, bytes),
-                        Outcome::Error(bytes) => record(ERROR, bytes),
+                        Outcome::Value(bytes) => encode_value(&meta, bytes),
+                        Outcome::Error(bytes) => encode_error(&meta, bytes),
                     };
                     self.store.put(&site_key(site), &record);
                 }
@@ -154,18 +340,30 @@ impl<S: Store> Hook for Durable<S> {
     }
 
     fn group_enter(&mut self, group: Place<'_>) -> GroupEnter {
-        let stored = self.store.get(&group_key(group));
-        match stored.as_deref().and_then(read) {
-            Some((VALUE, bytes)) => GroupEnter::Skip(GroupOutcome::Value(bytes.to_vec())),
-            Some((_, bytes)) => GroupEnter::Skip(GroupOutcome::Error(bytes.to_vec())),
-            None => GroupEnter::Run,
+        let key = group_key(group);
+        let Some(stored) = self.store.get(&key) else {
+            return GroupEnter::Run;
+        };
+        let view = match decode_record(&stored) {
+            Ok(view) => view,
+            Err(err) => return GroupEnter::Abort(format_abort(&key, &err)),
+        };
+        let expected = group_expected_meta(group.id);
+        if view.meta != expected {
+            return GroupEnter::Abort(provenance_abort(&key, &expected, view.meta));
+        }
+        match view.kind {
+            RecordKind::Value => GroupEnter::Skip(GroupOutcome::Value(view.payload.to_vec())),
+            RecordKind::Error => GroupEnter::Skip(GroupOutcome::Error(view.payload.to_vec())),
+            RecordKind::Skipped => GroupEnter::Skipped,
         }
     }
 
     fn group_exit(&mut self, group: Place<'_>, outcome: &GroupOutcome) {
+        let meta = group_expected_meta(group.id);
         let record = match outcome {
-            GroupOutcome::Value(bytes) => record(VALUE, bytes),
-            GroupOutcome::Error(bytes) => record(ERROR, bytes),
+            GroupOutcome::Value(bytes) => encode_value(&meta, bytes),
+            GroupOutcome::Error(bytes) => encode_error(&meta, bytes),
         };
         self.store.put(&group_key(group), &record);
     }
@@ -206,22 +404,31 @@ mod tests {
         let group = |step_id: &str, parent, path: Vec<Option<u32>>| tables::Group {
             step_id: step_id.to_string(),
             kind: "Call".to_string(),
+            effect: Some("store/get-order".to_string()),
             name: None,
             path,
             parent,
             named: true,
             continuation_of: None,
+            result_used: true,
+            caught: false,
         };
-        let site = |group| tables::Site {
+        let site = |group, ordinal| tables::Site {
             effect: "store/get-order".to_string(),
             group,
+            ordinal,
             required: Vec::new(),
         };
         tables::set(Tables {
-            sites: vec![site(None), site(None), site(None), site(Some(1))],
+            sites: vec![
+                site(None, 0),
+                site(None, 1),
+                site(None, 2),
+                site(Some(1), 0),
+            ],
             groups: vec![
                 group("each-order", None, vec![]),
-                group("charge", Some(0), vec![Some(0), Some(0)]),
+                group("charge", Some(0), vec![Some(0), None]),
                 group("save", None, vec![]),
                 group("notify", None, vec![]),
             ],
@@ -233,13 +440,13 @@ mod tests {
     #[test]
     fn a_key_names_the_steps_around_the_place_and_their_passes() {
         let _ = plug();
-        assert_eq!(site_key(SITE), b"each-order~0~2.charge_e3");
+        assert_eq!(site_key(SITE), b"each-order~0.charge_e0");
         assert_eq!(
             group_key(Place {
                 id: 1,
                 path: &[4, 1]
             }),
-            b"each-order~4~1.charge"
+            b"each-order~4.charge"
         );
         assert_eq!(group_key(Place { id: 0, path: &[] }), b"each-order");
         assert_eq!(site_key(Place { id: 2, path: &[] }), b"_e2");
@@ -314,11 +521,59 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_is_not_the_plug_s_counts_as_absent() {
+    fn skipped_records_and_codec_round_trip() {
         let mut plug = plug();
-        plug.store().put(b"each-order~0~2.charge_e3", b"");
-        assert_eq!(plug.before_effect(SITE, None, b"{}"), Before::Run);
-        plug.store().put(b"each-order~0~2.charge_e3", b"?x");
-        assert_eq!(plug.before_effect(SITE, None, b"{}"), Before::Run);
+        let group = Place { id: 2, path: &[] };
+        let meta = group_meta("Call", Some("store/get-order"));
+        let bytes = encode_skipped(&meta);
+        let view = decode_record(&bytes).unwrap();
+        assert_eq!(view.version, RECORD_VERSION);
+        assert_eq!(view.kind, RecordKind::Skipped);
+        assert_eq!(view.meta, meta);
+        assert!(view.payload.is_empty());
+
+        plug.store().put(b"save", &bytes);
+        assert_eq!(plug.group_enter(group), GroupEnter::Skipped);
+
+        plug.store().put(
+            b"each-order~0.charge_e0",
+            &encode_skipped("store/get-order"),
+        );
+        assert_eq!(plug.before_effect(SITE, None, b"{}"), Before::Skipped);
+    }
+
+    #[test]
+    fn incompatible_or_mismatched_records_abort_fail_closed() {
+        let mut plug = plug();
+        // Empty, legacy v0, and corrupt records all fail closed.
+        for bad in [&b""[..], &b"v1"[..], &b"?x"[..], &[2, b'v', 0, 0][..]] {
+            plug.store().put(b"each-order~0.charge_e0", bad);
+            let Before::Abort(payload) = plug.before_effect(SITE, None, b"{}") else {
+                panic!("expected abort for {bad:?}");
+            };
+            let text = String::from_utf8(payload).unwrap();
+            assert!(text.contains("RECORD_FORMAT_INCOMPATIBLE"), "{text}");
+        }
+        // Provenance mismatch on a site or group also fails closed.
+        plug.store().put(
+            b"each-order~0.charge_e0",
+            &encode_value("billing/charge-full", b"1"),
+        );
+        let Before::Abort(payload) = plug.before_effect(SITE, None, b"{}") else {
+            panic!("expected provenance mismatch abort");
+        };
+        let text = String::from_utf8(payload).unwrap();
+        assert!(text.contains("RECORD_PROVENANCE_MISMATCH"), "{text}");
+
+        let group = Place { id: 2, path: &[] };
+        plug.store().put(
+            b"save",
+            &encode_value(&group_meta("Call", Some("billing/charge-full")), b"1"),
+        );
+        let GroupEnter::Abort(payload) = plug.group_enter(group) else {
+            panic!("expected group provenance mismatch abort");
+        };
+        let text = String::from_utf8(payload).unwrap();
+        assert!(text.contains("RECORD_PROVENANCE_MISMATCH"), "{text}");
     }
 }

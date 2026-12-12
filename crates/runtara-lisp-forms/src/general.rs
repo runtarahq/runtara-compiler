@@ -32,6 +32,9 @@ pub struct Step {
     pub id: String,
     /// What kind of step it is, for a plug's events.
     pub kind: String,
+    /// The primary effect this step calls (`namespace/member`), when the step is a call of an
+    /// effect. `None` for composite control-flow steps (`Loop`, `Each`).
+    pub effect: Option<String>,
     pub name: Option<String>,
     /// Whether the id was made from a name (the step's `:id`, or the name it is bound to),
     /// not numbered after the step's kind.

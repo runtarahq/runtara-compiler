@@ -232,6 +232,7 @@ pub enum Ended {
     Value(Value),
     Error(Value),
     Suspended(Value),
+    Aborted(Value),
 }
 
 fn memory_of(caller: &mut Caller<'_, Host>) -> wasmtime::Memory {
@@ -449,6 +450,7 @@ pub fn run(
         1 => Ended::Value(value),
         0 => Ended::Error(value),
         2 => Ended::Suspended(value),
+        3 => Ended::Aborted(value),
         other => panic!("`run` gave the status {other}"),
     };
     (ended, store.into_data())

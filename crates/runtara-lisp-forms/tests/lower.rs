@@ -246,7 +246,7 @@ fn a_step_is_never_named_as_a_construct_that_is_no_step() {
     for (body, expected) in [
         (
             "(try (fn [] (wf/delay 1)) (fn [e] (wf/delay 2)))",
-            vec!["try e", "Delay call-2", "Delay call-3"],
+            vec!["try e", "Delay call-1", "Delay call-2"],
         ),
         (
             "(let [kept (try (fn [] (wf/delay 1)) (fn [e] (wf/delay 2)))] kept)",
@@ -254,7 +254,7 @@ fn a_step_is_never_named_as_a_construct_that_is_no_step() {
         ),
         (
             "(if (:a data) (try (fn [] (wf/delay 1)) (fn [e] (wf/delay 2))) (wf/delay 3))",
-            vec!["try e", "Delay call-3", "Delay call-4", "Delay call-5"],
+            vec!["try e", "Delay call-1", "Delay call-2", "Delay call-3"],
         ),
     ] {
         let lowered = lower(&workflow(body)).unwrap_or_else(|e| panic!("{body}: {e}"));
@@ -287,7 +287,7 @@ fn try_is_a_group_with_a_handler_and_fail_is_an_operator() {
     .unwrap();
     assert_eq!(
         outline(&lowered),
-        ["try e", "store/get-order call-2", "store/get-order"]
+        ["try e", "store/get-order call-1", "store/get-order"]
     );
     let mut fails = 0;
     lowered.walk(&mut |e| {

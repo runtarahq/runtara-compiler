@@ -576,11 +576,12 @@ impl<'a> Validator<'a> {
             );
         }
 
-        // A step's id is its `:id` or the name it is bound to. Two steps at one position may
-        // not share one.
+        // A step's id is its `:id` or the normalized name it is bound to. Two steps at one
+        // position may not share one.
         if expr.node.is_effect_step()
-            && let Some(id) = expr.node.explicit_id().or(binding_name)
-            && let Some(prev_span) = checkpoint_ids.insert(id.to_string(), expr.span)
+            && let Some(raw_id) = expr.node.explicit_id().or(binding_name)
+            && let Some(id) = runtara_durable_keys::normalize_step_id(raw_id)
+            && let Some(prev_span) = checkpoint_ids.insert(id.clone(), expr.span)
         {
             self.diagnostics.push(
                 Diagnostic::error(

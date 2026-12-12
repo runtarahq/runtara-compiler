@@ -462,6 +462,7 @@ impl Lower<'_> {
             step: Some(Step {
                 id,
                 kind: kind.to_string(),
+                effect: None,
                 name: name.clone(),
                 named,
             }),
@@ -510,6 +511,7 @@ impl Lower<'_> {
                 kind: declared
                     .and_then(|d| d.kind.clone())
                     .unwrap_or_else(|| effect.to_string()),
+                effect: Some(effect.to_string()),
                 name: call.name.clone(),
                 named,
             },

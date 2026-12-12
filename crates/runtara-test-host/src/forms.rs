@@ -131,6 +131,7 @@ impl TestForms<'_> {
                 step: Some(Step {
                     id: attempt_id(&call.step.id),
                     kind: call.step.kind.clone(),
+                    effect: call.step.effect.clone(),
                     name: None,
                     named: false,
                 }),

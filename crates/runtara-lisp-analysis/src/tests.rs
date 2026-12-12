@@ -1962,3 +1962,74 @@ fn pure_wrappers_around_effects_validate_in_effect_positions_and_fail_in_pure_po
             .any(|d| d.code == "L030")
     );
 }
+
+#[test]
+fn e152_rejects_duplicate_step_ids_after_normalization() {
+    let src = r#"(ns orders.dup-step-id
+  (:require [store :as store]))
+(defn run [data]
+  (let [a (store/get-order {:id 1} {:id "order_total"})
+        b (store/get-order {:id 2} {:id "order-total"})]
+    [a b]))"#;
+    let wf = parse_workflow(src).expect("parses");
+    let diags = validate_workflow(&wf, None);
+    assert!(
+        diags.iter().any(|d| d.code == "E152"),
+        "expected E152 for normalized duplicate step ids, got: {diags:?}"
+    );
+}
+
+#[test]
+fn dataflow_records_tail_position_and_inline_effect_step_edges() {
+    // 1. Tail-position effect step inside `if` branch and `let` body feeds the parent/output.
+    let tail_src = r#"(ns orders.tail-flow
+  (:require [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [order (store/get-order {:id (:id data)})]
+    (mail/send {:to (:email order)} {:id "notify"})))"#;
+    let tail_wf = parse_workflow(tail_src).expect("parses");
+    let tail_df = analyze_dataflow(&tail_wf);
+    assert!(
+        tail_df
+            .edges
+            .iter()
+            .any(|e| e.from_node_id == "order" && e.to_node_id == "notify"),
+        "expected order -> notify edge: {:?}",
+        tail_df.edges
+    );
+    assert!(
+        tail_df
+            .edges
+            .iter()
+            .any(|e| e.from_node_id == "notify" && e.to_node_id == "finish"),
+        "expected notify -> finish tail edge: {:?}",
+        tail_df.edges
+    );
+
+    // 2. Inline effect step inside a returned map literal feeds `output`.
+    let inline_src = r#"(ns orders.inline-flow
+  (:require [store :as store]
+            [mail :as mail]))
+(defn run [data]
+  (let [order (store/get-order {:id (:id data)})]
+    {:sent (mail/send {:to (:email order)} {:id "send-inline"})}))"#;
+    let inline_wf = parse_workflow(inline_src).expect("parses");
+    let inline_df = analyze_dataflow(&inline_wf);
+    assert!(
+        inline_df
+            .edges
+            .iter()
+            .any(|e| e.from_node_id == "order" && e.to_node_id == "send-inline"),
+        "expected order -> send-inline edge: {:?}",
+        inline_df.edges
+    );
+    assert!(
+        inline_df
+            .edges
+            .iter()
+            .any(|e| e.from_node_id == "send-inline" && e.to_node_id == "finish"),
+        "expected send-inline -> finish edge: {:?}",
+        inline_df.edges
+    );
+}
