@@ -112,35 +112,34 @@ linked module embeds the component's type itself, after linking.
 ## Pruning
 
 A runtime function is kept if the program can reach it: from the exports the
-program asked for, those it asked to keep and the start function, following
-every `call` and `ref.func`.
+program asked for, those it asked to keep, the start function, and any function
+referenced in global initializers, following every `call`, `return_call`, and
+`ref.func`.
 
-A call through the table (`call_indirect`) is the limit. Which function it
-reaches is a number computed at run time, and nothing in the module says
-which numbers a function can produce. So the rule is: once any kept function
-calls through the table, every function the table holds is kept, with all it
-reaches.
+A call through the table (`call_indirect` or `return_call_indirect`) is pruned
+by structural signature: only table entries whose function signature matches a
+reached `call_indirect` type are retained, together with what they reach. A
+table entry for a function that was left out is replaced in the element segment
+by a single trap stub (`unreachable`) so the table's layout stays unchanged.
+Unused function types are compacted and deduplicated in the Type section.
 
-- The plain runtime module has 2,774 functions; 338 are in its table.
-- A program of one operator keeps 1,428: the table's functions and what they
-  reach are just over half the module.
-- A table entry for a function that was left out would hold a function that
-  traps. With this runtime the case does not arise, since the table is
-  always reached.
+- The full plain runtime module (`time` feature enabled) has 2,753 functions;
+  342 are in its table.
+- A program of one operator keeps 1,273 functions (206 KB of runtime code).
+- Building `runtara-rt-plain` or `runtara-rt-durable` with
+  `--no-default-features` omits `runtara.time` and its bundled time-zone
+  database (cutting the unpruned plain runtime from 979 KB to ~445 KB);
+  `workflow::compile_selecting` picks the core runtime automatically for
+  workflows that call no `runtara.time` operator.
 
-The data cannot be pruned at all: nothing says which function reads which
-bytes. It is 379 KB of the module's 965 KB, not broken down here; the
-time-zone data is in it.
+The static data inside a chosen runtime module cannot be pruned per function:
+nothing says which function reads which bytes.
 
 One change to the runtime came out of this. Its exports previously passed each
 operator's function to a shared helper as a pointer, which put all 105
 operators in the table and forced pruning to keep nearly the entire module.
 The helper is now generic and inlined, so each export calls its operator
 directly.
-
-What would shrink the kept set further is fewer functions in the table:
-less `dyn` and fewer function pointers in the runtime and its dependencies.
-That was not tried.
 
 ## Where constants live
 
@@ -154,10 +153,11 @@ need and places them at the old end: address 1,441,792 for this runtime.
 
 - The address is known before the compiler emits
   (`Runtime::constants_base`), so emitted code holds plain addresses.
-- The constants are one active data segment: no code runs to set them up.
-- `Program::constant(bytes)` gives the address of bytes the program reads,
-  such as a literal's text. `Program::scratch(len)` gives zeroed memory the
-  program writes, such as the handles of a call's arguments.
+- `Program::constant(bytes)` deduplicates identical byte slices and coalesces
+  adjacent constants into active data segments: no code runs to set them up.
+- `Program::scratch(len)` reserves 8-byte-aligned address space without writing
+  zero bytes to the data section, relying on wasm linear memory being
+  zero-initialized.
 - One scratch area for arguments is enough for straight-line code: the
   arguments are evaluated into locals first and written just before the
   call, and the runtime does not call back into emitted code.
@@ -285,18 +285,18 @@ What a call spends its time on was not broken down.
   `Program`, and `link`: `runtara_compiler::pure::compile` for pure
   expressions (`crates/runtara-compiler/examples/pure_measure.rs` measures
   it) and `runtara_compiler::workflow::compile` (with `compile_with`,
-  `compile_keeping`, `compile_kernel`, `compile_kernel_keeping`, and
-  `compile_kernel_carrying`) for workflows.
+  `compile_keeping`, `compile_with_runtime`, `compile_selecting`,
+  `compile_kernel`, `compile_kernel_keeping`, `compile_kernel_selecting`,
+  `compile_kernel_carrying`, and `compile_kernel_carrying_with_runtime`) for
+  workflows.
 - Runtime modules with plugs are linked in the test suite and examples:
   `runtara-rt-durable` (with its two `durable.get` and `durable.put`
   imports) and custom embedder runtime modules (`examples/embedder`).
 - Custom sections (including the `name` section) are dropped during linking,
   so a trap in the runtime has no wasm function names to show; keeping a
   name section would require renumbering it.
-- Static data segments (379 KB in `runtara-rt-plain`, including time-zone
-  data) are not pruned or broken down by what they belong to.
-- Reducing the number of functions placed in the runtime's table (e.g.
-  from `dyn` dispatch and function pointers in the runtime and its
-  dependencies) has not been pursued further.
+- Static data segments within a single runtime module are not pruned per
+  function; omitting `runtara.time` is handled at build time via the optional
+  `time` feature (`--no-default-features`).
 - Baseline measurements are from one machine (`Apple M3 Max`, macOS
   `27.2.1`).

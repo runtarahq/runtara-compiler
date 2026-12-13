@@ -304,7 +304,8 @@ pub fn compile_kernel_selecting(
     time_runtime: &[u8],
     keep: &[&str],
 ) -> Result<Compiled, CompileError> {
-    let runtime = if uses_time(body) {
+    let optimized = crate::opt::optimize(body);
+    let runtime = if uses_time(&optimized) {
         time_runtime
     } else {
         core_runtime
@@ -335,6 +336,22 @@ pub fn compile_kernel_keeping(
     compile_kernel_carrying(body, source, effects, runtime, keep, None)
 }
 
+/// Compile a workflow against the declared effects, linked with an already-parsed [`Runtime`].
+///
+/// Use this when compiling many workflows against the same runtime module to avoid re-parsing
+/// the runtime bytes on each call.
+pub fn compile_with_runtime(
+    source: &str,
+    effects: &EffectDeclarations,
+    forms: &dyn Forms,
+    runtime: &Runtime<'_>,
+    keep: &[&str],
+) -> Result<Compiled, CompileError> {
+    let workflow = parse_workflow(source).map_err(|d| CompileError::Parse(Box::new(d)))?;
+    let body = lower_workflow_with(&workflow, effects, forms).map_err(CompileError::Lower)?;
+    compile_kernel_carrying_with_runtime(&body, source, effects, runtime, keep, None)
+}
+
 /// [`compile_kernel_keeping`], with a text the module carries to its runtime module: a
 /// setting of the embedder's that is fixed when a workflow is compiled, where the runtime
 /// module is built once for every workflow. The compiler does not read it. The runtime
@@ -348,18 +365,31 @@ pub fn compile_kernel_carrying(
     keep: &[&str],
     carried: Option<&str>,
 ) -> Result<Compiled, CompileError> {
-    check_parallel_step_ids(body)?;
     let rt = Runtime::parse(runtime)?;
+    compile_kernel_carrying_with_runtime(body, source, effects, &rt, keep, carried)
+}
+
+/// [`compile_kernel_carrying`], taking an already-parsed [`Runtime`].
+pub fn compile_kernel_carrying_with_runtime(
+    body: &GExpr,
+    source: &str,
+    effects: &EffectDeclarations,
+    rt: &Runtime<'_>,
+    keep: &[&str],
+    carried: Option<&str>,
+) -> Result<Compiled, CompileError> {
+    check_parallel_step_ids(body)?;
+    let optimized = crate::opt::optimize(body);
     let has_plug = rt.exports_function("rt_plug_install");
 
-    let mut program = Program::new(&rt);
+    let mut program = Program::new(rt);
     for name in keep {
         program.keep(name);
     }
     emit_alloc(&mut program);
     let record = program.scratch(12);
     let mut module = Module::new(&mut program, Some(effects), has_plug);
-    let (function, stack, path) = emit_body(&mut program, &mut module, body);
+    let (function, stack, path) = emit_body(&mut program, &mut module, &optimized);
     if !module.undeclared.is_empty() {
         let mut names = std::mem::take(&mut module.undeclared);
         names.sort();
@@ -379,17 +409,25 @@ pub fn compile_kernel_carrying(
         return Err(CompileError::StepId(group.step_id.clone()));
     }
     module.tables.carried = carried.map(str::to_string);
-    let tables = module.tables.to_json().to_string();
-    let tables_at = program.constant(tables.as_bytes());
+    let tables = if module.tables.sites.is_empty()
+        && module.tables.groups.is_empty()
+        && module.tables.carried.is_none()
+    {
+        None
+    } else {
+        let tables_json = module.tables.to_json().to_string();
+        let tables_at = program.constant(tables_json.as_bytes());
+        Some((tables_at, tables_json.len() as u32))
+    };
     emit_run(
         &mut program,
         has_plug,
-        (tables_at, tables.len() as u32),
+        tables,
         function,
         (stack, path),
         record,
     );
-    let linked = link(&rt, &program, true)?;
+    let linked = link(rt, &program, true)?;
 
     let mut imports: Vec<Import> = rt
         .imports()
@@ -415,7 +453,7 @@ pub fn compile_kernel_carrying(
             imports,
             has_plug,
             carried: module.tables.carried,
-            fingerprint: fingerprint(source, effects, runtime, keep, carried),
+            fingerprint: fingerprint(source, effects, rt.bytes, keep, carried),
         },
     })
 }
@@ -425,13 +463,13 @@ pub fn compile_kernel_carrying(
 fn emit_run(
     program: &mut Program,
     has_plug: bool,
-    tables: (u32, u32),
+    tables: Option<(u32, u32)>,
     body: u32,
     (stack, path): (u32, u32),
     record: u32,
 ) {
     let install = has_plug.then(|| program.runtime("rt_plug_install"));
-    let set_tables = program.runtime("rt_tables");
+    let set_tables = tables.map(|_| program.runtime("rt_tables"));
     let decode = program.runtime("rt_json_decode");
     let encode = program.runtime("rt_json_encode");
     let status = program.runtime("rt_failure_status");
@@ -446,11 +484,13 @@ fn emit_run(
     if let Some(install) = install {
         f.instruction(&I::Call(install));
     }
-    f.instruction(&I::I32Const(tables.0 as i32));
-    f.instruction(&I::I32Const(tables.1 as i32));
-    f.instruction(&I::Call(set_tables));
-    f.instruction(&I::I32Eqz);
-    f.instruction(&I::BrIf(0));
+    if let (Some((ptr, len)), Some(set_tables)) = (tables, set_tables) {
+        f.instruction(&I::I32Const(ptr as i32));
+        f.instruction(&I::I32Const(len as i32));
+        f.instruction(&I::Call(set_tables));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::BrIf(0));
+    }
     f.instruction(&I::LocalGet(0));
     f.instruction(&I::LocalGet(1));
     f.instruction(&I::Call(decode));

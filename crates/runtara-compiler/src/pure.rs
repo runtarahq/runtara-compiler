@@ -85,7 +85,8 @@ pub fn compile(
             return Err(CompileError::Name((*name).to_string()));
         }
         names.push(name);
-        emit_expression(&mut program, &mut module, name, &GExpr::from(*expr), record);
+        let optimized = crate::opt::optimize(&GExpr::from(*expr));
+        emit_expression(&mut program, &mut module, name, &optimized, record);
     }
     Ok(link(runtime, &program, true)?)
 }

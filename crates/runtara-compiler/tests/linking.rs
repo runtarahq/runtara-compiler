@@ -349,6 +349,171 @@ fn core_runtime_without_time_shrinks_non_time_workflows_and_selects_automaticall
 }
 
 #[test]
+fn type_directed_call_indirect_pruning_drops_unmatched_table_entries_and_compacts_types() {
+    use wasm_encoder::{
+        CodeSection, ConstExpr, ElementSection, Elements, ExportKind, ExportSection, Function,
+        FunctionSection, Instruction as I, MemorySection, MemoryType, Module as WasmModule,
+        RefType, TableSection, TableType, TypeSection, ValType,
+    };
+
+    // Build a minimal runtime module with two table entries of distinct signatures:
+    // - func 0 (`f_i32`): (i32) -> i32  (type 0)
+    // - func 1 (`f_i64`): (i64) -> i64  (type 1)
+    // - func 2 (`caller`): (i32) -> i32 (type 0), calls table[0] via `call_indirect (type 0)`.
+    let mut rt_mod = WasmModule::new();
+    let mut types = TypeSection::new();
+    types.ty().function([ValType::I32], [ValType::I32]); // type 0
+    types.ty().function([ValType::I64], [ValType::I64]); // type 1 (unused by caller)
+    rt_mod.section(&types);
+
+    let mut funcs = FunctionSection::new();
+    funcs.function(0);
+    funcs.function(1);
+    funcs.function(0);
+    rt_mod.section(&funcs);
+
+    let mut tables = TableSection::new();
+    tables.table(TableType {
+        element_type: RefType::FUNCREF,
+        minimum: 2,
+        maximum: None,
+        table64: false,
+        shared: false,
+    });
+    rt_mod.section(&tables);
+
+    let mut mems = MemorySection::new();
+    mems.memory(MemoryType {
+        minimum: 1,
+        maximum: None,
+        memory64: false,
+        shared: false,
+        page_size_log2: None,
+    });
+    rt_mod.section(&mems);
+
+    let mut exports = ExportSection::new();
+    exports.export("memory", ExportKind::Memory, 0);
+    exports.export("caller", ExportKind::Func, 2);
+    rt_mod.section(&exports);
+
+    let mut elems = ElementSection::new();
+    elems.active(
+        None,
+        &ConstExpr::i32_const(0),
+        Elements::Functions(vec![0, 1].into()),
+    );
+    rt_mod.section(&elems);
+
+    let mut code = CodeSection::new();
+    let mut f_i32 = Function::new([]);
+    f_i32.instruction(&I::LocalGet(0));
+    f_i32.instruction(&I::I32Const(1));
+    f_i32.instruction(&I::I32Add);
+    f_i32.instruction(&I::End);
+    code.function(&f_i32);
+
+    let mut f_i64 = Function::new([]);
+    f_i64.instruction(&I::LocalGet(0));
+    f_i64.instruction(&I::I64Const(99));
+    f_i64.instruction(&I::I64Add);
+    f_i64.instruction(&I::End);
+    code.function(&f_i64);
+
+    let mut caller = Function::new([]);
+    caller.instruction(&I::LocalGet(0));
+    caller.instruction(&I::I32Const(0)); // table slot 0 (`f_i32`)
+    caller.instruction(&I::CallIndirect {
+        type_index: 0,
+        table_index: 0,
+    });
+    caller.instruction(&I::End);
+    code.function(&caller);
+    rt_mod.section(&code);
+
+    let rt_bytes = rt_mod.finish();
+    let rt = Runtime::parse(&rt_bytes).expect("hand-crafted runtime parses");
+    let mut program = Program::new(&rt);
+    let call_rt = program.runtime("caller");
+    let entry = program.declare(Signature::new(&[ValType::I32], &[ValType::I32]));
+    let mut body = Function::new([]);
+    body.instruction(&I::LocalGet(0));
+    body.instruction(&I::Call(call_rt));
+    body.instruction(&I::End);
+    program.define(entry, body, Some("run"));
+
+    let linked = link(&rt, &program, true).expect("links");
+    validate(&linked.bytes);
+    // `f_i64` must be pruned: only `f_i32` and `caller` (2 of 3) are kept.
+    assert_eq!(linked.kept_functions, 2);
+
+    // Compacted TypeSection contains only `(i32) -> i32` and `() -> ()` (for the trap stub),
+    // not `(i64) -> i64`.
+    let mut type_count = 0;
+    for payload in wasmparser::Parser::new(0).parse_all(&linked.bytes) {
+        if let wasmparser::Payload::TypeSection(section) = payload.unwrap() {
+            type_count = section.count();
+        }
+    }
+    assert_eq!(type_count, 2);
+
+    // Runs cleanly in wasmtime.
+    let engine = Engine::default();
+    let module = Module::new(&engine, &linked.bytes).unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let run = instance
+        .get_typed_func::<i32, i32>(&mut store, "run")
+        .unwrap();
+    assert_eq!(run.call(&mut store, 41).unwrap(), 42);
+}
+
+#[test]
+fn constants_are_deduplicated_and_scratch_writes_no_data_bytes() {
+    let runtime = Runtime::parse(runtime_bytes()).expect("runtime parses");
+    let mut small = Program::new(&runtime);
+    let a = small.constant(b"shared-key");
+    let b = small.constant(b"shared-key");
+    assert_eq!(a, b, "identical constants must share one address");
+    let small_linked = link(&runtime, &small, true).expect("links");
+
+    let mut with_scratch = Program::new(&runtime);
+    let c = with_scratch.constant(b"shared-key");
+    assert_eq!(c, a);
+    let scratch_addr = with_scratch.scratch(16 * 1024);
+    // Read the first 4 bytes of scratch to prove it is zero-initialized and in bounds.
+    let reader = with_scratch.declare(Signature::new(&[], &[ValType::I32]));
+    let mut f = Function::new([]);
+    f.instruction(&Instruction::I32Const(scratch_addr as i32));
+    f.instruction(&Instruction::I32Load(wasm_encoder::MemArg {
+        offset: 0,
+        align: 2,
+        memory_index: 0,
+    }));
+    f.instruction(&Instruction::End);
+    with_scratch.define(reader, f, Some("read_scratch"));
+    let scratch_linked = link(&runtime, &with_scratch, true).expect("links");
+    validate(&scratch_linked.bytes);
+
+    // 16 KB of scratch must not bloat the wasm binary with zero bytes.
+    assert!(
+        scratch_linked.bytes.len() < small_linked.bytes.len() + 256,
+        "scratch bloated module: {} vs {}",
+        scratch_linked.bytes.len(),
+        small_linked.bytes.len()
+    );
+
+    let engine = Engine::default();
+    let module = Module::new(&engine, &scratch_linked.bytes).unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let read_scratch = instance
+        .get_typed_func::<(), i32>(&mut store, "read_scratch")
+        .unwrap();
+    assert_eq!(read_scratch.call(&mut store, ()).unwrap(), 0);
+}
+
+#[test]
 fn a_file_that_is_not_a_runtime_module_is_refused() {
     assert!(matches!(
         Runtime::parse(b"not wasm"),

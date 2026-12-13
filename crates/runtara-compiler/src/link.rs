@@ -121,14 +121,19 @@ struct RuntimeFunction<'a> {
     body: wasmparser::FunctionBody<'a>,
     /// The functions it calls or takes a reference to.
     callees: Vec<u32>,
-    /// Whether it calls through the table.
-    calls_indirect: bool,
+    /// Type indices of `call_indirect` / `return_call_indirect` instructions in this body.
+    indirect_types: Vec<u32>,
+    /// Type indices used by multi-value `block` / `loop` / `if` instructions in this body.
+    block_types: Vec<u32>,
 }
 
 /// A runtime module taken apart, ready to link programs with.
 pub struct Runtime<'a> {
-    bytes: &'a [u8],
+    pub(crate) bytes: &'a [u8],
     types: Option<wasmparser::TypeSectionReader<'a>>,
+    /// Whether the type section consists exclusively of plain numeric function types (one per
+    /// entry), allowing dead types to be compacted and deduplicated.
+    can_compact_types: bool,
     /// The functions the module imports: the module, the name and the type of each.
     imports: Vec<(&'a str, &'a str, u32)>,
     function_imports: u32,
@@ -140,6 +145,8 @@ pub struct Runtime<'a> {
     tables: Option<wasmparser::TableSectionReader<'a>>,
     memories: Option<wasmparser::MemorySectionReader<'a>>,
     globals: Option<wasmparser::GlobalSectionReader<'a>>,
+    /// Functions referenced in global initializers: always kept as pruning roots.
+    global_refs: Vec<u32>,
     exports: Vec<wasmparser::Export<'a>>,
     start: Option<u32>,
     elements: Option<wasmparser::ElementSectionReader<'a>>,
@@ -162,6 +169,7 @@ impl<'a> Runtime<'a> {
         let mut rt = Runtime {
             bytes,
             types: None,
+            can_compact_types: true,
             imports: Vec::new(),
             function_imports: 0,
             signatures: Vec::new(),
@@ -169,6 +177,7 @@ impl<'a> Runtime<'a> {
             tables: None,
             memories: None,
             globals: None,
+            global_refs: Vec::new(),
             exports: Vec::new(),
             start: None,
             elements: None,
@@ -195,6 +204,8 @@ impl<'a> Runtime<'a> {
                             });
                         }
                     }
+                    rt.can_compact_types = rt.signatures.len() == rt.type_count as usize
+                        && rt.signatures.iter().all(Option::is_some);
                     rt.types = Some(section);
                 }
                 Payload::ImportSection(section) => {
@@ -246,7 +257,7 @@ impl<'a> Runtime<'a> {
                             if let Operator::RefFunc { function_index } =
                                 reader.read().map_err(runtime_error)?
                             {
-                                rt.table_functions.push(function_index);
+                                rt.global_refs.push(function_index);
                             }
                         }
                     }
@@ -277,15 +288,29 @@ impl<'a> Runtime<'a> {
                 }
                 Payload::DataCountSection { count, .. } => rt.data_count = Some(count),
                 Payload::CodeSectionEntry(body) => {
-                    let (mut callees, mut calls_indirect) = (Vec::new(), false);
+                    let mut callees = Vec::new();
+                    let mut indirect_types = Vec::new();
+                    let mut block_types = Vec::new();
                     let mut reader = body.get_operators_reader().map_err(runtime_error)?;
                     while !reader.eof() {
                         match reader.read().map_err(runtime_error)? {
                             Operator::Call { function_index }
                             | Operator::ReturnCall { function_index }
                             | Operator::RefFunc { function_index } => callees.push(function_index),
-                            Operator::CallIndirect { .. } | Operator::ReturnCallIndirect { .. } => {
-                                calls_indirect = true;
+                            Operator::CallIndirect { type_index, .. }
+                            | Operator::ReturnCallIndirect { type_index, .. } => {
+                                indirect_types.push(type_index);
+                            }
+                            Operator::Block {
+                                blockty: wasmparser::BlockType::FuncType(ty),
+                            }
+                            | Operator::Loop {
+                                blockty: wasmparser::BlockType::FuncType(ty),
+                            }
+                            | Operator::If {
+                                blockty: wasmparser::BlockType::FuncType(ty),
+                            } => {
+                                block_types.push(ty);
                             }
                             _ => {}
                         }
@@ -293,7 +318,8 @@ impl<'a> Runtime<'a> {
                     rt.functions.push(RuntimeFunction {
                         body,
                         callees,
-                        calls_indirect,
+                        indirect_types,
+                        block_types,
                     });
                 }
                 Payload::DataSection(section) => rt.data = Some(section),
@@ -443,7 +469,14 @@ pub struct Program {
     imported_twice: Option<(String, Signature, Signature)>,
     functions: Vec<Emitted>,
     constants_base: u32,
-    constants: Vec<u8>,
+    /// Total bytes reserved past `constants_base` (constants + zero-initialized scratch).
+    next_offset: u32,
+    /// Deduplication map for constant byte slices (`bytes -> absolute address`).
+    constant_offsets: HashMap<Vec<u8>, u32>,
+    /// Contiguous constant byte segments (`(offset_from_constants_base, bytes)`). Scratch
+    /// allocations advance `next_offset` without adding zero bytes here, relying on wasm
+    /// linear memory being zero-initialized.
+    segments: Vec<(u32, Vec<u8>)>,
 }
 
 impl Program {
@@ -464,7 +497,9 @@ impl Program {
             imported_twice: None,
             functions: Vec::new(),
             constants_base: runtime.constants_base(),
-            constants: Vec::new(),
+            next_offset: 0,
+            constant_offsets: HashMap::new(),
+            segments: Vec::new(),
         }
     }
 
@@ -565,22 +600,35 @@ impl Program {
         emitted.export = export.map(str::to_string);
     }
 
-    /// Bytes the program reads, such as a literal's text. Gives their address.
+    /// Bytes the program reads, such as a literal's text. Identical byte slices share one
+    /// address. Gives their address.
     pub fn constant(&mut self, bytes: &[u8]) -> u32 {
-        let address = self.constants_base + self.constants.len() as u32;
-        self.constants.extend_from_slice(bytes);
+        if bytes.is_empty() {
+            return self.constants_base;
+        }
+        if let Some(&address) = self.constant_offsets.get(bytes) {
+            return address;
+        }
+        let offset = self.next_offset;
+        let address = self.constants_base + offset;
+        self.next_offset += bytes.len() as u32;
+        if let Some((seg_offset, seg_bytes)) = self.segments.last_mut()
+            && *seg_offset + seg_bytes.len() as u32 == offset
+        {
+            seg_bytes.extend_from_slice(bytes);
+        } else {
+            self.segments.push((offset, bytes.to_vec()));
+        }
+        self.constant_offsets.insert(bytes.to_vec(), address);
         address
     }
 
     /// Zeroed memory the program writes, such as the arguments of a call, aligned to 8
-    /// bytes. Gives its address.
+    /// bytes. Gives its address without emitting zero bytes into the module's data section.
     pub fn scratch(&mut self, len: u32) -> u32 {
-        while !self.constants.len().is_multiple_of(8) {
-            self.constants.push(0);
-        }
-        let address = self.constants_base + self.constants.len() as u32;
-        self.constants
-            .resize(self.constants.len() + len as usize, 0);
+        self.next_offset = (self.next_offset + 7) & !7;
+        let address = self.constants_base + self.next_offset;
+        self.next_offset += len;
         address
     }
 }
@@ -603,16 +651,29 @@ pub struct Linked {
     pub runtime_data_bytes: usize,
 }
 
-/// Re-encodes function bodies with their function indices replaced.
-struct Remap<F: FnMut(u32) -> Result<u32, LinkError>> {
+/// Re-encodes function bodies with their function and type indices replaced.
+struct Remap<F, T>
+where
+    F: FnMut(u32) -> Result<u32, LinkError>,
+    T: FnMut(u32) -> Result<u32, LinkError>,
+{
     function: F,
+    ty: T,
 }
 
-impl<F: FnMut(u32) -> Result<u32, LinkError>> Reencode for Remap<F> {
+impl<F, T> Reencode for Remap<F, T>
+where
+    F: FnMut(u32) -> Result<u32, LinkError>,
+    T: FnMut(u32) -> Result<u32, LinkError>,
+{
     type Error = LinkError;
 
     fn function_index(&mut self, index: u32) -> Result<u32, ReencodeError<LinkError>> {
         (self.function)(index).map_err(ReencodeError::UserError)
+    }
+
+    fn type_index(&mut self, ty: u32) -> Result<u32, ReencodeError<LinkError>> {
+        (self.ty)(ty).map_err(ReencodeError::UserError)
     }
 }
 
@@ -723,10 +784,20 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
     }
     let mut keep = vec![!prune; rt_defined as usize];
     if prune {
+        // Index table functions by structural signature so a reached `call_indirect` only
+        // retains table entries whose type can legally match it.
+        let mut table_by_sig: HashMap<Option<Signature>, Vec<u32>> = HashMap::new();
+        for &func in &runtime.table_functions {
+            table_by_sig
+                .entry(runtime.signature(func).cloned())
+                .or_default()
+                .push(func);
+        }
+        let mut reached_indirect_sigs: HashSet<Option<Signature>> = HashSet::new();
         let mut pending: Vec<u32> = wanted.clone();
         pending.extend(kept_exports.iter().map(|(_, function)| *function));
         pending.extend(runtime.start);
-        let mut table_reached = false;
+        pending.extend(&runtime.global_refs);
         while let Some(index) = pending.pop() {
             let Some(defined) = index.checked_sub(rt_imports) else {
                 continue; // an import: nothing to walk
@@ -740,11 +811,13 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
                 continue;
             }
             pending.extend(&function.callees);
-            // A call through the table can reach any function the table holds; which one
-            // is not written in the module.
-            if function.calls_indirect && !table_reached {
-                table_reached = true;
-                pending.extend(&runtime.table_functions);
+            for &ty in &function.indirect_types {
+                let sig = runtime.signatures.get(ty as usize).cloned().flatten();
+                if reached_indirect_sigs.insert(sig.clone())
+                    && let Some(entries) = table_by_sig.get(&sig)
+                {
+                    pending.extend(entries);
+                }
             }
         }
     }
@@ -813,32 +886,84 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
         }
     };
 
-    let mut remap = Remap {
-        function: map_runtime,
-    };
     let mut module = Module::new();
 
-    // Types: the runtime's, then one for each signature the program uses.
+    // Types: compact and deduplicate runtime types referenced by kept imports/functions,
+    // and reuse matching signatures for program imports, functions, and the trap stub.
     let mut types = TypeSection::new();
-    if let Some(section) = runtime.types.clone() {
-        remap
-            .parse_type_section(&mut types, section)
-            .map_err(reencode_error)?;
+    let mut sig_to_type: HashMap<Signature, u32> = HashMap::new();
+    let mut type_map: Vec<u32> = vec![u32::MAX; runtime.type_count as usize];
+    let mut next_type: u32 = 0;
+
+    if runtime.can_compact_types {
+        let mut used_types = vec![false; runtime.type_count as usize];
+        for (index, (_, _, ty)) in runtime.imports.iter().enumerate() {
+            if !from_program.contains_key(&(index as u32)) {
+                used_types[*ty as usize] = true;
+            }
+        }
+        for (defined, function) in runtime.functions.iter().enumerate() {
+            if keep[defined] {
+                used_types[runtime.function_types[defined] as usize] = true;
+                for &ty in &function.indirect_types {
+                    used_types[ty as usize] = true;
+                }
+                for &ty in &function.block_types {
+                    used_types[ty as usize] = true;
+                }
+            }
+        }
+        for (old_ty, used) in used_types.into_iter().enumerate() {
+            if !used {
+                continue;
+            }
+            let sig = runtime.signatures[old_ty]
+                .as_ref()
+                .expect("checked in can_compact_types");
+            let new_ty = if let Some(&existing) = sig_to_type.get(sig) {
+                existing
+            } else {
+                types
+                    .ty()
+                    .function(sig.params.iter().copied(), sig.results.iter().copied());
+                let assigned = next_type;
+                next_type += 1;
+                sig_to_type.insert(sig.clone(), assigned);
+                assigned
+            };
+            type_map[old_ty] = new_ty;
+        }
+    } else {
+        let mut identity_remap = Remap {
+            function: &map_runtime,
+            ty: Ok,
+        };
+        if let Some(section) = runtime.types.clone() {
+            identity_remap
+                .parse_type_section(&mut types, section)
+                .map_err(reencode_error)?;
+        }
+        for (old_ty, sig) in runtime.signatures.iter().enumerate() {
+            type_map[old_ty] = old_ty as u32;
+            if let Some(sig) = sig {
+                sig_to_type.entry(sig.clone()).or_insert(old_ty as u32);
+            }
+        }
+        next_type = runtime.type_count;
     }
-    let mut signatures: Vec<(Signature, u32)> = Vec::new();
-    let mut next_type = runtime.type_count;
+
     let mut type_of = |signature: &Signature, types: &mut TypeSection| -> u32 {
-        // Signatures are few; a scan is enough.
-        if let Some((_, ty)) = signatures.iter().find(|(s, _)| s == signature) {
-            return *ty;
+        if let Some(&ty) = sig_to_type.get(signature) {
+            return ty;
         }
         types.ty().function(
             signature.params.iter().copied(),
             signature.results.iter().copied(),
         );
-        signatures.push((signature.clone(), next_type));
+        let assigned = next_type;
         next_type += 1;
-        next_type - 1
+        sig_to_type.insert(signature.clone(), assigned);
+        assigned
     };
     let mut import_types = Vec::new();
     for (_, _, signature) in &program.imports {
@@ -852,10 +977,22 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
     let stub_type = stub.map(|_| type_of(&no_signature, &mut types));
     module.section(&types);
 
+    let map_type = |ty: u32| -> Result<u32, LinkError> {
+        type_map
+            .get(ty as usize)
+            .copied()
+            .filter(|&mapped| mapped != u32::MAX)
+            .ok_or_else(|| runtime_error(format!("type {ty} was left out but is used")))
+    };
+    let mut remap = Remap {
+        function: map_runtime,
+        ty: map_type,
+    };
+
     let mut imports = ImportSection::new();
     for (index, (module_name, name, ty)) in runtime.imports.iter().enumerate() {
         if !from_program.contains_key(&(index as u32)) {
-            imports.import(module_name, name, EntityType::Function(*ty));
+            imports.import(module_name, name, EntityType::Function(map_type(*ty)?));
         }
     }
     for ((module_name, name, _), ty) in program.imports.iter().zip(&import_types) {
@@ -868,7 +1005,7 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
     let mut functions = FunctionSection::new();
     for (defined, ty) in runtime.function_types.iter().enumerate() {
         if keep[defined] {
-            functions.function(*ty);
+            functions.function(map_type(*ty)?);
         }
     }
     if let Some(ty) = stub_type {
@@ -909,9 +1046,9 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
         module.section(&tables);
     }
 
-    // The memory grows by the pages the program's constants take, which sit just past the
-    // runtime's own memory.
-    let constant_pages = (program.constants.len() as u32).div_ceil(PAGE);
+    // The memory grows by the pages the program's constants and scratch take, which sit just
+    // past the runtime's own memory.
+    let constant_pages = program.next_offset.div_ceil(PAGE);
     let mut memories = MemorySection::new();
     for memory in runtime.memories.clone().expect("checked when parsed") {
         let mut ty = remap
@@ -978,10 +1115,9 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
         module.section(&elements);
     }
 
-    let has_constants = !program.constants.is_empty();
     if let Some(count) = runtime.data_count {
         module.section(&DataCountSection {
-            count: count + u32::from(has_constants),
+            count: count + program.segments.len() as u32,
         });
     }
 
@@ -1004,6 +1140,7 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
     }
     let mut emitted = Remap {
         function: map_emitted,
+        ty: Ok,
     };
     let mut program_code_bytes = 0;
     for (own, function) in program.functions.iter().enumerate() {
@@ -1035,11 +1172,11 @@ pub fn link(runtime: &Runtime<'_>, program: &Program, prune: bool) -> Result<Lin
             .parse_data_section(&mut data, section)
             .map_err(reencode_error)?;
     }
-    if has_constants {
+    for (offset, bytes) in &program.segments {
         data.active(
             0,
-            &ConstExpr::i32_const(program.constants_base as i32),
-            program.constants.iter().copied(),
+            &ConstExpr::i32_const((program.constants_base + offset) as i32),
+            bytes.iter().copied(),
         );
     }
     if !data.is_empty() {

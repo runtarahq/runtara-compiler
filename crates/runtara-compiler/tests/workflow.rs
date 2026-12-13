@@ -1160,3 +1160,91 @@ fn recorded_effect_replays_before_required_input_check() {
     assert_eq!(ended, Ended::Value(json!(99)));
     assert!(host.calls.is_empty());
 }
+
+#[test]
+fn compile_with_runtime_matches_compile_and_pure_workflows_omit_tables_setup() {
+    use runtara_compiler::link::Runtime;
+    use runtara_compiler::workflow::compile_with_runtime;
+    use runtara_lisp_forms::NoForms;
+
+    let source = r#"
+(ns pure.omit-tables)
+(defn run [data]
+  (let [unused (+ 10 20)
+        {:keys [a b]} data]
+    (+ a (if false 999 1))))
+"#;
+    let effects = declarations(&[], &[]);
+    let bytes = runtime_bytes();
+    let parsed = Runtime::parse(bytes).unwrap();
+    let direct = compile(source, &effects, bytes).unwrap();
+    let reused = compile_with_runtime(source, &effects, &NoForms, &parsed, &[]).unwrap();
+    assert_eq!(direct.module, reused.module);
+    assert_eq!(direct.description, reused.description);
+    assert!(direct.description.steps.is_empty());
+    assert!(direct.description.sites.is_empty());
+    let (ended, _) = run_once(&direct, Host::default(), json!({"a": 41, "b": 0}));
+    assert_eq!(ended, Ended::Value(json!(42)));
+}
+
+#[test]
+fn parallel_without_startable_effects_omits_waves_and_wait_imports() {
+    let source = r#"
+(ns orders.no-start-parallel
+  (:require [kv :as kv]))
+(defn run [data]
+  (let [a (future (kv/get {:k "a"}))
+        b (future (kv/get {:k "b"}))]
+    [@a @b]))
+"#;
+    // Declare one startable effect (`net/fetch`) and one non-startable effect (`kv/get`).
+    let mut effects = runtara_test_host::declarations_that_start(&["net/fetch"], &[], true);
+    let kv_decl = declarations(&["kv/get"], &[])
+        .get("kv", "get")
+        .unwrap()
+        .clone();
+    effects.declare(kv_decl).unwrap();
+    let compiled = compiled_with(source, &effects, durable_runtime_bytes());
+
+    // Because this `parallel` calls no startable effect, `runtara.wait` and `runtara.take`
+    // must not be imported.
+    assert!(
+        !compiled
+            .description
+            .imports
+            .iter()
+            .any(|i| i.module == "runtara" && (i.name == "wait" || i.name == "take")),
+        "unexpected wait/take imports: {:?}",
+        compiled.description.imports
+    );
+
+    let mut host = Host::default();
+    host.script("kv/get", Answer::Value(json!(1)));
+    host.script("kv/get", Answer::Value(json!(2)));
+    let (ended, host) = run_once(&compiled, host, json!({}));
+    assert_eq!(ended, Ended::Value(json!([1, 2])));
+    let (replayed, _) = run_once(&compiled, host, json!({}));
+    assert_eq!(replayed, ended);
+}
+
+#[test]
+fn ir_dce_preserves_durable_steps_and_sites_in_constant_false_branch() {
+    let source = r#"
+(ns orders.keep-durable-branch
+  (:require [store :as store]))
+(defn run [data]
+  (if false
+    (let [order (store/get-order {:id 1})]
+      order)
+    :ok))
+"#;
+    let effects = declarations(&["store/get-order"], &[]);
+    let compiled = compiled_with(source, &effects, durable_runtime_bytes());
+    assert_eq!(compiled.description.steps.len(), 1);
+    assert_eq!(compiled.description.steps[0].step_id, "order");
+    assert_eq!(compiled.description.sites.len(), 1);
+    assert_eq!(compiled.description.sites[0].effect, "store/get-order");
+    let (ended, host) = run_once(&compiled, Host::default(), json!({}));
+    assert_eq!(ended, Ended::Value(json!("ok")));
+    assert!(host.calls.is_empty());
+}

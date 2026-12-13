@@ -9,5 +9,6 @@
 mod emit;
 pub mod link;
 mod liveness;
+mod opt;
 pub mod pure;
 pub mod workflow;

@@ -182,6 +182,34 @@ impl<'d> Module<'d> {
         }
     }
 
+    /// Whether `expr` contains a call to any declared effect with a `start` import (or a
+    /// deadline whose clock effect has a `start` import).
+    fn has_startable_effect(&self, expr: &GExpr) -> bool {
+        let Some(effects) = self.effects else {
+            return false;
+        };
+        let clock_startable = self
+            .clock()
+            .and_then(|c| effects.get(c.namespace(), c.member()))
+            .is_some_and(|d| d.imports.start.is_some());
+        let mut found = false;
+        expr.walk(&mut |node| match node {
+            GExpr::Effect(call) => {
+                if effects
+                    .get(call.effect.namespace(), call.effect.member())
+                    .is_some_and(|d| d.imports.start.is_some())
+                {
+                    found = true;
+                }
+            }
+            GExpr::Deadline { .. } if clock_startable => {
+                found = true;
+            }
+            _ => {}
+        });
+        found
+    }
+
     /// The effect declared as the clock.
     fn clock(&self) -> Option<EffectName> {
         self.effects?
@@ -252,6 +280,7 @@ impl<'d> Module<'d> {
         program: &mut Program,
         call: &EffectCall,
         group: Option<&u32>,
+        need_start: bool,
     ) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
         let name = &call.effect;
         let Some(declared) = self
@@ -287,14 +316,18 @@ impl<'d> Module<'d> {
                 import
             }
         };
-        let start = match (&declared.imports.start, self.starts.get(name)) {
-            (None, _) => None,
-            (Some(_), Some(start)) => Some(*start),
-            (Some(start), None) => {
-                let signature = with_handed(&[I32, I32, I32, I32, I32, I64]);
-                let import = self.import(program, start, signature, Some(name), Role::Start);
-                self.starts.insert(name.clone(), import);
-                Some(import)
+        let start = if !need_start {
+            None
+        } else {
+            match (&declared.imports.start, self.starts.get(name)) {
+                (None, _) => None,
+                (Some(_), Some(start)) => Some(*start),
+                (Some(start), None) => {
+                    let signature = with_handed(&[I32, I32, I32, I32, I32, I64]);
+                    let import = self.import(program, start, signature, Some(name), Role::Start);
+                    self.starts.insert(name.clone(), import);
+                    Some(import)
+                }
             }
         };
         let enclosing = group.copied();
@@ -419,6 +452,8 @@ pub(crate) struct Emit<'a, 'd> {
     liveness: HashMap<*const GExpr, StepLiveness>,
     /// Cached locals for repeated top-level `GExpr::Ref` roots (e.g. `"data"`).
     cached_roots: HashMap<String, u32>,
+    /// Nesting depth inside `waves_ahead` emissions: > 0 when emitted code may run ahead.
+    in_ahead_depth: u32,
 }
 
 /// A pure loop being emitted.
@@ -453,6 +488,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             iterating: Vec::new(),
             liveness,
             cached_roots: HashMap::new(),
+            in_ahead_depth: 0,
         }
     }
 
@@ -506,8 +542,12 @@ impl<'a, 'd> Emit<'a, 'd> {
 
     fn site(&mut self, call: &EffectCall) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
         let level = self.ids.len();
+        let need_start = self.in_ahead_depth > 0;
         let given = self.given(level, &mut |emit| {
-            Given::Site(emit.module.site(emit.program, call, emit.groups.last()))
+            Given::Site(
+                emit.module
+                    .site(emit.program, call, emit.groups.last(), need_start),
+            )
         });
         match given {
             Given::Site(site) => site,
@@ -1014,7 +1054,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             load(4),
         ]);
         self.rt("rt_effect_settle");
-        if self.module.ahead {
+        if self.in_ahead_depth > 0 {
             self.ops([
                 I::Else,
                 I::LocalGet(status),
@@ -1304,13 +1344,20 @@ impl<'a, 'd> Emit<'a, 'd> {
     ///
     /// The ordered run that follows emits the same bodies again, with the same sites and
     /// groups: it is emitted in `ordered`, which is given the ids the waves' bodies were.
-    fn waves(&mut self, bodies: impl FnOnce(&mut Self, u32), ordered: impl FnOnce(&mut Self)) {
-        if !self.module.ahead {
+    fn waves(
+        &mut self,
+        needs_waves: bool,
+        bodies: impl FnOnce(&mut Self, u32),
+        ordered: impl FnOnce(&mut Self),
+    ) {
+        if !needs_waves {
             ordered(self);
             return;
         }
         self.ids.push(Ids::Noting(Vec::new()));
+        self.in_ahead_depth += 1;
         self.waves_ahead(bodies);
+        self.in_ahead_depth -= 1;
         let Some(Ids::Noting(noted)) = self.ids.pop() else {
             unreachable!("the ids noted are the last pushed");
         };
@@ -1381,7 +1428,12 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.rt("rt_scope_depth");
         self.op(I::LocalSet(scopes));
         self.enter_parallel_path();
+        let needs_waves = self.module.ahead
+            && bodies
+                .iter()
+                .any(|(_, body)| self.module.has_startable_effect(body));
         self.waves(
+            needs_waves,
             |emit, wave| {
                 for (k, (_, body)) in bodies.iter().enumerate() {
                     emit.ops([I::I32Const(k as i32), I::LocalSet(entry)]);
@@ -1538,7 +1590,8 @@ impl<'a, 'd> Emit<'a, 'd> {
                 I::End,
             ]);
         };
-        if overlap && (self.module.ahead || limit.is_some()) {
+        let needs_waves = overlap && self.module.ahead && self.module.has_startable_effect(body);
+        if overlap && (needs_waves || limit.is_some()) {
             // A chunk at a time: `br 1` when no item is left, `br 0` for the next chunk.
             self.ops([
                 I::Block(BlockType::Empty),
@@ -1565,6 +1618,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 ]);
             }
             self.waves(
+                needs_waves,
                 |emit, wave| {
                     emit.ops([
                         I::LocalGet(at),
