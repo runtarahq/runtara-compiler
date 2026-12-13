@@ -49,7 +49,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use runtara_lisp::pure_expr::CollOp;
+use runtara_lisp::pure_expr::{CollOp, PureExprOp};
 use runtara_lisp::{CoreType, EffectDeclarations, EffectName, HandedImport, ImportName};
 use runtara_lisp_forms::{EffectCall, GBinding, GExpr, GPattern, Handler, Step};
 use runtara_lisp_rt::tables::{self, Tables};
@@ -182,6 +182,34 @@ impl<'d> Module<'d> {
         }
     }
 
+    /// Whether `expr` contains a call to any declared effect with a `start` import (or a
+    /// deadline whose clock effect has a `start` import).
+    fn has_startable_effect(&self, expr: &GExpr) -> bool {
+        let Some(effects) = self.effects else {
+            return false;
+        };
+        let clock_startable = self
+            .clock()
+            .and_then(|c| effects.get(c.namespace(), c.member()))
+            .is_some_and(|d| d.imports.start.is_some());
+        let mut found = false;
+        expr.walk(&mut |node| match node {
+            GExpr::Effect(call) => {
+                if effects
+                    .get(call.effect.namespace(), call.effect.member())
+                    .is_some_and(|d| d.imports.start.is_some())
+                {
+                    found = true;
+                }
+            }
+            GExpr::Deadline { .. } if clock_startable => {
+                found = true;
+            }
+            _ => {}
+        });
+        found
+    }
+
     /// The effect declared as the clock.
     fn clock(&self) -> Option<EffectName> {
         self.effects?
@@ -252,6 +280,7 @@ impl<'d> Module<'d> {
         program: &mut Program,
         call: &EffectCall,
         group: Option<&u32>,
+        need_start: bool,
     ) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
         let name = &call.effect;
         let Some(declared) = self
@@ -287,14 +316,18 @@ impl<'d> Module<'d> {
                 import
             }
         };
-        let start = match (&declared.imports.start, self.starts.get(name)) {
-            (None, _) => None,
-            (Some(_), Some(start)) => Some(*start),
-            (Some(start), None) => {
-                let signature = with_handed(&[I32, I32, I32, I32, I32, I64]);
-                let import = self.import(program, start, signature, Some(name), Role::Start);
-                self.starts.insert(name.clone(), import);
-                Some(import)
+        let start = if !need_start {
+            None
+        } else {
+            match (&declared.imports.start, self.starts.get(name)) {
+                (None, _) => None,
+                (Some(_), Some(start)) => Some(*start),
+                (Some(start), None) => {
+                    let signature = with_handed(&[I32, I32, I32, I32, I32, I64]);
+                    let import = self.import(program, start, signature, Some(name), Role::Start);
+                    self.starts.insert(name.clone(), import);
+                    Some(import)
+                }
             }
         };
         let enclosing = group.copied();
@@ -417,6 +450,10 @@ pub(crate) struct Emit<'a, 'd> {
     iterating: Vec<Iterating>,
     /// Static per-step liveness facts keyed by `GExpr::Group` pointer address.
     liveness: HashMap<*const GExpr, StepLiveness>,
+    /// Cached locals for repeated top-level `GExpr::Ref` roots (e.g. `"data"`).
+    cached_roots: HashMap<String, u32>,
+    /// Nesting depth inside `waves_ahead` emissions: > 0 when emitted code may run ahead.
+    in_ahead_depth: u32,
 }
 
 /// A pure loop being emitted.
@@ -450,7 +487,28 @@ impl<'a, 'd> Emit<'a, 'd> {
             ids: Vec::new(),
             iterating: Vec::new(),
             liveness,
+            cached_roots: HashMap::new(),
+            in_ahead_depth: 0,
         }
+    }
+
+    /// Emit the root expression of a function, hoisting repeated top-level `Ref` root lookups
+    /// into locals at function entry.
+    pub(crate) fn expr_root(&mut self, expr: &GExpr) {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        count_ref_roots(expr, false, &mut counts);
+        for (root, count) in counts {
+            if count >= 2 {
+                let local = self.local();
+                self.op(I::LocalGet(INPUT));
+                self.text(root);
+                self.op(I::I32Const(NIL));
+                self.rt("rt_field");
+                self.op(I::LocalSet(local));
+                self.cached_roots.insert(root.to_string(), local);
+            }
+        }
+        self.expr(expr, 0);
     }
 
     /// The function's body, once [`Emit::expr`] has emitted its expression: its locals and
@@ -484,8 +542,12 @@ impl<'a, 'd> Emit<'a, 'd> {
 
     fn site(&mut self, call: &EffectCall) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
         let level = self.ids.len();
+        let need_start = self.in_ahead_depth > 0;
         let given = self.given(level, &mut |emit| {
-            Given::Site(emit.module.site(emit.program, call, emit.groups.last()))
+            Given::Site(
+                emit.module
+                    .site(emit.program, call, emit.groups.last(), need_start),
+            )
         });
         match given {
             Given::Site(site) => site,
@@ -658,6 +720,161 @@ impl<'a, 'd> Emit<'a, 'd> {
         }
     }
 
+    /// Test truthiness of the live handle on top of the stack: `1` for any handle other than
+    /// `NIL` (1) or `FALSE` (3), `0` otherwise.
+    fn emit_truthy(&mut self) {
+        self.ops([I::I32Const(-3), I::I32And, I::I32Const(1), I::I32Ne]);
+    }
+
+    /// Test falsiness of the live handle on top of the stack: `1` for `NIL` (1) or `FALSE` (3),
+    /// `0` otherwise.
+    fn emit_falsy(&mut self) {
+        self.ops([I::I32Const(-3), I::I32And, I::I32Const(1), I::I32Eq]);
+    }
+
+    /// Emit a branch condition (`i32` 0 or 1) for `cond`, avoiding materializing boolean handles
+    /// for fixed-handle tests like `not`, `nil?`, `some?`, `boolean`, and comparisons with
+    /// `nil`/`true`/`false`.
+    fn emit_branch_cond(&mut self, cond: &GExpr, depth: u32) {
+        if let GExpr::Call { op, args } = cond {
+            match (op, args.as_slice()) {
+                (PureExprOp::Not, [inner]) => {
+                    self.expr(inner, depth);
+                    self.emit_falsy();
+                    return;
+                }
+                (PureExprOp::Boolean, [inner]) => {
+                    self.expr(inner, depth);
+                    self.emit_truthy();
+                    return;
+                }
+                (PureExprOp::NilPred, [inner]) => {
+                    self.expr(inner, depth);
+                    self.ops([I::I32Const(NIL), I::I32Eq]);
+                    return;
+                }
+                (PureExprOp::Some, [inner]) => {
+                    self.expr(inner, depth);
+                    self.ops([I::I32Const(NIL), I::I32Ne]);
+                    return;
+                }
+                (PureExprOp::Eq | PureExprOp::Ne, [a, b]) => {
+                    if let Some((other, target_handle)) = fixed_handle_lit(b)
+                        .map(|h| (a, h))
+                        .or_else(|| fixed_handle_lit(a).map(|h| (b, h)))
+                    {
+                        self.expr(other, depth);
+                        let cmp = if *op == PureExprOp::Eq {
+                            I::I32Eq
+                        } else {
+                            I::I32Ne
+                        };
+                        self.ops([I::I32Const(target_handle), cmp]);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.expr(cond, depth);
+        self.emit_truthy();
+    }
+
+    /// Emit a pure operator call, inlining fixed-handle ops, specializing literal-key `get` to
+    /// `rt_get_key`, and omitting refusal tests for infallible operators.
+    fn emit_call(&mut self, op: PureExprOp, args: &[GExpr], depth: u32) {
+        match (op, args) {
+            (PureExprOp::Not, [inner]) => {
+                self.expr(inner, depth);
+                self.emit_truthy();
+                self.ops([I::I32Const(TRUE), I::I32Add]);
+                return;
+            }
+            (PureExprOp::Boolean, [inner]) => {
+                self.expr(inner, depth);
+                self.emit_falsy();
+                self.ops([I::I32Const(TRUE), I::I32Add]);
+                return;
+            }
+            (PureExprOp::NilPred, [inner]) => {
+                self.expr(inner, depth);
+                self.ops([I::I32Const(NIL), I::I32Ne, I::I32Const(TRUE), I::I32Add]);
+                return;
+            }
+            (PureExprOp::Some, [inner]) => {
+                self.expr(inner, depth);
+                self.ops([I::I32Const(NIL), I::I32Eq, I::I32Const(TRUE), I::I32Add]);
+                return;
+            }
+            (PureExprOp::BooleanPred, [inner]) => {
+                self.expr(inner, depth);
+                self.ops([
+                    I::I32Const(-2),
+                    I::I32And,
+                    I::I32Const(TRUE),
+                    I::I32Ne,
+                    I::I32Const(TRUE),
+                    I::I32Add,
+                ]);
+                return;
+            }
+            (PureExprOp::Deref, [inner]) => {
+                self.expr(inner, depth);
+                return;
+            }
+            (PureExprOp::Eq | PureExprOp::Ne, [a, b]) => {
+                if let Some((other, target_handle)) = fixed_handle_lit(b)
+                    .map(|h| (a, h))
+                    .or_else(|| fixed_handle_lit(a).map(|h| (b, h)))
+                {
+                    self.expr(other, depth);
+                    let cmp = if op == PureExprOp::Eq {
+                        I::I32Ne
+                    } else {
+                        I::I32Eq
+                    };
+                    self.ops([
+                        I::I32Const(target_handle),
+                        cmp,
+                        I::I32Const(TRUE),
+                        I::I32Add,
+                    ]);
+                    return;
+                }
+            }
+            (PureExprOp::Get, [target, key]) => {
+                if let Some(name) = static_string_key(key) {
+                    self.get_key(name, target, None, depth);
+                    return;
+                }
+            }
+            (PureExprOp::Get, [target, key, default]) => {
+                if let Some(name) = static_string_key(key) {
+                    let (target_local, default_local) = (self.local(), self.local());
+                    self.expr(target, depth);
+                    self.op(I::LocalSet(target_local));
+                    // `get` evaluates its 3rd argument eagerly before looking up the key.
+                    self.expr(default, depth);
+                    self.op(I::LocalSet(default_local));
+                    self.op(I::LocalGet(target_local));
+                    self.text(name);
+                    self.op(I::LocalGet(default_local));
+                    self.rt("rt_get_key");
+                    self.free(&[target_local, default_local]);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.places_of(args, depth);
+        self.place(depth);
+        self.op(I::I32Const(args.len() as i32));
+        self.rt(&format!("rt_op_{}", op.rt_op().function_name()));
+        if !infallible_op(op, args.len()) {
+            self.test();
+        }
+    }
+
     /// Emit code that leaves the value of `expr` on the wasm stack. `depth` is how many places
     /// of the stack of handles are in use around it.
     pub(crate) fn expr(&mut self, expr: &GExpr, depth: u32) {
@@ -670,8 +887,17 @@ impl<'a, 'd> Emit<'a, 'd> {
                 self.test();
             }
             GExpr::Ref { path } => {
-                self.op(I::LocalGet(INPUT));
-                for name in path.split('.') {
+                let mut parts = path.split('.');
+                let first = parts.next().unwrap_or("");
+                if let Some(&cached) = self.cached_roots.get(first) {
+                    self.op(I::LocalGet(cached));
+                } else {
+                    self.op(I::LocalGet(INPUT));
+                    self.text(first);
+                    self.op(I::I32Const(NIL));
+                    self.rt("rt_field");
+                }
+                for name in parts {
                     self.text(name);
                     self.op(I::I32Const(NIL));
                     self.rt("rt_field");
@@ -706,13 +932,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 target,
                 default,
             } => self.get_key(key, target, default.as_deref(), depth),
-            GExpr::Call { op, args } => {
-                self.places_of(args, depth);
-                self.place(depth);
-                self.op(I::I32Const(args.len() as i32));
-                self.rt(&format!("rt_op_{}", op.rt_op().function_name()));
-                self.test();
-            }
+            GExpr::Call { op, args } => self.emit_call(*op, args, depth),
             GExpr::Coll {
                 op,
                 params,
@@ -739,8 +959,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 then_branch,
                 else_branch,
             } => {
-                self.expr(cond, depth);
-                self.rt("rt_truthy");
+                self.emit_branch_cond(cond, depth);
                 self.op(I::If(BlockType::Result(I32)));
                 self.expr(then_branch, depth);
                 self.op(I::Else);
@@ -835,7 +1054,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             load(4),
         ]);
         self.rt("rt_effect_settle");
-        if self.module.ahead {
+        if self.in_ahead_depth > 0 {
             self.ops([
                 I::Else,
                 I::LocalGet(status),
@@ -950,19 +1169,15 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.op(I::LocalSet(position));
         }
         self.expr(condition, depth);
-        self.rt("rt_truthy");
-        self.ops([I::I32Eqz, I::If(BlockType::Empty)]);
+        self.emit_falsy();
+        self.op(I::If(BlockType::Empty));
         self.leave_scope_with_nothing();
         self.ops([I::Br(2), I::End]);
         self.expr(body, depth);
-        self.rt("rt_dup");
         self.op(I::LocalSet(value));
-        self.survivor(value, depth);
-        self.leave_scope();
-        self.op(I::LocalGet(carried));
-        self.rt("rt_release");
+        self.ops([I::LocalGet(carried), I::LocalGet(value)]);
+        self.rt("rt_scope_leave_replace");
         self.ops([
-            I::LocalGet(value),
             I::LocalSet(carried),
             I::LocalGet(count),
             I::I32Const(1),
@@ -1051,6 +1266,17 @@ impl<'a, 'd> Emit<'a, 'd> {
         };
         let (opened_at, carried) = (looped.opened_at, looped.carried.clone());
         let count = args.len().min(carried.len());
+        if count == 1 {
+            let next = self.local();
+            self.expr(&args[0], depth);
+            self.op(I::LocalSet(next));
+            self.ops([I::LocalGet(carried[0]), I::LocalGet(next)]);
+            self.rt("rt_scope_leave_replace");
+            self.op(I::LocalSet(carried[0]));
+            self.op(I::Br(self.nesting - opened_at));
+            self.free(&[next]);
+            return;
+        }
         self.places_of(&args[..count], depth);
         let next: Vec<u32> = (0..count).map(|_| self.local()).collect();
         for (k, local) in next.iter().enumerate() {
@@ -1118,13 +1344,20 @@ impl<'a, 'd> Emit<'a, 'd> {
     ///
     /// The ordered run that follows emits the same bodies again, with the same sites and
     /// groups: it is emitted in `ordered`, which is given the ids the waves' bodies were.
-    fn waves(&mut self, bodies: impl FnOnce(&mut Self, u32), ordered: impl FnOnce(&mut Self)) {
-        if !self.module.ahead {
+    fn waves(
+        &mut self,
+        needs_waves: bool,
+        bodies: impl FnOnce(&mut Self, u32),
+        ordered: impl FnOnce(&mut Self),
+    ) {
+        if !needs_waves {
             ordered(self);
             return;
         }
         self.ids.push(Ids::Noting(Vec::new()));
+        self.in_ahead_depth += 1;
         self.waves_ahead(bodies);
+        self.in_ahead_depth -= 1;
         let Some(Ids::Noting(noted)) = self.ids.pop() else {
             unreachable!("the ids noted are the last pushed");
         };
@@ -1195,7 +1428,12 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.rt("rt_scope_depth");
         self.op(I::LocalSet(scopes));
         self.enter_parallel_path();
+        let needs_waves = self.module.ahead
+            && bodies
+                .iter()
+                .any(|(_, body)| self.module.has_startable_effect(body));
         self.waves(
+            needs_waves,
             |emit, wave| {
                 for (k, (_, body)) in bodies.iter().enumerate() {
                     emit.ops([I::I32Const(k as i32), I::LocalSet(entry)]);
@@ -1352,7 +1590,8 @@ impl<'a, 'd> Emit<'a, 'd> {
                 I::End,
             ]);
         };
-        if overlap && (self.module.ahead || limit.is_some()) {
+        let needs_waves = overlap && self.module.ahead && self.module.has_startable_effect(body);
+        if overlap && (needs_waves || limit.is_some()) {
             // A chunk at a time: `br 1` when no item is left, `br 0` for the next chunk.
             self.ops([
                 I::Block(BlockType::Empty),
@@ -1379,6 +1618,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 ]);
             }
             self.waves(
+                needs_waves,
                 |emit, wave| {
                     emit.ops([
                         I::LocalGet(at),
@@ -1555,32 +1795,17 @@ impl<'a, 'd> Emit<'a, 'd> {
     fn get_key(&mut self, key: &str, target: &GExpr, default: Option<&GExpr>, depth: u32) {
         let Some(default) = default else {
             self.expr(target, depth);
-            self.string(key);
+            self.text(key);
             self.op(I::I32Const(NIL));
-            self.rt("rt_lookup");
-            self.test();
+            self.rt("rt_get_key");
             return;
         };
-        // The key's own handle stands for "nothing there": a value found has another.
-        let (target_local, key_local, found) = (self.local(), self.local(), self.local());
+        let found = self.local();
         self.expr(target, depth);
-        self.op(I::LocalSet(target_local));
-        self.string(key);
-        self.op(I::LocalSet(key_local));
-        self.ops([
-            I::LocalGet(target_local),
-            I::LocalGet(key_local),
-            I::LocalGet(key_local),
-        ]);
-        self.rt("rt_lookup");
-        self.test();
-        self.ops([
-            I::LocalTee(found),
-            I::LocalGet(key_local),
-            I::I32Eq,
-            I::If(BlockType::Result(I32)),
-        ]);
-        self.free(&[target_local, key_local]);
+        self.text(key);
+        self.op(I::I32Const(0));
+        self.rt("rt_get_key");
+        self.ops([I::LocalTee(found), I::I32Eqz, I::If(BlockType::Result(I32))]);
         self.expr(default, depth);
         self.ops([I::Else, I::LocalGet(found), I::End]);
         self.free(&[found]);
@@ -1817,7 +2042,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 self.free(&[value]);
             }
             CollOp::Filter => {
-                self.rt("rt_truthy");
+                self.emit_truthy();
                 self.op(I::If(BlockType::Empty));
                 slot(self, kept, 1);
                 self.ops([I::LocalGet(at), I::LocalGet(item), store(0)]);
@@ -1836,7 +2061,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             CollOp::Some => {
                 let value = self.local();
                 self.op(I::LocalTee(value));
-                self.rt("rt_truthy");
+                self.emit_truthy();
                 self.op(I::If(BlockType::Empty));
                 self.survivor(value, depth);
                 self.leave_scope();
@@ -1845,8 +2070,8 @@ impl<'a, 'd> Emit<'a, 'd> {
                 self.free(&[value]);
             }
             CollOp::Every => {
-                self.rt("rt_truthy");
-                self.ops([I::I32Eqz, I::If(BlockType::Empty)]);
+                self.emit_falsy();
+                self.op(I::If(BlockType::Empty));
                 self.leave_scope_with_nothing();
                 self.ops([I::I32Const(FALSE), I::LocalSet(result), I::Br(2), I::End]);
                 self.leave_scope_with_nothing();
@@ -1855,13 +2080,10 @@ impl<'a, 'd> Emit<'a, 'd> {
                 // The new value under a handle of the loop's own, whatever else holds it; the
                 // handle it replaces is released.
                 let value = self.local();
-                self.rt("rt_dup");
                 self.op(I::LocalSet(value));
-                self.survivor(value, depth);
-                self.leave_scope();
-                self.op(I::LocalGet(result));
-                self.rt("rt_release");
-                self.ops([I::LocalGet(value), I::LocalSet(result)]);
+                self.ops([I::LocalGet(result), I::LocalGet(value)]);
+                self.rt("rt_scope_leave_replace");
+                self.op(I::LocalSet(result));
                 self.free(&[value]);
             }
         }
@@ -1896,5 +2118,181 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.leave_scope();
         self.op(I::LocalGet(result));
         self.free(&all);
+    }
+}
+
+fn fixed_handle_lit(expr: &GExpr) -> Option<i32> {
+    match expr {
+        GExpr::Lit { value: Value::Null } => Some(NIL),
+        GExpr::Lit {
+            value: Value::Bool(true),
+        } => Some(TRUE),
+        GExpr::Lit {
+            value: Value::Bool(false),
+        } => Some(FALSE),
+        _ => None,
+    }
+}
+
+fn static_string_key(expr: &GExpr) -> Option<&str> {
+    match expr {
+        GExpr::Kw { name } => Some(name.as_str()),
+        GExpr::Lit {
+            value: Value::String(name),
+        } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether calling `op` with `argc` live handles can never return an `OpError`.
+fn infallible_op(op: PureExprOp, argc: usize) -> bool {
+    match op {
+        PureExprOp::Not
+        | PureExprOp::Eq
+        | PureExprOp::Ne
+        | PureExprOp::PrStr
+        | PureExprOp::Deref => true,
+        PureExprOp::Some
+        | PureExprOp::NilPred
+        | PureExprOp::Boolean
+        | PureExprOp::StringPred
+        | PureExprOp::NumberPred
+        | PureExprOp::BooleanPred
+        | PureExprOp::MapPred
+        | PureExprOp::VectorPred
+        | PureExprOp::SetPred
+        | PureExprOp::CollPred
+        | PureExprOp::IntegerPred
+        | PureExprOp::IntPred
+        | PureExprOp::DoublePred
+        | PureExprOp::Flatten => argc >= 1,
+        _ => false,
+    }
+}
+
+fn count_ref_roots<'a>(expr: &'a GExpr, in_loop: bool, counts: &mut BTreeMap<&'a str, usize>) {
+    match expr {
+        GExpr::Lit { .. } | GExpr::Kw { .. } | GExpr::Big { .. } | GExpr::Local { .. } => {}
+        GExpr::Ref { path } => {
+            let root = path.split('.').next().unwrap_or(path);
+            *counts.entry(root).or_default() += if in_loop { 2 } else { 1 };
+        }
+        GExpr::Vector { items } | GExpr::Set { items } | GExpr::Recur { args: items } => {
+            for item in items {
+                count_ref_roots(item, in_loop, counts);
+            }
+        }
+        GExpr::Entries { entries } => {
+            for (k, v) in entries {
+                count_ref_roots(k, in_loop, counts);
+                count_ref_roots(v, in_loop, counts);
+            }
+        }
+        GExpr::GetKey {
+            target, default, ..
+        } => {
+            count_ref_roots(target, in_loop, counts);
+            if let Some(default) = default {
+                count_ref_roots(default, in_loop, counts);
+            }
+        }
+        GExpr::Call { args, .. } => {
+            for arg in args {
+                count_ref_roots(arg, in_loop, counts);
+            }
+        }
+        GExpr::Coll {
+            body,
+            collection,
+            init,
+            ..
+        } => {
+            count_ref_roots(collection, in_loop, counts);
+            if let Some(init) = init {
+                count_ref_roots(init, in_loop, counts);
+            }
+            count_ref_roots(body, true, counts);
+        }
+        GExpr::Let { bindings, body } => {
+            for binding in bindings {
+                count_ref_roots(&binding.value, in_loop, counts);
+                count_pattern_ref_roots(&binding.pattern, in_loop, counts);
+            }
+            count_ref_roots(body, in_loop, counts);
+        }
+        GExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            count_ref_roots(cond, in_loop, counts);
+            count_ref_roots(then_branch, in_loop, counts);
+            if let Some(else_branch) = else_branch {
+                count_ref_roots(else_branch, in_loop, counts);
+            }
+        }
+        GExpr::Effect(call) => {
+            count_ref_roots(&call.input, in_loop, counts);
+            if let Some(options) = &call.options {
+                count_ref_roots(options, in_loop, counts);
+            }
+        }
+        GExpr::Group { handler, body, .. } => {
+            count_ref_roots(body, in_loop, counts);
+            if let Some(handler) = handler {
+                count_ref_roots(&handler.body, in_loop, counts);
+            }
+        }
+        GExpr::Loop {
+            condition, body, ..
+        } => {
+            count_ref_roots(condition, true, counts);
+            count_ref_roots(body, true, counts);
+        }
+        GExpr::Iterate { bindings, body } => {
+            for binding in bindings {
+                count_ref_roots(&binding.value, in_loop, counts);
+                count_pattern_ref_roots(&binding.pattern, in_loop, counts);
+            }
+            count_ref_roots(body, true, counts);
+        }
+        GExpr::Each {
+            collection, body, ..
+        } => {
+            count_ref_roots(collection, in_loop, counts);
+            count_ref_roots(body, true, counts);
+        }
+        GExpr::Parallel { bodies } => {
+            for (_, body) in bodies {
+                count_ref_roots(body, in_loop, counts);
+            }
+        }
+        GExpr::Deadline { millis, body } => {
+            count_ref_roots(millis, in_loop, counts);
+            count_ref_roots(body, in_loop, counts);
+        }
+    }
+}
+
+fn count_pattern_ref_roots<'a>(
+    pattern: &'a GPattern,
+    in_loop: bool,
+    counts: &mut BTreeMap<&'a str, usize>,
+) {
+    match pattern {
+        GPattern::Wildcard | GPattern::Ident { .. } => {}
+        GPattern::Keys { defaults, .. } => {
+            for expr in defaults.values() {
+                count_ref_roots(expr, in_loop, counts);
+            }
+        }
+        GPattern::Vector { items, rest } => {
+            for item in items {
+                count_pattern_ref_roots(item, in_loop, counts);
+            }
+            if let Some(rest) = rest {
+                count_pattern_ref_roots(rest, in_loop, counts);
+            }
+        }
     }
 }

@@ -59,13 +59,11 @@ pub fn missing<'a>(
     };
     required
         .iter()
-        .filter_map(
-            |field| match fields.get(&RValue::Str(field.name.clone().into())) {
-                None => Some((field, MissingReason::NotProvided)),
-                Some(RValue::Nil) => Some((field, MissingReason::WasNull)),
-                Some(_) => None,
-            },
-        )
+        .filter_map(|field| match fields.get_str(&field.name) {
+            None => Some((field, MissingReason::NotProvided)),
+            Some(RValue::Nil) => Some((field, MissingReason::WasNull)),
+            Some(_) => None,
+        })
         .collect()
 }
 

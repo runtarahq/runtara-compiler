@@ -245,3 +245,93 @@ fn a_value_carried_out_of_a_loop_outlives_its_scope() {
         json!({"a": [{"k": "a", "v": 3}, {"k": "a", "v": 1}], "b": [{"k": "b", "v": 2}]})
     );
 }
+
+#[test]
+fn inlined_ops_direct_get_key_root_caching_and_leave_replace_preserve_semantics() {
+    // Fixed-handle predicates, truthiness, and comparisons against nil/true/false.
+    assert_eq!(
+        value(
+            "[(not nil) (not false) (not true) (not 0) \
+              (boolean nil) (boolean false) (boolean true) (boolean 0) \
+              (nil? nil) (nil? false) (some? nil) (some? false) \
+              (boolean? nil) (boolean? true) (boolean? false) (boolean? 1) \
+              (= (:a data) nil) (not= (:b data) false) (= (:c data) true) \
+              (if (not (:a data)) :t1 :f1) (if (nil? (:a data)) :t2 :f2) \
+              (if (some? (:b data)) :t3 :f3) (if (= (:b data) false) :t4 :f4)]",
+            json!({"a": null, "b": false, "c": true})
+        ),
+        json!([
+            true, true, false, false, false, false, true, true, true, false, false, true, false,
+            true, true, false, true, false, true, "t1", "t2", "t3", "t4"
+        ])
+    );
+
+    // Direct `rt_get_key`: map hits (including nil values), misses, sets, and non-collections.
+    assert_eq!(
+        value(
+            "[(get (:m data) :a) (get (:m data) :missing :fallback) \
+              (get (:m data) :n :fallback) (get #{\"x\" \"y\"} \"x\") \
+              (get #{\"x\"} \"z\" :none) (get [1 2] \"a\" :none) \
+              (:a (:m data) :fallback)]",
+            json!({"m": {"a": 1, "n": null}})
+        ),
+        json!([1, "fallback", null, "x", "none", "none", 1])
+    );
+
+    // 3-arg `get` evaluates its default eagerly, even when the key exists.
+    let eager = run_ir(&ir("(get (:m data) :a (/ 1 0))"), &json!({"m": {"a": 1}}));
+    assert!(
+        eager.outcome.is_err(),
+        "3-arg get must evaluate default eagerly"
+    );
+
+    // `PureExprIr::GetKey` evaluates its default lazily: when the key exists, the failing
+    // default is skipped.
+    let lazy_get_key = PureExprIr::GetKey {
+        key: "a".to_string(),
+        target: Box::new(PureExprIr::Lit {
+            value: json!({"a": 1}),
+        }),
+        default: Some(Box::new(PureExprIr::Call {
+            op: PureExprOp::Div,
+            args: vec![
+                PureExprIr::Lit { value: json!(1) },
+                PureExprIr::Lit { value: json!(0) },
+            ],
+        })),
+    };
+    assert_eq!(run_ir(&lazy_get_key, &json!({})).outcome.unwrap(), "1");
+
+    // Repeated `data` root references cached across loop iterations.
+    assert_eq!(
+        value(
+            "(+ (:base data) (reduce + 0 (mapv (fn [x] (+ x (:bonus data))) (:xs data))))",
+            json!({"base": 10, "bonus": 2, "xs": [1, 2, 3]})
+        ),
+        json!(22)
+    );
+
+    // 1-binding `loop`/`recur` exercising `rt_scope_leave_replace` with inner and outer values.
+    assert_eq!(
+        value(
+            "(let [keep {:k 1}] \
+              [(loop [n 5] (if (= n 0) keep (recur (dec n)))) keep])",
+            json!({})
+        ),
+        json!([{"k": 1}, {"k": 1}])
+    );
+
+    // An expression using only inlined fixed-handle ops keeps no more runtime functions than a
+    // plain literal expression.
+    let runtime = runtime();
+    let literal = compile(&runtime, &[("f", &ir("true"))]).unwrap();
+    let inlined = compile(
+        &runtime,
+        &[(
+            "f",
+            &ir("(if (not (nil? (boolean (boolean? (= nil false))))) true false)"),
+        )],
+    )
+    .unwrap();
+    assert_eq!(inlined.kept_functions, literal.kept_functions);
+}

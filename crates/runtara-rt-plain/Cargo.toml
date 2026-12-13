@@ -13,8 +13,12 @@ publish = false
 # same exports.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["time"]
+time = ["runtara-lisp-rt/time"]
+
 [dependencies]
-runtara-lisp-rt = { path = "../runtara-lisp-rt" }
+runtara-lisp-rt = { path = "../runtara-lisp-rt", default-features = false }
 
 [dev-dependencies]
 serde_json = { version = "1.0", features = ["float_roundtrip"] }

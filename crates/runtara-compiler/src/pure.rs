@@ -65,6 +65,11 @@ impl From<LinkError> for CompileError {
     }
 }
 
+/// Whether `expr` calls any `runtara.time` operator.
+pub fn uses_time(expr: &PureExprIr) -> bool {
+    crate::workflow::uses_time(&GExpr::from(expr))
+}
+
 /// Compile each expression to a function exported under its name, linked with `runtime`.
 pub fn compile(
     runtime: &Runtime<'_>,
@@ -80,7 +85,8 @@ pub fn compile(
             return Err(CompileError::Name((*name).to_string()));
         }
         names.push(name);
-        emit_expression(&mut program, &mut module, name, &GExpr::from(*expr), record);
+        let optimized = crate::opt::optimize(&GExpr::from(*expr));
+        emit_expression(&mut program, &mut module, name, &optimized, record);
     }
     Ok(link(runtime, &program, true)?)
 }
@@ -172,7 +178,7 @@ pub(crate) fn emit_body(
     expr: &GExpr,
 ) -> (u32, u32, u32) {
     let mut emit = Emit::new(program, module, crate::liveness::analyze(expr));
-    emit.expr(expr, 0);
+    emit.expr_root(expr);
     let (function, deepest, deepest_path) = emit.finish();
     let body = program.declare(Signature::new(&[I32, I32, I32], &[I32]));
     program.define(body, function, None);

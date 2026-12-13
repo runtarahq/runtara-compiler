@@ -30,6 +30,7 @@ pub mod random;
 pub mod required;
 pub mod tables;
 pub mod text;
+#[cfg(feature = "time")]
 pub mod time;
 pub mod value;
 
