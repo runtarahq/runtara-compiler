@@ -484,35 +484,22 @@ pub fn str_join(vals: Vec<RValue>) -> Res {
     Ok(RValue::Str(parts.join(&sep).into()))
 }
 
-/// Shared by `str-split`, `str-replace`.
-fn str_split_group(op: Op, vals: Vec<RValue>) -> Res {
-    use Op as O;
-    for v in vals.iter().take(2) {
-        string(
-            v,
-            if op == O::StrSplit {
-                "str/split"
-            } else {
-                "str/replace"
-            },
-        )?;
-    }
-    json_form(&vals)?;
-    if op == O::StrSplit {
-        crate::text::split(&vals)
-    } else {
-        crate::text::replace(&vals)
-    }
-}
-
 /// `str-split`.
 pub fn str_split(vals: Vec<RValue>) -> Res {
-    str_split_group(Op::StrSplit, vals)
+    for v in vals.iter().take(2) {
+        string(v, "str/split")?;
+    }
+    json_form(&vals)?;
+    crate::text::split(&vals)
 }
 
 /// `str-replace`.
 pub fn str_replace(vals: Vec<RValue>) -> Res {
-    str_split_group(Op::StrReplace, vals)
+    for v in vals.iter().take(2) {
+        string(v, "str/replace")?;
+    }
+    json_form(&vals)?;
+    crate::text::replace(&vals)
 }
 
 /// `contains`.
@@ -951,24 +938,19 @@ pub fn compare(vals: Vec<RValue>) -> Res {
     Ok(RValue::Long(c))
 }
 
-/// Shared by `add`, `sub`, `mul`.
-fn add_group(op: Op, vals: Vec<RValue>) -> Res {
-    arith(op, &vals)
-}
-
 /// `add`.
 pub fn add(vals: Vec<RValue>) -> Res {
-    add_group(Op::Add, vals)
+    arith_add(&vals)
 }
 
 /// `sub`.
 pub fn sub(vals: Vec<RValue>) -> Res {
-    add_group(Op::Sub, vals)
+    arith_sub(&vals)
 }
 
 /// `mul`.
 pub fn mul(vals: Vec<RValue>) -> Res {
-    add_group(Op::Mul, vals)
+    arith_mul(&vals)
 }
 
 /// `div`.
@@ -996,24 +978,14 @@ pub fn mod_op(vals: Vec<RValue>) -> Res {
     quot_group(Op::Mod, vals)
 }
 
-/// Shared by `inc`, `dec`.
-fn inc_group(op: Op, vals: Vec<RValue>) -> Res {
-    use Op as O;
-    arith(
-        if op == O::Inc { O::Add } else { O::Sub },
-        &[vals[0].clone(), RValue::Long(1)],
-    )
-    .map_err(|e| rename(e, if op == O::Inc { "inc" } else { "dec" }))
-}
-
 /// `inc`.
 pub fn inc(vals: Vec<RValue>) -> Res {
-    inc_group(Op::Inc, vals)
+    arith_add(&[vals[0].clone(), RValue::Long(1)]).map_err(|e| rename(e, "inc"))
 }
 
 /// `dec`.
 pub fn dec(vals: Vec<RValue>) -> Res {
-    inc_group(Op::Dec, vals)
+    arith_sub(&[vals[0].clone(), RValue::Long(1)]).map_err(|e| rename(e, "dec"))
 }
 
 /// Shared by `min`, `max`.
@@ -1168,39 +1140,22 @@ pub fn math_round(vals: Vec<RValue>) -> Res {
     ))
 }
 
-/// Shared by `math-floor`, `math-ceil`, `math-sqrt`.
-fn math_floor_group(op: Op, vals: Vec<RValue>) -> Res {
-    use Op as O;
-    let name = match op {
-        O::MathFloor => "math/floor",
-        O::MathCeil => "math/ceil",
-        _ => "math/sqrt",
-    };
-    number(&vals[0], name)?;
-    let f = to_f64(&vals[0]);
-    finite(
-        match op {
-            O::MathFloor => f.floor(),
-            O::MathCeil => f.ceil(),
-            _ => f.sqrt(),
-        },
-        name,
-    )
-}
-
 /// `math-floor`.
 pub fn math_floor(vals: Vec<RValue>) -> Res {
-    math_floor_group(Op::MathFloor, vals)
+    number(&vals[0], "math/floor")?;
+    finite(to_f64(&vals[0]).floor(), "math/floor")
 }
 
 /// `math-ceil`.
 pub fn math_ceil(vals: Vec<RValue>) -> Res {
-    math_floor_group(Op::MathCeil, vals)
+    number(&vals[0], "math/ceil")?;
+    finite(to_f64(&vals[0]).ceil(), "math/ceil")
 }
 
 /// `math-sqrt`.
 pub fn math_sqrt(vals: Vec<RValue>) -> Res {
-    math_floor_group(Op::MathSqrt, vals)
+    number(&vals[0], "math/sqrt")?;
+    finite(to_f64(&vals[0]).sqrt(), "math/sqrt")
 }
 
 /// `math-pow`.
@@ -1212,72 +1167,64 @@ pub fn math_pow(vals: Vec<RValue>) -> Res {
     finite(libm::pow(to_f64(&vals[0]), to_f64(&vals[1])), "math/pow")
 }
 
-/// Shared by `time-parse`, `time-format-iso`, `time-format`, `time-plus`, `time-between`, `time-round`, `time-field`, `journal-rand-double`, `journal-rand-int`, `journal-random-uuid`.
-fn time_parse_group(op: Op, vals: Vec<RValue>) -> Res {
-    use Op as O;
-    json_form(&vals)?;
-    match op {
-        O::TimeParse => crate::time::parse(&vals),
-        O::TimeFormatIso => crate::time::format_iso(&vals),
-        O::TimeFormat => crate::time::format(&vals),
-        O::TimePlus => crate::time::plus(&vals),
-        O::TimeBetween => crate::time::between(&vals),
-        O::TimeRound => crate::time::round(&vals),
-        O::TimeField => crate::time::field(&vals),
-        O::JournalRandDouble => crate::random::rand_double(&vals),
-        O::JournalRandInt => crate::random::rand_int(&vals),
-        _ => crate::random::random_uuid(&vals),
-    }
-}
-
 /// `time-parse`.
 pub fn time_parse(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::TimeParse, vals)
+    json_form(&vals)?;
+    crate::time::parse(&vals)
 }
 
 /// `time-format-iso`.
 pub fn time_format_iso(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::TimeFormatIso, vals)
+    json_form(&vals)?;
+    crate::time::format_iso(&vals)
 }
 
 /// `time-format`.
 pub fn time_format(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::TimeFormat, vals)
+    json_form(&vals)?;
+    crate::time::format(&vals)
 }
 
 /// `time-plus`.
 pub fn time_plus(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::TimePlus, vals)
+    json_form(&vals)?;
+    crate::time::plus(&vals)
 }
 
 /// `time-between`.
 pub fn time_between(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::TimeBetween, vals)
+    json_form(&vals)?;
+    crate::time::between(&vals)
 }
 
 /// `time-round`.
 pub fn time_round(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::TimeRound, vals)
+    json_form(&vals)?;
+    crate::time::round(&vals)
 }
 
 /// `time-field`.
 pub fn time_field(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::TimeField, vals)
+    json_form(&vals)?;
+    crate::time::field(&vals)
 }
 
 /// `journal-rand-double`.
 pub fn journal_rand_double(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::JournalRandDouble, vals)
+    json_form(&vals)?;
+    crate::random::rand_double(&vals)
 }
 
 /// `journal-rand-int`.
 pub fn journal_rand_int(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::JournalRandInt, vals)
+    json_form(&vals)?;
+    crate::random::rand_int(&vals)
 }
 
 /// `journal-random-uuid`.
 pub fn journal_random_uuid(vals: Vec<RValue>) -> Res {
-    time_parse_group(Op::JournalRandomUuid, vals)
+    json_form(&vals)?;
+    crate::random::random_uuid(&vals)
 }
 
 /// `fail`: raise the argument as an error. It never gives a value.
@@ -1597,18 +1544,29 @@ fn op_name(op: Op) -> &'static str {
 
 /// `+`, `-`, `*`: a double makes the result a double; otherwise a big integer makes it a big
 /// integer; two longs stay a long, and overflowing the long range is an error.
-fn arith(op: Op, vals: &[RValue]) -> Res {
-    let name = op_name(op);
+///
+/// Specialized per operator so linking `+` does not retain `BigInt` multiplication or
+/// subtraction.
+#[inline(always)]
+fn arith_fold(
+    name: &'static str,
+    empty: i64,
+    unary_neg: bool,
+    vals: &[RValue],
+    f_op: impl Fn(f64, f64) -> f64,
+    b_op: impl Fn(BigInt, &BigInt) -> BigInt,
+    i_op: impl Fn(i64, i64) -> Option<i64>,
+) -> Res {
     let nums = vals
         .iter()
         .map(|v| num(v, name))
         .collect::<Result<Vec<_>, _>>()?;
     if nums.is_empty() {
-        return Ok(RValue::Long(if op == Op::Mul { 1 } else { 0 }));
+        return Ok(RValue::Long(empty));
     }
     let any_double = nums.iter().any(|n| matches!(n, Num::Double(_)));
     let any_big = nums.iter().any(|n| matches!(n, Num::Big(_)));
-    if op == Op::Sub && nums.len() == 1 {
+    if unary_neg && nums.len() == 1 {
         return match &nums[0] {
             Num::Long(n) => n
                 .checked_neg()
@@ -1622,11 +1580,7 @@ fn arith(op: Op, vals: &[RValue]) -> Res {
         let fs: Vec<f64> = vals.iter().map(to_f64).collect();
         let mut acc = fs[0];
         for f in &fs[1..] {
-            acc = match op {
-                Op::Add => acc + f,
-                Op::Sub => acc - f,
-                _ => acc * f,
-            };
+            acc = f_op(acc, *f);
         }
         return finite(acc, name);
     }
@@ -1634,25 +1588,52 @@ fn arith(op: Op, vals: &[RValue]) -> Res {
         let bs: Vec<BigInt> = vals.iter().filter_map(bigint_of).collect();
         let mut acc = bs[0].clone();
         for b in &bs[1..] {
-            acc = match op {
-                Op::Add => acc + b,
-                Op::Sub => acc - b,
-                _ => acc * b,
-            };
+            acc = b_op(acc, b);
         }
         return Ok(RValue::BigInt(acc));
     }
     let ls: Vec<i64> = vals.iter().filter_map(as_i64).collect();
     let mut acc = ls[0];
     for l in &ls[1..] {
-        acc = match op {
-            Op::Add => acc.checked_add(*l),
-            Op::Sub => acc.checked_sub(*l),
-            _ => acc.checked_mul(*l),
-        }
-        .ok_or_else(|| invalid(name, "integer overflow"))?;
+        acc = i_op(acc, *l).ok_or_else(|| invalid(name, "integer overflow"))?;
     }
     Ok(RValue::Long(acc))
+}
+
+fn arith_add(vals: &[RValue]) -> Res {
+    arith_fold(
+        "+",
+        0,
+        false,
+        vals,
+        |a, b| a + b,
+        |a, b| a + b,
+        i64::checked_add,
+    )
+}
+
+fn arith_sub(vals: &[RValue]) -> Res {
+    arith_fold(
+        "-",
+        0,
+        true,
+        vals,
+        |a, b| a - b,
+        |a, b| a - b,
+        i64::checked_sub,
+    )
+}
+
+fn arith_mul(vals: &[RValue]) -> Res {
+    arith_fold(
+        "*",
+        1,
+        false,
+        vals,
+        |a, b| a * b,
+        |a, b| a * b,
+        i64::checked_mul,
+    )
 }
 
 /// `/`: exact for integers that divide evenly, a decimal otherwise (`(/ 10 4)` is `2.5`);

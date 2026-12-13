@@ -225,6 +225,47 @@ fn a_program_that_asks_for_what_is_not_there_is_refused() {
 }
 
 #[test]
+fn unrelated_operators_do_not_pull_each_other_in_when_pruned() {
+    let runtime = runtime();
+    let link_one_op = |export: &str| {
+        let mut program = Program::new(&runtime);
+        let args = program.scratch(8);
+        let op = program.runtime(export);
+        let function = program.declare(Signature::new(&[], &[ValType::I32]));
+        let mut f = Function::new([]);
+        f.instruction(&Instruction::I32Const(args as i32));
+        f.instruction(&Instruction::I32Const(0));
+        f.instruction(&Instruction::Call(op));
+        f.instruction(&Instruction::End);
+        program.define(function, f, Some("run"));
+        let linked = link(&runtime, &program, true).expect("links");
+        validate(&linked.bytes);
+        linked
+    };
+    let uuid = link_one_op("rt_op_journal_random_uuid");
+    let time_parse = link_one_op("rt_op_time_parse");
+    // `journal-random-uuid` must not pull in `runtara.time` (`jiff`), and individual
+    // `time/*` operators must not pull each other in either.
+    assert!(
+        uuid.kept_functions + 150 < time_parse.kept_functions,
+        "journal_random_uuid kept {} funcs vs time_parse {} funcs",
+        uuid.kept_functions,
+        time_parse.kept_functions
+    );
+    assert!(
+        uuid.runtime_code_bytes + 30_000 < time_parse.runtime_code_bytes,
+        "journal_random_uuid kept {} bytes vs time_parse {} bytes",
+        uuid.runtime_code_bytes,
+        time_parse.runtime_code_bytes
+    );
+    let time_round = link_one_op("rt_op_time_round");
+    assert_ne!(
+        time_parse.runtime_code_bytes, time_round.runtime_code_bytes,
+        "time_parse and time_round should prune independently"
+    );
+}
+
+#[test]
 fn a_file_that_is_not_a_runtime_module_is_refused() {
     assert!(matches!(
         Runtime::parse(b"not wasm"),

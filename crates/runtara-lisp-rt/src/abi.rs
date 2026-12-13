@@ -191,18 +191,9 @@ unsafe fn text<'a>(ptr: *const u8, len: u32) -> Result<&'a str, String> {
 fn apply(function: impl FnOnce(Vec<RValue>) -> ops::Res, handles: &[Handle]) -> Handle {
     let result = values(handles).map(function);
     match result {
-        Ok(Err(OpError::Raised(error))) => raise(&error),
         Ok(result) => give(result.map_err(|e| e.to_string())),
         Err(reason) => give(Err(reason)),
     }
-}
-
-/// `fail` was called: its error starts unwinding, as an effect's would.
-#[inline(never)]
-fn raise(error: &Value) -> Handle {
-    let error = value::decode_exact(error).unwrap_or_else(|e| refusal_error(&e.0));
-    with(|runtime| runtime.raised = Some(Raised::Error(error)));
-    NO_HANDLE
 }
 
 macro_rules! export {
@@ -1472,6 +1463,39 @@ export! {
 // Operators
 // ============================================================================
 
+macro_rules! export_operator {
+    (fail, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_fail"))]
+        pub unsafe extern "C" fn fail(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            match values(unsafe { slice(args, len) }) {
+                Ok(mut vals) => {
+                    let error = if vals.is_empty() {
+                        RValue::Nil
+                    } else {
+                        vals.swap_remove(0)
+                    };
+                    with(|runtime| runtime.raised = Some(Raised::Error(error)));
+                    NO_HANDLE
+                }
+                Err(reason) => give(Err(reason)),
+            }
+        }
+    };
+    ($function:ident, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(
+                            target_arch = "wasm32",
+                            unsafe(export_name = concat!("rt_op_", stringify!($function)))
+                        )]
+        pub unsafe extern "C" fn $function(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            apply(ops::$function, unsafe { slice(args, len) })
+        }
+    };
+}
+
 macro_rules! export_operators {
     ($($variant:ident $name:literal => $function:ident,)*) => {
         /// One export for each operator, `rt_op_` and the operator's function name, taking
@@ -1480,15 +1504,7 @@ macro_rules! export_operators {
             use super::*;
 
             $(
-                #[doc = concat!("`", $name, "`.")]
-                #[cfg_attr(
-                    target_arch = "wasm32",
-                    unsafe(export_name = concat!("rt_op_", stringify!($function)))
-                )]
-                pub unsafe extern "C" fn $function(args: *const Handle, len: u32) -> Handle {
-                    // SAFETY: the caller's promise, as the module states it.
-                    apply(ops::$function, unsafe { slice(args, len) })
-                }
+                export_operator!($function, $name);
             )*
         }
 
@@ -2157,6 +2173,21 @@ mod tests {
             assert_eq!(rt_group_enter(3, std::ptr::null(), 0), 0);
         }
         plug::uninstall();
+    }
+
+    #[test]
+    fn fail_raises_values_directly_and_refuses_dead_handles() {
+        let set = call(rt_set, &[unsafe { rt_long(2) }, unsafe { rt_long(1) }]);
+        assert_eq!(call(op::fail, &[set]), NO_HANDLE);
+        let caught = unsafe { rt_catch() };
+        assert_eq!(call(op::set_pred, &[caught]), TRUE);
+        assert_eq!(call(op::eq, &[caught, set]), TRUE);
+
+        assert_eq!(call(op::fail, &[]), NO_HANDLE);
+        assert_eq!(unsafe { rt_catch() }, NIL);
+
+        assert_eq!(call(op::fail, &[4242]), NO_HANDLE);
+        assert!(error().unwrap().contains("4242"));
     }
 
     #[test]
