@@ -784,7 +784,11 @@ export! {
     /// Gives 1, or 0 with the reason kept.
     fn rt_tables(ptr: *const u8, len: u32) -> i32 {
         // SAFETY: the caller's promise.
-        match tables::Tables::parse(unsafe { slice(ptr, len) }) {
+        // Tables that could give two places one key are refused: their records could be
+        // replayed for, or deleted with, another place's.
+        match tables::Tables::parse(unsafe { slice(ptr, len) })
+            .and_then(|parsed| parsed.check_keys().map(|()| parsed))
+        {
             Ok(parsed) => {
                 tables::set(parsed);
                 1

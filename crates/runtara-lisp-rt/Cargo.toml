@@ -15,6 +15,8 @@ default = ["time"]
 time = ["dep:jiff"]
 
 [dependencies]
+# The keys records are stored under, made from these tables.
+runtara-durable-keys.workspace = true
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 # Values: exact big integers.
 num-bigint = "0.4"

@@ -29,7 +29,7 @@ use runtara_durable_keys as keys;
 use runtara_lisp_rt::hook::{
     After, Before, GroupEnter, GroupOutcome, Hook, Outcome, Place, Settled,
 };
-use runtara_lisp_rt::tables::{self, Tables};
+use runtara_lisp_rt::tables;
 
 /// Current binary envelope version for durable records.
 ///
@@ -221,26 +221,6 @@ pub struct Durable<S> {
     replayed: HashSet<(u32, Vec<u32>)>,
 }
 
-/// The program's tables, as the keys read them.
-struct View<'a>(&'a Tables);
-
-impl keys::Tables for View<'_> {
-    fn group(&self, id: u32) -> Option<keys::Group<'_>> {
-        self.0.groups.get(id as usize).map(|group| keys::Group {
-            step_id: &group.step_id,
-            parent: group.parent,
-            path: &group.path,
-        })
-    }
-
-    fn site(&self, site: u32) -> Option<keys::Site> {
-        self.0.sites.get(site as usize).map(|site| keys::Site {
-            group: site.group,
-            ordinal: site.ordinal,
-        })
-    }
-}
-
 /// The key a group's outcome is recorded under, in the running program: its step's frame
 /// path, such as `each-order~3.charge`.
 ///
@@ -249,7 +229,7 @@ impl keys::Tables for View<'_> {
 /// Where the program's tables do not describe the place. The compiler writes tables that
 /// describe every place it calls the hook with.
 pub fn group_key(group: Place<'_>) -> Vec<u8> {
-    tables::with(|tables| keys::group_key(group.id, group.path, &View(tables), None))
+    tables::with_keys(|tables| keys::group_key(group.id, group.path, tables, None))
         .unwrap_or_else(|e| panic!("group {}: {e}", group.id))
         .to_string()
         .into_bytes()
@@ -262,7 +242,7 @@ pub fn group_key(group: Place<'_>) -> Vec<u8> {
 ///
 /// As [`group_key`].
 pub fn site_key(site: Place<'_>) -> Vec<u8> {
-    tables::with(|tables| keys::site_key(site.id, site.path, &View(tables)))
+    tables::with_keys(|tables| keys::site_key(site.id, site.path, tables))
         .unwrap_or_else(|e| panic!("site {}: {e}", site.id))
         .to_string()
         .into_bytes()
@@ -397,6 +377,8 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    use runtara_lisp_rt::tables::{Entry, Tables};
+
     #[derive(Default)]
     struct Memory {
         records: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -424,7 +406,7 @@ mod tests {
     /// steps `save` and `notify` at the root. Sites 0 to 2 are outside every step, and site
     /// 3 is `charge`'s.
     fn plug() -> Durable<Memory> {
-        let group = |step_id: &str, parent, path: Vec<Option<u32>>| tables::Group {
+        let group = |step_id: &str, parent, path: Vec<Entry>| tables::Group {
             step_id: step_id.to_string(),
             kind: "Call".to_string(),
             effect: Some("store/get-order".to_string()),
@@ -436,22 +418,24 @@ mod tests {
             result_used: true,
             caught: false,
         };
-        let site = |group, ordinal| tables::Site {
+        let site = |group, ordinal, path: Vec<Entry>| tables::Site {
             effect: "store/get-order".to_string(),
             group,
             ordinal,
+            path,
             required: Vec::new(),
         };
+        // `charge` is the step of a parallel body inside a pass of `each-order`.
         tables::set(Tables {
             sites: vec![
-                site(None, 0),
-                site(None, 1),
-                site(None, 2),
-                site(Some(1), 0),
+                site(None, 0, vec![]),
+                site(None, 1, vec![]),
+                site(None, 2, vec![]),
+                site(Some(1), 0, vec![Entry::Pass(0), Entry::Branch]),
             ],
             groups: vec![
                 group("each-order", None, vec![]),
-                group("charge", Some(0), vec![Some(0), None]),
+                group("charge", Some(0), vec![Entry::Pass(0), Entry::Branch]),
                 group("save", None, vec![]),
                 group("notify", None, vec![]),
             ],

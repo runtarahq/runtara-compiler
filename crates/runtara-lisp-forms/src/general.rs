@@ -223,6 +223,18 @@ impl GExpr {
         }
     }
 
+    /// Whether this expression is a step, maybe inside groups that are no step (a `try`): a
+    /// parallel body that is one names itself after it.
+    pub fn is_step(&self) -> bool {
+        match self {
+            Self::Group { step: Some(_), .. } => true,
+            Self::Group {
+                step: None, body, ..
+            } => body.is_step(),
+            _ => false,
+        }
+    }
+
     /// Whether this expression is, or holds, an effect call or a deadline (which reads the clock effect).
     pub fn has_effect(&self) -> bool {
         let mut found = false;

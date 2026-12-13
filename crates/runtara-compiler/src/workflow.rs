@@ -61,9 +61,10 @@ pub enum CompileError {
     /// A step's id is no step ID (`runtara_durable_keys::validate_step_id`): a kernel an
     /// embedder made, or a form of its own, named it so.
     StepId(String),
-    /// Two sibling branches of a `GExpr::Parallel` introduce the same direct-child step ID
-    /// under the same enclosing step, which would collide on durability keys.
-    DuplicateParallelStep(String),
+    /// The program has a shape its durability keys cannot follow. Says which.
+    Tree(String),
+    /// The tables the program makes could give two places one key. Says why.
+    Tables(String),
     /// The runtime module cannot be linked with, or the emitted code did not link.
     Link(LinkError),
 }
@@ -87,10 +88,8 @@ impl fmt::Display for CompileError {
                  characters",
                 runtara_durable_keys::MAX_STEP_ID_LEN
             ),
-            Self::DuplicateParallelStep(id) => write!(
-                f,
-                "duplicate step ID `{id}` across sibling branches of a parallel block"
-            ),
+            Self::Tree(what) => write!(f, "durability keys cannot follow {what}"),
+            Self::Tables(why) => write!(f, "{why}"),
             Self::Link(e) => write!(f, "{e}"),
         }
     }
@@ -378,7 +377,7 @@ pub fn compile_kernel_carrying_with_runtime(
     keep: &[&str],
     carried: Option<&str>,
 ) -> Result<Compiled, CompileError> {
-    check_parallel_step_ids(body)?;
+    check_tree(body)?;
     let optimized = crate::opt::optimize(body);
     let has_plug = rt.exports_function("rt_plug_install");
 
@@ -408,6 +407,8 @@ pub fn compile_kernel_carrying_with_runtime(
     {
         return Err(CompileError::StepId(group.step_id.clone()));
     }
+    // And no two places share a key: refused here as the runtime module refuses it.
+    module.tables.check_keys().map_err(CompileError::Tables)?;
     module.tables.carried = carried.map(str::to_string);
     let tables = if module.tables.sites.is_empty()
         && module.tables.groups.is_empty()
@@ -536,271 +537,53 @@ fn emit_run(
     program.define(entry, f, Some("run"));
 }
 
-/// Reject any `GExpr::Parallel` where two sibling branches introduce the same direct-child
-/// step ID under the same enclosing step: parallel branches omit positional branch indices
-/// from durability keys, so duplicate sibling step IDs would overwrite each other's records.
-fn check_parallel_step_ids(expr: &GExpr) -> Result<(), CompileError> {
+/// Refuse a program whose shape its durability keys cannot follow: a loop or mapping form with
+/// no step around it (its passes would share one key), an effect or a step inside a pure loop
+/// (whose passes have no place in the path at all), and a parallel form's body that is not a
+/// step of its own (its number is left out of the key, so its step's name must tell it apart).
+/// The tables the program makes are checked as well, after it is emitted:
+/// [`runtara_durable_keys::check_tables`].
+fn check_tree(body: &GExpr) -> Result<(), CompileError> {
     use std::collections::HashSet;
 
-    fn collect_direct_steps<'a>(expr: &'a GExpr, out: &mut HashSet<&'a str>) {
-        match expr {
-            GExpr::Group {
-                step: Some(step), ..
-            } => {
-                out.insert(&step.id);
-            }
-            GExpr::Group {
-                step: None,
-                handler,
-                body,
-            } => {
-                collect_direct_steps(body, out);
-                if let Some(h) = handler {
-                    collect_direct_steps(&h.body, out);
+    let refuse = |what: &str| Err(CompileError::Tree(what.to_string()));
+    // the loops and mapping forms some step is around
+    let mut stepped: HashSet<*const GExpr> = HashSet::new();
+    body.walk(&mut |e| {
+        if let GExpr::Group {
+            step: Some(_),
+            body,
+            ..
+        } = e
+        {
+            body.walk(&mut |inner| {
+                if matches!(inner, GExpr::Loop { .. } | GExpr::Each { .. }) {
+                    stepped.insert(inner as *const GExpr);
                 }
-            }
-            GExpr::Lit { .. }
-            | GExpr::Kw { .. }
-            | GExpr::Big { .. }
-            | GExpr::Ref { .. }
-            | GExpr::Local { .. } => {}
-            GExpr::Vector { items } | GExpr::Set { items } | GExpr::Recur { args: items } => {
-                for item in items {
-                    collect_direct_steps(item, out);
-                }
-            }
-            GExpr::Entries { entries } => {
-                for (k, v) in entries {
-                    collect_direct_steps(k, out);
-                    collect_direct_steps(v, out);
-                }
-            }
-            GExpr::GetKey {
-                target, default, ..
-            } => {
-                collect_direct_steps(target, out);
-                if let Some(d) = default {
-                    collect_direct_steps(d, out);
-                }
-            }
-            GExpr::Call { args, .. } => {
-                for arg in args {
-                    collect_direct_steps(arg, out);
-                }
-            }
-            GExpr::Coll {
-                body,
-                collection,
-                init,
-                ..
-            } => {
-                if let Some(i) = init {
-                    collect_direct_steps(i, out);
-                }
-                collect_direct_steps(collection, out);
-                collect_direct_steps(body, out);
-            }
-            GExpr::Let { bindings, body } | GExpr::Iterate { bindings, body } => {
-                for b in bindings {
-                    collect_pattern_defaults(&b.pattern, out);
-                    collect_direct_steps(&b.value, out);
-                }
-                collect_direct_steps(body, out);
-            }
-            GExpr::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                collect_direct_steps(cond, out);
-                collect_direct_steps(then_branch, out);
-                if let Some(e) = else_branch {
-                    collect_direct_steps(e, out);
-                }
-            }
-            GExpr::Effect(call) => {
-                collect_direct_steps(&call.input, out);
-                if let Some(opt) = &call.options {
-                    collect_direct_steps(opt, out);
-                }
-            }
-            GExpr::Deadline { millis, body } => {
-                collect_direct_steps(millis, out);
-                collect_direct_steps(body, out);
-            }
-            GExpr::Loop {
-                condition, body, ..
-            } => {
-                collect_direct_steps(condition, out);
-                collect_direct_steps(body, out);
-            }
-            GExpr::Each {
-                collection, body, ..
-            } => {
-                collect_direct_steps(collection, out);
-                collect_direct_steps(body, out);
-            }
-            GExpr::Parallel { bodies } => {
-                for (_, body) in bodies {
-                    collect_direct_steps(body, out);
-                }
+            });
+        }
+    });
+    let mut problem: Option<&str> = None;
+    body.walk(&mut |e| match e {
+        GExpr::Loop { .. } | GExpr::Each { .. } if !stepped.contains(&(e as *const GExpr)) => {
+            problem.get_or_insert("a loop or mapping form with no step around it");
+        }
+        GExpr::Iterate { .. } => {
+            let mut effectful = false;
+            e.walk(&mut |inner| {
+                effectful |= matches!(inner, GExpr::Effect(_) | GExpr::Group { step: Some(_), .. })
+            });
+            if effectful {
+                problem.get_or_insert("an effect or a step inside a pure loop");
             }
         }
+        GExpr::Parallel { bodies } if bodies.iter().any(|(_, body)| !body.is_step()) => {
+            problem.get_or_insert("a parallel body that is not a step of its own");
+        }
+        _ => {}
+    });
+    match problem {
+        Some(what) => refuse(what),
+        None => Ok(()),
     }
-
-    fn collect_pattern_defaults<'a>(
-        pattern: &'a runtara_lisp_forms::GPattern,
-        out: &mut HashSet<&'a str>,
-    ) {
-        match pattern {
-            runtara_lisp_forms::GPattern::Wildcard | runtara_lisp_forms::GPattern::Ident { .. } => {
-            }
-            runtara_lisp_forms::GPattern::Keys { defaults, .. } => {
-                for d in defaults.values() {
-                    collect_direct_steps(d, out);
-                }
-            }
-            runtara_lisp_forms::GPattern::Vector { items, rest } => {
-                for item in items {
-                    collect_pattern_defaults(item, out);
-                }
-                if let Some(r) = rest {
-                    collect_pattern_defaults(r, out);
-                }
-            }
-        }
-    }
-
-    fn walk(expr: &GExpr) -> Result<(), CompileError> {
-        if let GExpr::Parallel { bodies } = expr {
-            let mut seen: HashSet<&str> = HashSet::new();
-            for (_, body) in bodies {
-                let mut branch_steps: HashSet<&str> = HashSet::new();
-                collect_direct_steps(body, &mut branch_steps);
-                for id in branch_steps {
-                    if !seen.insert(id) {
-                        return Err(CompileError::DuplicateParallelStep(id.to_string()));
-                    }
-                }
-            }
-        }
-        match expr {
-            GExpr::Lit { .. }
-            | GExpr::Kw { .. }
-            | GExpr::Big { .. }
-            | GExpr::Ref { .. }
-            | GExpr::Local { .. } => {}
-            GExpr::Vector { items } | GExpr::Set { items } | GExpr::Recur { args: items } => {
-                for item in items {
-                    walk(item)?;
-                }
-            }
-            GExpr::Entries { entries } => {
-                for (k, v) in entries {
-                    walk(k)?;
-                    walk(v)?;
-                }
-            }
-            GExpr::GetKey {
-                target, default, ..
-            } => {
-                walk(target)?;
-                if let Some(d) = default {
-                    walk(d)?;
-                }
-            }
-            GExpr::Call { args, .. } => {
-                for arg in args {
-                    walk(arg)?;
-                }
-            }
-            GExpr::Coll {
-                body,
-                collection,
-                init,
-                ..
-            } => {
-                if let Some(i) = init {
-                    walk(i)?;
-                }
-                walk(collection)?;
-                walk(body)?;
-            }
-            GExpr::Let { bindings, body } | GExpr::Iterate { bindings, body } => {
-                for b in bindings {
-                    walk_pattern(&b.pattern)?;
-                    walk(&b.value)?;
-                }
-                walk(body)?;
-            }
-            GExpr::If {
-                cond,
-                then_branch,
-                else_branch,
-            } => {
-                walk(cond)?;
-                walk(then_branch)?;
-                if let Some(e) = else_branch {
-                    walk(e)?;
-                }
-            }
-            GExpr::Effect(call) => {
-                walk(&call.input)?;
-                if let Some(opt) = &call.options {
-                    walk(opt)?;
-                }
-            }
-            GExpr::Deadline { millis, body } => {
-                walk(millis)?;
-                walk(body)?;
-            }
-            GExpr::Loop {
-                condition, body, ..
-            } => {
-                walk(condition)?;
-                walk(body)?;
-            }
-            GExpr::Each {
-                collection, body, ..
-            } => {
-                walk(collection)?;
-                walk(body)?;
-            }
-            GExpr::Parallel { bodies } => {
-                for (_, body) in bodies {
-                    walk(body)?;
-                }
-            }
-            GExpr::Group { handler, body, .. } => {
-                walk(body)?;
-                if let Some(h) = handler {
-                    walk(&h.body)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn walk_pattern(pattern: &runtara_lisp_forms::GPattern) -> Result<(), CompileError> {
-        match pattern {
-            runtara_lisp_forms::GPattern::Wildcard | runtara_lisp_forms::GPattern::Ident { .. } => {
-            }
-            runtara_lisp_forms::GPattern::Keys { defaults, .. } => {
-                for d in defaults.values() {
-                    walk(d)?;
-                }
-            }
-            runtara_lisp_forms::GPattern::Vector { items, rest } => {
-                for item in items {
-                    walk_pattern(item)?;
-                }
-                if let Some(r) = rest {
-                    walk_pattern(r)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    walk(expr)
 }
