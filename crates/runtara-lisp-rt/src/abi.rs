@@ -349,11 +349,8 @@ export! {
     fn rt_set(items: *const Handle, len: u32) -> Handle {
         // SAFETY: the caller's promise.
         give(values(unsafe { slice(items, len) }).map(|items| {
-            let mut set = RSet::new();
-            for item in items {
-                set.conj(item);
-            }
-            RValue::Set(set)
+            let count = items.len();
+            RValue::Set(RSet::from_items(items, count))
         }))
     }
 }
@@ -363,12 +360,9 @@ export! {
     fn rt_map(entries: *const Handle, pairs: u32) -> Handle {
         // SAFETY: the caller's promise; an entry is two handles.
         give(values(unsafe { slice(entries, pairs.saturating_mul(2)) }).map(|flat| {
-            let mut map = RMap::new();
             let mut flat = flat.into_iter();
-            while let (Some(k), Some(v)) = (flat.next(), flat.next()) {
-                map.assoc(k, v);
-            }
-            RValue::Map(map)
+            let pair_iter = std::iter::from_fn(|| Some((flat.next()?, flat.next()?)));
+            RValue::Map(RMap::from_pairs(pair_iter, pairs as usize))
         }))
     }
 }
@@ -507,7 +501,7 @@ export! {
         };
         with(|runtime| {
             let found = match runtime.handles.get(map).map(|v| &**v) {
-                Some(RValue::Map(m)) => m.get(&RValue::Str(key.to_string().into())).cloned(),
+                Some(RValue::Map(m)) => m.get_str(key).cloned(),
                 _ => None,
             };
             match found {
@@ -682,11 +676,10 @@ fn with_step_id(error: RValue, site: u32) -> RValue {
 
 /// An error value as the bytes a plug or the embedder is given: its JSON.
 fn bytes_of_error(error: &RValue) -> Vec<u8> {
-    match value::encode(error) {
-        Ok(json) => json.to_string().into_bytes(),
-        Err(e) => value::encode(&refusal_error(&e.0))
+    match value::encode_to_string(error) {
+        Ok(json) => json.into_bytes(),
+        Err(e) => value::encode_to_string(&refusal_error(&e.0))
             .expect("an error of strings encodes")
-            .to_string()
             .into_bytes(),
     }
 }
@@ -742,19 +735,15 @@ export! {
         let prepared = (|| -> Result<(RValue, Vec<u8>), RValue> {
             let refused = |reason: String| refusal_error(&reason);
             let input_val = value_of(input).map_err(refused)?;
-            let mut envelope = serde_json::Map::new();
-            envelope.insert(
-                "input".to_string(),
-                value::encode(&input_val).map_err(|e| refused(e.0))?,
-            );
+            let mut buf = String::from("{\"input\":");
+            value::encode_into(&mut buf, &input_val).map_err(|e| refused(e.0))?;
             if options != NO_HANDLE {
                 let options = value_of(options).map_err(refused)?;
-                envelope.insert(
-                    "options".to_string(),
-                    value::encode(&options).map_err(|e| refused(e.0))?,
-                );
+                buf.push_str(",\"options\":");
+                value::encode_into(&mut buf, &options).map_err(|e| refused(e.0))?;
             }
-            Ok((input_val, Value::Object(envelope).to_string().into_bytes()))
+            buf.push('}');
+            Ok((input_val, buf.into_bytes()))
         })();
         let (input_val, arguments) = match prepared {
             Ok(pair) => pair,
@@ -955,7 +944,7 @@ export! {
             After::Continue(Outcome::Value(bytes)) => {
                 let decoded = serde_json::from_slice::<Value>(&bytes)
                     .map_err(|e| format!("an effect's value is not JSON: {e}"))
-                    .and_then(|json| value::decode(&json).map_err(|e| e.0));
+                    .and_then(|json| value::decode_owned(json).map_err(|e| e.0));
                 match decoded {
                     Ok(value) => return with(|runtime| runtime.handles.put(value)),
                     Err(reason) => Raised::Error(refusal_error(&reason)),
@@ -1332,7 +1321,7 @@ export! {
             }
             GroupEnter::Skip(GroupOutcome::Value(bytes)) => serde_json::from_slice::<Value>(&bytes)
                 .map_err(|e| e.to_string())
-                .and_then(|stored| value::decode_exact(&stored).map_err(|e| e.0))
+                .and_then(|stored| value::decode_exact_owned(stored).map_err(|e| e.0))
                 .map_err(|reason| {
                     refusal_error(&format!("a group's recorded value does not read: {reason}"))
                 }),
@@ -1382,7 +1371,7 @@ export! {
                 return runtime
                     .handles
                     .get(value)
-                    .map(|v| GroupOutcome::Value(value::encode_exact(v).to_string().into_bytes()));
+                    .map(|v| GroupOutcome::Value(value::encode_exact_to_string(v).into_bytes()));
             }
             // A refusal becomes the error it would be caught as.
             if runtime.raised.is_none()
@@ -1415,7 +1404,7 @@ export! {
         // SAFETY: the caller's promise.
         give(unsafe { text(ptr, len) }.and_then(|json| {
             let parsed = serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
-            value::decode(&parsed).map_err(|e| e.0)
+            value::decode_owned(parsed).map_err(|e| e.0)
         }))
     }
 }
@@ -1426,7 +1415,7 @@ export! {
         // SAFETY: the caller's promise.
         give(unsafe { text(ptr, len) }.and_then(|json| {
             let parsed = serde_json::from_str(json).map_err(|e| format!("invalid JSON: {e}"))?;
-            value::decode_literal(&parsed).map_err(|e| e.0)
+            value::decode_literal_owned(parsed).map_err(|e| e.0)
         }))
     }
 }
@@ -1435,7 +1424,9 @@ export! {
     /// A value leaving the program, as a string value of its JSON text.
     fn rt_json_encode(handle: Handle) -> Handle {
         give(value_of(handle).and_then(|v| {
-            value::encode(&v).map(|json| RValue::Str(json.to_string().into())).map_err(|e| e.0)
+            value::encode_to_string(&v)
+                .map(|json| RValue::Str(json.into()))
+                .map_err(|e| e.0)
         }))
     }
 }
@@ -1444,7 +1435,7 @@ export! {
     /// A value to store, as a string value of its exact encoding: what JSON would change (a
     /// set, a map's key order, a key that is not a string) is kept.
     fn rt_exact_encode(handle: Handle) -> Handle {
-        give(value_of(handle).map(|v| RValue::Str(value::encode_exact(&v).to_string().into())))
+        give(value_of(handle).map(|v| RValue::Str(value::encode_exact_to_string(&v).into())))
     }
 }
 
@@ -1454,7 +1445,7 @@ export! {
         // SAFETY: the caller's promise.
         give(unsafe { text(ptr, len) }.and_then(|stored| {
             let parsed = serde_json::from_str(stored).map_err(|e| format!("invalid store: {e}"))?;
-            value::decode_exact(&parsed).map_err(|e| e.0)
+            value::decode_exact_owned(parsed).map_err(|e| e.0)
         }))
     }
 }

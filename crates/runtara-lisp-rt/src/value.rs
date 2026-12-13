@@ -7,10 +7,12 @@
 //! Values cross into and out of an evaluation as JSON, through [`decode`] and [`encode`]: the
 //! boundary rule.
 
+use std::borrow::{Borrow, Cow};
 use std::cell::{OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::fmt::Write as _;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
 use num_bigint::{BigInt, Sign};
@@ -252,8 +254,26 @@ impl std::fmt::Debug for RVector {
 // ============================================================================
 
 /// A value used as a map key or set member: hashed by [`hasheq`], compared by [`equiv`].
+#[repr(transparent)]
 #[derive(Debug, Clone)]
 pub struct RKey(pub RValue);
+
+/// Borrowed view of an [`RValue`] for zero-clone lookups in `HashMap<RKey, _>`.
+#[repr(transparent)]
+struct RKeyRef(RValue);
+
+impl RKeyRef {
+    fn new(v: &RValue) -> &Self {
+        // SAFETY: `RKeyRef` is `#[repr(transparent)]` over `RValue`.
+        unsafe { &*(std::ptr::from_ref(v) as *const Self) }
+    }
+}
+
+impl Borrow<RKeyRef> for RKey {
+    fn borrow(&self) -> &RKeyRef {
+        RKeyRef::new(&self.0)
+    }
+}
 
 impl PartialEq for RKey {
     fn eq(&self, other: &Self) -> bool {
@@ -268,6 +288,73 @@ impl Hash for RKey {
         state.write_i32(hasheq(&self.0));
     }
 }
+
+impl PartialEq for RKeyRef {
+    fn eq(&self, other: &Self) -> bool {
+        equiv(&self.0, &other.0)
+    }
+}
+
+impl Eq for RKeyRef {}
+
+impl Hash for RKeyRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_i32(hasheq(&self.0));
+    }
+}
+
+/// Deterministic hasher for [`RKey`], whose `Hash` implementation already emits a
+/// Murmur3-mixed `i32` (`hasheq`). Avoids SipHash and `std::hash::RandomState` TLS overhead.
+#[derive(Default)]
+struct HasheqHasher(u64);
+
+impl Hasher for HasheqHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x100_0000_01b3)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        // Spread the 32-bit Murmur3 hash across 64 bits so hashbrown's top-7-bit H2 tag
+        // and low-bit bucket index both carry full entropy.
+        self.0 = u64::from(i as u32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+/// Up to this many log entries, `RMap` scans `cells` linearly without allocating a `HashMap`.
+const SMALL_MAP_LIMIT: usize = 8;
+
+/// Positions of one key in a `Log`, inline for the common single-write case.
+enum Pos {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl Pos {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(at) => std::slice::from_ref(at),
+            Self::Many(list) => list,
+        }
+    }
+
+    fn push(&mut self, at: u32) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, at]),
+            Self::Many(list) => list.push(at),
+        }
+    }
+}
+
+type KeyIndex = HashMap<RKey, Pos, BuildHasherDefault<HasheqHasher>>;
 
 /// A map: it iterates in insertion order (a new key goes last; an existing key keeps its place).
 ///
@@ -297,9 +384,9 @@ struct Log {
     /// The entries, in the order they were written. A place is written once.
     /// An entry with no value says the key was taken out there.
     cells: Box<[OnceCell<Entry>]>,
-    /// Where each key's entries are, in order. Of those a map sees, the last gives the key
-    /// its value, and the first since the key was last taken out its place among the keys.
-    index: RefCell<HashMap<RKey, Vec<u32>>>,
+    /// Where each key's entries are, in order. `None` while every written cell sits below
+    /// `SMALL_MAP_LIMIT`; populated lazily once a log grows beyond that threshold.
+    index: RefCell<Option<KeyIndex>>,
 }
 
 #[allow(clippy::mutable_key_type)]
@@ -308,20 +395,75 @@ impl RMap {
         Self::default()
     }
 
-    /// A map of `entries`, whose keys differ, with room for as many again.
+    /// A map of `entries`, whose keys are already unique, with room to grow in place.
+    pub(crate) fn from_unique(entries: Vec<(RKey, RValue)>) -> Self {
+        Self::of(entries)
+    }
+
+    /// A map built from key/value pairs that may repeat keys (later value wins, first key keeps
+    /// its insertion position).
+    pub(crate) fn from_pairs(
+        pairs: impl IntoIterator<Item = (RValue, RValue)>,
+        len_hint: usize,
+    ) -> Self {
+        if len_hint <= SMALL_MAP_LIMIT {
+            let mut entries: Vec<(RKey, RValue)> = Vec::with_capacity(len_hint);
+            for (k, v) in pairs {
+                if let Some((_, existing)) = entries.iter_mut().find(|(ek, _)| equiv(&ek.0, &k)) {
+                    *existing = v;
+                } else {
+                    entries.push((RKey(k), v));
+                }
+            }
+            return Self::of(entries);
+        }
+        let mut entries: Vec<(RKey, RValue)> = Vec::with_capacity(len_hint);
+        let mut seen: HashMap<RKey, usize, BuildHasherDefault<HasheqHasher>> =
+            HashMap::with_capacity_and_hasher(len_hint, BuildHasherDefault::default());
+        for (k, v) in pairs {
+            if let Some(&pos) = seen.get(RKeyRef::new(&k)) {
+                entries[pos].1 = v;
+            } else {
+                let pos = entries.len();
+                let key = RKey(k);
+                seen.insert(key.clone(), pos);
+                entries.push((key, v));
+            }
+        }
+        Self::of(entries)
+    }
+
+    /// A map of `entries`, whose keys differ, with room to grow in place.
     fn of(entries: Vec<(RKey, RValue)>) -> Self {
         let count = entries.len();
-        let mut index: HashMap<RKey, Vec<u32>> = HashMap::with_capacity(count * 2);
-        for (at, (key, _)) in entries.iter().enumerate() {
-            index.insert(key.clone(), vec![at as u32]);
+        if count == 0 {
+            return Self::new();
         }
-        let mut cells: Vec<OnceCell<Entry>> = Vec::with_capacity((count + 1) * 2);
+        let index = if count > SMALL_MAP_LIMIT {
+            let mut map: KeyIndex =
+                HashMap::with_capacity_and_hasher(count * 2, BuildHasherDefault::default());
+            for (at, (key, _)) in entries.iter().enumerate() {
+                map.insert(key.clone(), Pos::One(at as u32));
+            }
+            Some(map)
+        } else {
+            None
+        };
+        // Give small maps room up to `SMALL_MAP_LIMIT` (at least 2 free slots) so subsequent
+        // `assoc`s (like `(assoc o :total ...)`) stay in-place and index-free; larger maps keep
+        // amortized doubling.
+        let cap = if count <= SMALL_MAP_LIMIT {
+            (count + 2).max(SMALL_MAP_LIMIT)
+        } else {
+            (count + 1) * 2
+        };
+        let mut cells: Vec<OnceCell<Entry>> = Vec::with_capacity(cap);
         cells.extend(
             entries
                 .into_iter()
                 .map(|(key, value)| OnceCell::from((key, Some(value)))),
         );
-        cells.resize_with(cells.capacity(), OnceCell::new);
+        cells.resize_with(cap, OnceCell::new);
         Self {
             log: Rc::new(Log {
                 cells: cells.into(),
@@ -364,15 +506,51 @@ impl RMap {
     }
 
     pub fn get(&self, key: &RValue) -> Option<&RValue> {
-        let (_, at) = {
+        if self.count == 0 {
+            return None;
+        }
+        let at = {
             let index = self.log.index.borrow();
-            self.seen(index.get(&RKey(key.clone()))?)?
+            match index.as_ref() {
+                Some(map) => self.seen(map.get(RKeyRef::new(key))?.as_slice())?.1,
+                None => {
+                    for at in (0..self.upto).rev() {
+                        let entry = self.entry(at);
+                        if equiv(&entry.0.0, key) {
+                            return entry.1.as_ref();
+                        }
+                    }
+                    return None;
+                }
+            }
         };
         self.entry(at).1.as_ref()
     }
 
+    /// Look up a string key without allocating when the map is small.
+    pub fn get_str(&self, key: &str) -> Option<&RValue> {
+        if self.count == 0 {
+            return None;
+        }
+        let has_index = self.log.index.borrow().is_some();
+        if !has_index {
+            for at in (0..self.upto).rev() {
+                let entry = self.entry(at);
+                if matches!(&entry.0.0, RValue::Str(s) if &**s == key) {
+                    return entry.1.as_ref();
+                }
+            }
+            return None;
+        }
+        self.get(&RValue::Str(Rc::from(key)))
+    }
+
     pub fn contains(&self, key: &RValue) -> bool {
         self.get(key).is_some()
+    }
+
+    pub fn contains_str(&self, key: &str) -> bool {
+        self.get_str(key).is_some()
     }
 
     /// Write `entry` after the last this map sees, when that place is free. It is not when
@@ -384,12 +562,34 @@ impl RMap {
         if let Err(entry) = cell.set(entry) {
             return Some(entry);
         }
-        self.log
-            .index
-            .borrow_mut()
-            .entry(self.entry(self.upto).0.clone())
-            .or_default()
-            .push(self.upto as u32);
+        let at = self.upto;
+        let mut index = self.log.index.borrow_mut();
+        if let Some(map) = index.as_mut() {
+            let key = self.entry(at).0.clone();
+            match map.get_mut(&key) {
+                Some(pos) => pos.push(at as u32),
+                None => {
+                    map.insert(key, Pos::One(at as u32));
+                }
+            }
+        } else if at >= SMALL_MAP_LIMIT {
+            let mut map: KeyIndex = HashMap::with_capacity_and_hasher(
+                self.log.cells.len(),
+                BuildHasherDefault::default(),
+            );
+            for i in 0..=at {
+                if let Some(written) = self.log.cells[i].get() {
+                    match map.get_mut(&written.0) {
+                        Some(pos) => pos.push(i as u32),
+                        None => {
+                            map.insert(written.0.clone(), Pos::One(i as u32));
+                        }
+                    }
+                }
+            }
+            *index = Some(map);
+        }
+        drop(index);
         self.upto += 1;
         None
     }
@@ -399,6 +599,13 @@ impl RMap {
         let new = !self.contains(&key);
         if let Some(entry) = self.write((RKey(key), Some(value))) {
             // The entries this map sees go to a log of its own, which has room.
+            if self.count == 0 {
+                let (k, Some(v)) = entry else {
+                    unreachable!("assoc always writes Some(value)");
+                };
+                *self = Self::of(vec![(k, v)]);
+                return;
+            }
             *self = Self::of(self.owned());
             let left = self.write(entry);
             debug_assert!(left.is_none(), "a new log has room");
@@ -422,37 +629,88 @@ impl RMap {
     }
 
     fn owned(&self) -> Vec<(RKey, RValue)> {
-        self.iter()
-            .into_iter()
-            .map(|(key, value)| (RKey(key.clone()), value.clone()))
-            .collect()
+        let mut out = Vec::with_capacity(self.count);
+        self.for_each(|key, value| out.push((RKey(key.clone()), value.clone())));
+        out
     }
 
-    /// The entries in insertion order.
-    pub fn iter(&self) -> Vec<(&RValue, &RValue)> {
-        // With an entry for each key, the log is the entries.
+    /// Call `f` for each live entry in insertion order, stopping early if `f` returns `false`.
+    /// Does not allocate when the log has no overwritten/removed entries or is small.
+    pub fn all_entries<'a>(&'a self, mut f: impl FnMut(&'a RValue, &'a RValue) -> bool) -> bool {
+        if self.count == 0 {
+            return true;
+        }
         if self.upto == self.count {
-            return (0..self.upto)
-                .filter_map(|at| {
-                    let (key, value) = self.entry(at);
-                    Some((&key.0, value.as_ref()?))
-                })
-                .collect();
+            for at in 0..self.upto {
+                let (key, value) = self.entry(at);
+                if let Some(value) = value
+                    && !f(&key.0, value)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
         let index = self.log.index.borrow();
-        let mut out = Vec::with_capacity(self.count);
+        if let Some(map) = index.as_ref() {
+            for at in 0..self.upto {
+                let (key, _) = self.entry(at);
+                let Some((place, latest)) = self.seen(map[key].as_slice()) else {
+                    continue;
+                };
+                if place != at {
+                    continue;
+                }
+                if let Some(value) = &self.entry(latest).1
+                    && !f(&key.0, value)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        drop(index);
+        // Small map (`self.upto <= SMALL_MAP_LIMIT`) with updates or removals.
         for at in 0..self.upto {
             let (key, _) = self.entry(at);
-            let Some((place, latest)) = self.seen(&index[key]) else {
+            let mut found = None;
+            for i in 0..self.upto {
+                let (k2, v2) = self.entry(i);
+                if equiv(&k2.0, &key.0) {
+                    found = match (v2, found) {
+                        (None, _) => None,
+                        (Some(_), None) => Some((i, i)),
+                        (Some(_), Some((place, _))) => Some((place, i)),
+                    };
+                }
+            }
+            let Some((place, latest)) = found else {
                 continue;
             };
             if place != at {
                 continue;
             }
-            if let Some(value) = &self.entry(latest).1 {
-                out.push((&key.0, value));
+            if let Some(value) = &self.entry(latest).1
+                && !f(&key.0, value)
+            {
+                return false;
             }
         }
+        true
+    }
+
+    /// Call `f` for each live entry in insertion order without allocating.
+    pub fn for_each<'a>(&'a self, mut f: impl FnMut(&'a RValue, &'a RValue)) {
+        self.all_entries(|k, v| {
+            f(k, v);
+            true
+        });
+    }
+
+    /// The entries in insertion order.
+    pub fn iter(&self) -> Vec<(&RValue, &RValue)> {
+        let mut out = Vec::with_capacity(self.count);
+        self.for_each(|k, v| out.push((k, v)));
         out
     }
 }
@@ -487,6 +745,17 @@ impl RSet {
         self.members.contains(value)
     }
 
+    pub fn contains_str(&self, value: &str) -> bool {
+        self.members.contains_str(value)
+    }
+
+    /// Build a set from items in one pass.
+    pub(crate) fn from_items(items: impl IntoIterator<Item = RValue>, len_hint: usize) -> Self {
+        Self {
+            members: RMap::from_pairs(items.into_iter().map(|x| (x, RValue::Nil)), len_hint),
+        }
+    }
+
     pub fn conj(&mut self, value: RValue) {
         if !self.members.contains(&value) {
             self.members.assoc(value, RValue::Nil);
@@ -497,12 +766,14 @@ impl RSet {
         self.members.dissoc(value);
     }
 
+    pub fn for_each<'a>(&'a self, mut f: impl FnMut(&'a RValue)) {
+        self.members.for_each(|member, _| f(member));
+    }
+
     pub fn iter(&self) -> Vec<&RValue> {
-        self.members
-            .iter()
-            .into_iter()
-            .map(|(member, _)| member)
-            .collect()
+        let mut out = Vec::with_capacity(self.members.len());
+        self.for_each(|member| out.push(member));
+        out
     }
 }
 
@@ -531,12 +802,9 @@ pub fn equiv(a: &RValue, b: &RValue) -> bool {
         (Str(x), Str(y)) => x == y,
         (Vector(x), Vector(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| equiv(p, q)),
         (Map(x), Map(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .into_iter()
-                    .all(|(k, v)| y.get(k).is_some_and(|w| equiv(v, w)))
+            x.len() == y.len() && x.all_entries(|k, v| y.get(k).is_some_and(|w| equiv(v, w)))
         }
-        (Set(x), Set(y)) => x.len() == y.len() && x.iter().into_iter().all(|k| y.contains(k)),
+        (Set(x), Set(y)) => x.len() == y.len() && x.members.all_entries(|k, _| y.contains(k)),
         _ => false,
     }
 }
@@ -615,16 +883,6 @@ fn hash_ordered<'a>(items: impl Iterator<Item = &'a RValue>) -> i32 {
     mix_coll_hash(hash, n)
 }
 
-fn hash_unordered(hashes: impl Iterator<Item = i32>) -> i32 {
-    let mut hash = 0i32;
-    let mut n = 0u32;
-    for h in hashes {
-        hash = hash.wrapping_add(h);
-        n += 1;
-    }
-    mix_coll_hash(hash, n)
-}
-
 /// Java's `BigInteger.hashCode`.
 fn big_integer_hash(n: &BigInt) -> i32 {
     let (sign, digits) = n.to_u32_digits();
@@ -663,12 +921,24 @@ pub fn hasheq(v: &RValue) -> i32 {
         },
         RValue::Str(s) => hash_int(java_string_hash(s)),
         RValue::Vector(items) => hash_ordered(items.iter()),
-        RValue::Set(set) => hash_unordered(set.iter().into_iter().map(hasheq)),
-        RValue::Map(map) => hash_unordered(
-            map.iter()
-                .into_iter()
-                .map(|(k, v)| hash_ordered([k, v].into_iter())),
-        ),
+        RValue::Set(set) => {
+            let mut hash = 0i32;
+            let mut n = 0u32;
+            set.for_each(|item| {
+                hash = hash.wrapping_add(hasheq(item));
+                n += 1;
+            });
+            mix_coll_hash(hash, n)
+        }
+        RValue::Map(map) => {
+            let mut hash = 0i32;
+            let mut n = 0u32;
+            map.for_each(|k, v| {
+                hash = hash.wrapping_add(hash_ordered([k, v].into_iter()));
+                n += 1;
+            });
+            mix_coll_hash(hash, n)
+        }
     }
 }
 
@@ -889,6 +1159,54 @@ pub fn decode_literal(v: &Value) -> VResult<RValue> {
     decode_with(v, false)
 }
 
+/// Owned JSON → value, moving strings out of `Value` and building `RMap`s in one pass.
+pub fn decode_owned(v: Value) -> VResult<RValue> {
+    decode_owned_with(v, true)
+}
+
+/// [`decode_owned`] for a literal the compiler wrote: its doubles are doubles, never damaged integers.
+pub fn decode_literal_owned(v: Value) -> VResult<RValue> {
+    decode_owned_with(v, false)
+}
+
+fn decode_owned_with(v: Value, from_input: bool) -> VResult<RValue> {
+    Ok(match v {
+        Value::Null => RValue::Nil,
+        Value::Bool(b) => RValue::Bool(b),
+        Value::Number(n) if from_input => decode_number(&n)?,
+        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => RValue::Long(i),
+            (None, Some(u)) => RValue::BigInt(BigInt::from(u)),
+            _ => RValue::Double(n.as_f64().unwrap_or(f64::NAN)),
+        },
+        Value::String(s) => RValue::Str(s.into()),
+        Value::Array(items) => RValue::Vector(
+            items
+                .into_iter()
+                .map(|i| decode_owned_with(i, from_input))
+                .collect::<VResult<Vec<_>>>()?
+                .into(),
+        ),
+        Value::Object(mut obj) => {
+            if obj.len() == 2
+                && obj.contains_key(CARRIED_JSON_KEY)
+                && obj.contains_key(CARRIED_EXACT_KEY)
+            {
+                let exact = obj.remove(CARRIED_EXACT_KEY).expect("checked");
+                return decode_exact_owned(exact);
+            }
+            let mut entries = Vec::with_capacity(obj.len());
+            for (k, val) in obj {
+                entries.push((
+                    RKey(RValue::Str(k.into())),
+                    decode_owned_with(val, from_input)?,
+                ));
+            }
+            RValue::Map(RMap::from_unique(entries))
+        }
+    })
+}
+
 fn decode_with(v: &Value, from_input: bool) -> VResult<RValue> {
     Ok(match v {
         Value::Null => RValue::Nil,
@@ -899,22 +1217,26 @@ fn decode_with(v: &Value, from_input: bool) -> VResult<RValue> {
             (None, Some(u)) => RValue::BigInt(BigInt::from(u)),
             _ => RValue::Double(n.as_f64().unwrap_or(f64::NAN)),
         },
-        Value::String(s) => RValue::Str(s.clone().into()),
+        Value::String(s) => RValue::Str(Rc::from(s.as_str())),
         Value::Array(items) => RValue::Vector(
             items
                 .iter()
                 .map(|i| decode_with(i, from_input))
-                .collect::<VResult<_>>()?,
+                .collect::<VResult<Vec<_>>>()?
+                .into(),
         ),
         Value::Object(obj) if carried_exact(v).is_some() => {
             decode_exact(carried_exact(v).expect("checked"))?
         }
         Value::Object(obj) => {
-            let mut map = RMap::new();
+            let mut entries = Vec::with_capacity(obj.len());
             for (k, val) in obj {
-                map.assoc(RValue::Str(k.clone().into()), decode_with(val, from_input)?);
+                entries.push((
+                    RKey(RValue::Str(Rc::from(k.as_str()))),
+                    decode_with(val, from_input)?,
+                ));
             }
-            RValue::Map(map)
+            RValue::Map(RMap::from_unique(entries))
         }
     })
 }
@@ -949,6 +1271,156 @@ fn key_text(k: &RValue) -> VResult<String> {
         RValue::Nil => String::new(),
         other => str_of(other)?,
     })
+}
+
+/// The JSON text of a map key, borrowing when the key is already a string or `nil`.
+fn key_text_cow(k: &RValue) -> VResult<Cow<'_, str>> {
+    Ok(match k {
+        RValue::Str(s) => Cow::Borrowed(&**s),
+        RValue::Nil => Cow::Borrowed(""),
+        other => Cow::Owned(str_of(other)?),
+    })
+}
+
+/// Write `s` as a JSON string literal directly into `out`.
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{b:04x}");
+                start = i + 1;
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(esc) = esc {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            out.push_str(esc);
+            start = i + 1;
+        }
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+/// Serialize `v` directly to JSON text without building an intermediate `serde_json::Value` tree.
+pub fn encode_to_string(v: &RValue) -> VResult<String> {
+    let mut out = String::new();
+    encode_into(&mut out, v)?;
+    Ok(out)
+}
+
+/// Serialize `v` directly into `out` as JSON text.
+pub fn encode_into(out: &mut String, v: &RValue) -> VResult<()> {
+    match v {
+        RValue::Nil => out.push_str("null"),
+        RValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        RValue::Long(n) => {
+            let _ = write!(out, "{n}");
+        }
+        RValue::BigInt(n) => {
+            if let Some(i) = n.to_i64() {
+                let _ = write!(out, "{i}");
+            } else if let Some(u) = n.to_u64() {
+                let _ = write!(out, "{u}");
+            } else {
+                return err(format!(
+                    "the integer {n} is too large to pass on as JSON here (beyond 64 bits)"
+                ));
+            }
+        }
+        RValue::Double(f) => match Number::from_f64(*f) {
+            Some(n) => {
+                let _ = write!(out, "{n}");
+            }
+            None => return err("NaN and infinity have no JSON form"),
+        },
+        RValue::Str(s) => push_json_str(out, s),
+        RValue::Vector(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                encode_into(out, item)?;
+            }
+            out.push(']');
+        }
+        RValue::Set(set) => {
+            out.push('[');
+            let mut first = true;
+            let mut failure = None;
+            set.for_each(|item| {
+                if failure.is_some() {
+                    return;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                if let Err(e) = encode_into(out, item) {
+                    failure = Some(e);
+                }
+            });
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            out.push(']');
+        }
+        RValue::Map(map) => {
+            let mut pairs: Vec<(Cow<'_, str>, &RValue)> = Vec::with_capacity(map.len());
+            let mut failure = None;
+            map.for_each(|k, val| {
+                if failure.is_some() {
+                    return;
+                }
+                match key_text_cow(k) {
+                    Ok(text) => pairs.push((text, val)),
+                    Err(e) => failure = Some(e),
+                }
+            });
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for w in pairs.windows(2) {
+                if w[0].0 == w[1].0 {
+                    return err(format!(
+                        "two keys of this map both write the JSON key \"{}\"",
+                        w[0].0
+                    ));
+                }
+            }
+            out.push('{');
+            for (i, (k, val)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_str(out, k);
+                out.push(':');
+                encode_into(out, val)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
 }
 
 /// Value → JSON: sets as arrays, map keys as [`key_text`]. Two keys that write the same text are
@@ -1235,6 +1707,158 @@ pub fn encode_exact(v: &RValue) -> Value {
     }
 }
 
+/// Serialize `v` directly to its exact JSON encoding without building an intermediate
+/// `serde_json::Value` tree.
+pub fn encode_exact_to_string(v: &RValue) -> String {
+    let mut out = String::new();
+    encode_exact_into(&mut out, v);
+    out
+}
+
+fn encode_exact_into(out: &mut String, v: &RValue) {
+    match v {
+        RValue::Nil => out.push_str("null"),
+        RValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        RValue::Long(n) => {
+            let _ = write!(out, "{n}");
+        }
+        RValue::BigInt(n) => {
+            out.push_str("{\"~n\":\"");
+            let _ = write!(out, "{n}");
+            out.push_str("\"}");
+        }
+        RValue::Double(f) => {
+            if !f.is_finite() {
+                out.push_str("null");
+            } else if f.fract() == 0.0 && f.abs() >= (1i64 << 53) as f64 {
+                match Number::from_f64(*f) {
+                    Some(n) => {
+                        out.push_str("{\"~f\":");
+                        let _ = write!(out, "{n}");
+                        out.push('}');
+                    }
+                    None => out.push_str("null"),
+                }
+            } else {
+                match Number::from_f64(*f) {
+                    Some(n) => {
+                        let _ = write!(out, "{n}");
+                    }
+                    None => out.push_str("null"),
+                }
+            }
+        }
+        RValue::Str(s) => push_json_str(out, s),
+        RValue::Vector(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                encode_exact_into(out, item);
+            }
+            out.push(']');
+        }
+        RValue::Set(set) => {
+            out.push_str("{\"~s\":[");
+            let mut first = true;
+            set.for_each(|item| {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                encode_exact_into(out, item);
+            });
+            out.push_str("]}");
+        }
+        RValue::Map(map) => {
+            out.push_str("{\"~m\":[");
+            let mut first = true;
+            map.for_each(|k, val| {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('[');
+                encode_exact_into(out, k);
+                out.push(',');
+                encode_exact_into(out, val);
+                out.push(']');
+            });
+            out.push_str("]}");
+        }
+    }
+}
+
+/// Owned exact-encoded JSON → value, moving strings and building collections in one pass.
+pub fn decode_exact_owned(v: Value) -> VResult<RValue> {
+    let items = |x: Value| -> VResult<Vec<RValue>> {
+        let Value::Array(arr) = x else {
+            return err("a carried sequence must be an array");
+        };
+        arr.into_iter().map(decode_exact_owned).collect()
+    };
+    Ok(match v {
+        Value::Null => RValue::Nil,
+        Value::Bool(b) => RValue::Bool(b),
+        Value::Number(n) => decode_number(&n)?,
+        Value::String(s) => RValue::Str(s.into()),
+        Value::Array(arr) => RValue::Vector(
+            arr.into_iter()
+                .map(decode_exact_owned)
+                .collect::<VResult<Vec<_>>>()?
+                .into(),
+        ),
+        Value::Object(mut obj) => {
+            if obj.len() == 1
+                && let Some(Value::String(s)) = obj.get("~n")
+            {
+                let big = s
+                    .parse::<BigInt>()
+                    .map_err(|_| ValueError(format!("invalid carried bigint `{s}`")))?;
+                return Ok(RValue::BigInt(big));
+            }
+            if obj.len() == 1
+                && let Some(f) = obj.get("~f").and_then(Value::as_f64)
+            {
+                return Ok(RValue::Double(f));
+            }
+            if let Some(entries) = obj.remove("~m") {
+                let Value::Array(entries) = entries else {
+                    return err("a carried map must be an array");
+                };
+                let len = entries.len();
+                let mut pairs = Vec::with_capacity(len);
+                for entry in entries {
+                    let Value::Array(mut pair) = entry else {
+                        return err("a carried map entry must be [key, value]");
+                    };
+                    if pair.len() != 2 {
+                        return err("a carried map entry must be [key, value]");
+                    }
+                    let val = pair.pop().expect("len 2");
+                    let key = pair.pop().expect("len 2");
+                    pairs.push((decode_exact_owned(key)?, decode_exact_owned(val)?));
+                }
+                return Ok(RValue::Map(RMap::from_pairs(pairs, len)));
+            }
+            if obj.len() != 1 {
+                return err(
+                    "a carried object is a set (`~s`), a map (`~m`), a bigint (`~n`), or a float (`~f`)",
+                );
+            }
+            let Some(x) = obj.remove("~s") else {
+                return err(
+                    "a carried object is a set (`~s`), a map (`~m`), a bigint (`~n`), or a float (`~f`)",
+                );
+            };
+            let decoded = items(x)?;
+            let len = decoded.len();
+            RValue::Set(RSet::from_items(decoded, len))
+        }
+    })
+}
+
 /// The value [`encode_exact`] wrote.
 pub fn decode_exact(v: &Value) -> VResult<RValue> {
     let items = |x: &Value| -> VResult<Vec<RValue>> {
@@ -1248,7 +1872,7 @@ pub fn decode_exact(v: &Value) -> VResult<RValue> {
         Value::Null => RValue::Nil,
         Value::Bool(b) => RValue::Bool(*b),
         Value::Number(n) => decode_number(n)?,
-        Value::String(s) => RValue::Str(s.clone().into()),
+        Value::String(s) => RValue::Str(Rc::from(s.as_str())),
         Value::Array(_) => RValue::Vector(items(v)?.into()),
         Value::Object(obj) => {
             if obj.len() == 1
@@ -1265,28 +1889,27 @@ pub fn decode_exact(v: &Value) -> VResult<RValue> {
                 return Ok(RValue::Double(f));
             }
             if let Some(entries) = obj.get("~m") {
-                let mut map = RMap::new();
-                for entry in entries
+                let entries = entries
                     .as_array()
-                    .ok_or_else(|| ValueError("a carried map must be an array".into()))?
-                {
+                    .ok_or_else(|| ValueError("a carried map must be an array".into()))?;
+                let mut pairs = Vec::with_capacity(entries.len());
+                for entry in entries {
                     let [k, x] = entry.as_array().map(Vec::as_slice).unwrap_or_default() else {
                         return err("a carried map entry must be [key, value]");
                     };
-                    map.assoc(decode_exact(k)?, decode_exact(x)?);
+                    pairs.push((decode_exact(k)?, decode_exact(x)?));
                 }
-                return Ok(RValue::Map(map));
+                let len = pairs.len();
+                return Ok(RValue::Map(RMap::from_pairs(pairs, len)));
             }
             let Some(x) = obj.get("~s").filter(|_| obj.len() == 1) else {
                 return err(
                     "a carried object is a set (`~s`), a map (`~m`), a bigint (`~n`), or a float (`~f`)",
                 );
             };
-            let mut set = RSet::new();
-            for item in items(x)? {
-                set.conj(item);
-            }
-            RValue::Set(set)
+            let decoded = items(x)?;
+            let len = decoded.len();
+            RValue::Set(RSet::from_items(decoded, len))
         }
     })
 }
@@ -1441,6 +2064,78 @@ mod tests {
         let v = decode(&serde_json::json!({"a": [1, 2.5, "x", null], "b": {"c": true}})).unwrap();
         let carried = carry(&v).unwrap();
         assert!(carried_exact(&carried).is_none(), "{carried}");
+    }
+
+    #[test]
+    fn rmap_small_to_large_transition_preserves_sharing_and_get_str() {
+        let mut small = RMap::from_pairs(
+            [
+                (RValue::Str("a".into()), long(1)),
+                (RValue::Str("b".into()), long(2)),
+                (RValue::Str("a".into()), long(10)),
+            ],
+            3,
+        );
+        assert_eq!(small.len(), 2);
+        assert_eq!(small.get_str("a").and_then(as_i64), Some(10));
+        assert_eq!(small.get_str("b").and_then(as_i64), Some(2));
+        assert!(small.get_str("missing").is_none());
+
+        // Clone while small (no HashMap index), then grow the clone past SMALL_MAP_LIMIT.
+        let snapshot = small.clone();
+        for i in 0..16 {
+            small.assoc(RValue::Str(format!("k{i}").into()), long(i));
+        }
+        small.dissoc(&RValue::Str("b".into()));
+        small.assoc(RValue::Str("a".into()), long(99));
+
+        // Snapshot sees only its original entries in original order.
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot.get_str("a").and_then(as_i64), Some(10));
+        assert_eq!(snapshot.get_str("b").and_then(as_i64), Some(2));
+        assert!(snapshot.get_str("k0").is_none());
+
+        // Grown map sees all updates and removals.
+        assert_eq!(small.len(), 17);
+        assert_eq!(small.get_str("a").and_then(as_i64), Some(99));
+        assert!(small.get_str("b").is_none());
+        assert_eq!(small.get_str("k15").and_then(as_i64), Some(15));
+
+        let set = RSet::from_items([RValue::Str("x".into()), RValue::Str("y".into())], 2);
+        assert!(set.contains_str("x"));
+        assert!(!set.contains_str("z"));
+    }
+
+    #[test]
+    fn streaming_encode_matches_value_encode() {
+        let mut map = RMap::new();
+        map.assoc(
+            RValue::Str("escaped".into()),
+            RValue::Str("a\"b\\c\n\r\t\x08\x0c\x01".into()),
+        );
+        map.assoc(RValue::Str("z".into()), RValue::Double(1.5));
+        map.assoc(
+            RValue::Str("a".into()),
+            RValue::BigInt(BigInt::from(u64::MAX)),
+        );
+        let v = RValue::Map(map);
+        assert_eq!(
+            encode_to_string(&v).unwrap(),
+            encode(&v).unwrap().to_string()
+        );
+        assert_eq!(encode_exact_to_string(&v), encode_exact(&v).to_string());
+        let parsed: Value = serde_json::from_str(&encode_exact_to_string(&v)).unwrap();
+        assert!(identical(&decode_exact_owned(parsed).unwrap(), &v));
+
+        // Duplicate JSON keys (e.g. `1` and `"1"`) are refused identically.
+        let mut colliding = RMap::new();
+        colliding.assoc(long(1), long(10));
+        colliding.assoc(RValue::Str("1".into()), long(20));
+        let colliding = RValue::Map(colliding);
+        assert_eq!(
+            encode_to_string(&colliding).is_err(),
+            encode(&colliding).is_err()
+        );
     }
 
     #[test]
