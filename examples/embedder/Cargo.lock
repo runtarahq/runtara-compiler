@@ -742,7 +742,7 @@ dependencies = [
 [[package]]
 name = "runtara-durable-keys"
 version = "0.0.0"
-source = "git+https://github.com/runtarahq/runtara-durable-keys?rev=98f63e75ed18bb7befb38d8fff417d7675ce6835#98f63e75ed18bb7befb38d8fff417d7675ce6835"
+source = "git+https://github.com/runtarahq/runtara-durable-keys?rev=877eb4878dcee2e7a3e08636e7d0c166db727d8b#877eb4878dcee2e7a3e08636e7d0c166db727d8b"
 
 [[package]]
 name = "runtara-lisp"
@@ -777,6 +777,7 @@ dependencies = [
  "num-bigint",
  "num-integer",
  "num-traits",
+ "runtara-durable-keys",
  "serde_json",
 ]
 

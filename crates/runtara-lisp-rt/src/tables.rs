@@ -18,6 +18,8 @@ use std::cell::UnsafeCell;
 
 use serde_json::Value;
 
+pub use runtara_durable_keys::Entry;
+
 /// An input an effect's declaration requires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequiredInput {
@@ -35,6 +37,9 @@ pub struct Site {
     pub group: Option<u32>,
     /// The site's 0-based ordinal within `group`, used for its `_e<ordinal>` durability key.
     pub ordinal: u32,
+    /// What each entry of the site's path is, outermost first: its group's path, then a
+    /// pass of the group's loop for each loop around the site inside the group.
+    pub path: Vec<Entry>,
     /// The inputs the call must give, checked just before the call.
     pub required: Vec<RequiredInput>,
 }
@@ -49,10 +54,10 @@ pub struct Group {
     /// effect. `None` for composite control-flow steps (`Loop`, `Each`).
     pub effect: Option<String>,
     pub name: Option<String>,
-    /// For each entry of the group's path, outermost first, the group around the loop,
-    /// the mapping form or the parallel bodies that count it: the step whose pass the
-    /// entry numbers. `None` where no group is around that form.
-    pub path: Vec<Option<u32>>,
+    /// What each entry of the group's path is, outermost first: a pass of the group around
+    /// the loop or mapping form that counts it, or a parallel body, which the group is the
+    /// step of where it is the last entry.
+    pub path: Vec<Entry>,
     /// The group this one is directly inside: the step whose recorded outcome stands for
     /// this one's as well. `None` for a group no other is around.
     pub parent: Option<u32>,
@@ -96,6 +101,7 @@ impl Tables {
                     "effect": site.effect,
                     "group": site.group,
                     "ordinal": site.ordinal,
+                    "path": entries_json(&site.path),
                     "required": required,
                 })
             })
@@ -109,7 +115,7 @@ impl Tables {
                     "kind": g.kind,
                     "effect": g.effect,
                     "name": g.name,
-                    "path": g.path,
+                    "path": entries_json(&g.path),
                     "parent": g.parent,
                     "named": g.named,
                     "continuationOf": g.continuation_of,
@@ -162,6 +168,7 @@ impl Tables {
                     .get("ordinal")
                     .and_then(Value::as_u64)
                     .map_or(index as u32, |o| o as u32),
+                path: entries(site),
                 required,
             });
         }
@@ -177,14 +184,7 @@ impl Tables {
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                // Tables written before a group had this have none: no entry is known.
-                path: group
-                    .get("path")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .map(|owner| owner.as_u64().map(|g| g as u32))
-                    .collect(),
+                path: entries(group),
                 // And tables written before a group had this say of no group around it.
                 parent: group
                     .get("parent")
@@ -212,9 +212,67 @@ impl Tables {
     }
 }
 
+/// Path entries in JSON: a pass as the number of the group that counts it, a parallel body as
+/// `null`.
+fn entries_json(path: &[Entry]) -> Vec<Value> {
+    path.iter()
+        .map(|entry| match entry {
+            Entry::Pass(group) => Value::from(*group),
+            Entry::Branch => Value::Null,
+        })
+        .collect()
+}
+
+/// The path entries of a group or a site in JSON: none, in tables written before it had them.
+fn entries(value: &Value) -> Vec<Entry> {
+    value
+        .get("path")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|entry| match entry.as_u64() {
+            Some(group) => Entry::Pass(group as u32),
+            None => Entry::Branch,
+        })
+        .collect()
+}
+
+impl runtara_durable_keys::Tables for Tables {
+    fn group(&self, id: u32) -> Option<runtara_durable_keys::Group<'_>> {
+        self.groups
+            .get(id as usize)
+            .map(|group| runtara_durable_keys::Group {
+                step_id: &group.step_id,
+                parent: group.parent,
+                path: &group.path,
+            })
+    }
+
+    fn site(&self, id: u32) -> Option<runtara_durable_keys::Site<'_>> {
+        self.sites
+            .get(id as usize)
+            .map(|site| runtara_durable_keys::Site {
+                group: site.group,
+                ordinal: site.ordinal,
+                path: &site.path,
+            })
+    }
+}
+
+impl Tables {
+    /// Whether the tables give every place a key of its own:
+    /// [`runtara_durable_keys::check_tables`], which is proved to mean it.
+    pub fn check_keys(&self) -> Result<(), String> {
+        runtara_durable_keys::check_tables(&runtara_durable_keys::KeyTables::new(self))
+            .map_err(|e| format!("invalid tables: {e}"))
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static TABLES: RefCell<Tables> = RefCell::new(Tables::default());
+    static KEY_TABLES: RefCell<runtara_durable_keys::KeyTables> =
+        RefCell::new(runtara_durable_keys::KeyTables::new(&Tables::default()));
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -231,14 +289,47 @@ static TABLES: WasmTables = WasmTables(UnsafeCell::new(Tables {
     carried: None,
 }));
 
+/// The running program's tables as keys are made from them: made when the tables are set.
+#[cfg(target_arch = "wasm32")]
+struct WasmKeyTables(UnsafeCell<Option<runtara_durable_keys::KeyTables>>);
+
+// SAFETY: `wasm32-unknown-unknown` is single-threaded.
+#[cfg(target_arch = "wasm32")]
+unsafe impl Sync for WasmKeyTables {}
+
+#[cfg(target_arch = "wasm32")]
+static KEY_TABLES: WasmKeyTables = WasmKeyTables(UnsafeCell::new(None));
+
 /// Make `tables` the running program's.
 pub fn set(tables: Tables) {
+    let keys = runtara_durable_keys::KeyTables::new(&tables);
     #[cfg(not(target_arch = "wasm32"))]
-    TABLES.with(|slot| *slot.borrow_mut() = tables);
+    {
+        KEY_TABLES.with(|slot| *slot.borrow_mut() = keys);
+        TABLES.with(|slot| *slot.borrow_mut() = tables);
+    }
     #[cfg(target_arch = "wasm32")]
-    // SAFETY: single-threaded wasm; no reference to `TABLES` is live across `set`.
+    // SAFETY: single-threaded wasm; no reference to `TABLES` or `KEY_TABLES` is live across
+    // `set`.
     unsafe {
+        *KEY_TABLES.0.get() = Some(keys);
         *TABLES.0.get() = tables;
+    }
+}
+
+/// `f` of the running program's tables as keys are made from them, without a copy.
+pub fn with_keys<R>(f: impl FnOnce(&runtara_durable_keys::KeyTables) -> R) -> R {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        KEY_TABLES.with(|slot| f(&slot.borrow()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: single-threaded wasm; shared read reference only.
+        match unsafe { &*KEY_TABLES.0.get() } {
+            Some(keys) => f(keys),
+            None => f(&runtara_durable_keys::KeyTables::new(&Tables::default())),
+        }
     }
 }
 
@@ -283,6 +374,7 @@ mod tests {
                     effect: "store/get-order".to_string(),
                     group: Some(0),
                     ordinal: 0,
+                    path: vec![Entry::Pass(3), Entry::Branch, Entry::Pass(0)],
                     required: vec![RequiredInput {
                         name: "id".to_string(),
                         data_type: "string".to_string(),
@@ -292,6 +384,7 @@ mod tests {
                     effect: "clock/now".to_string(),
                     group: None,
                     ordinal: 0,
+                    path: Vec::new(),
                     required: Vec::new(),
                 },
             ],
@@ -300,7 +393,7 @@ mod tests {
                 kind: "Agent".to_string(),
                 effect: Some("store/get-order".to_string()),
                 name: None,
-                path: vec![Some(0), None],
+                path: vec![Entry::Pass(3), Entry::Branch],
                 parent: Some(3),
                 named: true,
                 continuation_of: Some("order-1".to_string()),
@@ -318,6 +411,39 @@ mod tests {
         assert_eq!(group(0), Some(tables.groups[0].clone()));
         assert_eq!(site(2), None);
         assert_eq!(carried().as_deref(), Some("report-steps"));
+    }
+
+    #[test]
+    fn tables_that_could_give_two_places_one_key_are_refused() {
+        let group = |step_id: &str, parent: Option<u32>, path: Vec<Entry>| Group {
+            step_id: step_id.to_string(),
+            kind: "Call".to_string(),
+            effect: None,
+            name: None,
+            path,
+            parent,
+            named: true,
+            continuation_of: None,
+            result_used: true,
+            caught: false,
+        };
+        let good = Tables {
+            groups: vec![group("a", None, vec![]), group("b", None, vec![])],
+            ..Tables::default()
+        };
+        assert_eq!(good.check_keys(), Ok(()));
+        // Two steps of one ID outside every step: both keyed `a`.
+        let twins = Tables {
+            groups: vec![group("a", None, vec![]), group("a", None, vec![])],
+            ..Tables::default()
+        };
+        assert!(twins.check_keys().is_err());
+        // A loop no step counts: every pass keyed alike.
+        let uncounted = Tables {
+            groups: vec![group("a", None, vec![Entry::Pass(0)])],
+            ..Tables::default()
+        };
+        assert!(uncounted.check_keys().is_err());
     }
 
     #[test]

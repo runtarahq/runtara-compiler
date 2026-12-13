@@ -100,9 +100,9 @@ fn the_description_names_steps_sites_and_imports() {
                  "continuationOf": null, "resultUsed": false, "caught": false},
             ],
             "sites": [
-                {"effect": "store/get-order", "group": 0, "ordinal": 0,
+                {"effect": "store/get-order", "group": 0, "ordinal": 0, "path": [],
                  "required": [{"name": "id", "type": "any"}]},
-                {"effect": "runtara.core/log", "group": 1, "ordinal": 0, "required": []},
+                {"effect": "runtara.core/log", "group": 1, "ordinal": 0, "path": [], "required": []},
             ],
             "imports": [
                 {"module": "effects", "name": "store/get-order", "effect": "store/get-order",
@@ -185,24 +185,25 @@ fn a_step_knows_which_step_each_entry_of_its_path_is_counted_in() {
             .unwrap_or_else(|| panic!("no step `{id}` in {:?}", description.steps)) as u32
     };
     let path = |id: &str| description.steps[at(id) as usize].path.clone();
+    use runtara_durable_keys::Entry::{Branch, Pass};
     assert_eq!(path("head"), []);
-    // The futures are at the root, with no step around them.
-    assert_eq!(path("a"), [None]);
-    assert_eq!(path("b"), [None]);
+    // Each future is a parallel body, and the step of it: its number is left out of keys.
+    assert_eq!(path("a"), [Branch]);
+    assert_eq!(path("b"), [Branch]);
     assert_eq!(path("rows"), []);
-    assert_eq!(path("order"), [Some(at("rows"))]);
+    assert_eq!(path("order"), [Pass(at("rows"))]);
     let looped = description
         .steps
         .iter()
         .find(|step| step.kind == "Loop")
         .expect("the loop is a step");
-    assert_eq!(looped.path, [Some(at("rows"))]);
+    assert_eq!(looped.path, [Pass(at("rows"))]);
     let log = description
         .steps
         .iter()
         .find(|step| step.kind == "Log")
         .expect("the log is a step");
-    assert_eq!(log.path, [Some(at("rows")), Some(at(&looped.step_id))]);
+    assert_eq!(log.path, [Pass(at("rows")), Pass(at(&looped.step_id))]);
     assert_eq!(
         description.to_json()["steps"][at("order") as usize]["path"],
         json!([at("rows")])
@@ -246,7 +247,7 @@ fn a_durable_run_keys_each_record_by_the_steps_around_it() {
     assert_eq!(
         keys,
         [
-            // The futures are outside every step: their bodies count nothing a key holds.
+            // Each future is one step, named after its binding: its number is left out.
             "a",
             "a_e0",
             "b",
@@ -902,7 +903,8 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
         })
     };
 
-    // Two parallel branches introducing the same step ID are refused.
+    // Two parallel bodies that are steps of one ID directly inside one group are refused:
+    // the tables would give them one key.
     let dup = GExpr::Parallel {
         bodies: vec![
             (
@@ -925,7 +927,7 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
     };
     let err = compile_kernel(&dup, "dup", &effects, durable_runtime_bytes()).unwrap_err();
     assert!(
-        matches!(&err, CompileError::DuplicateParallelStep(id) if id == "same"),
+        matches!(&err, CompileError::Tables(why) if why.contains("rule")),
         "{err}"
     );
 
@@ -1247,4 +1249,45 @@ fn ir_dce_preserves_durable_steps_and_sites_in_constant_false_branch() {
     let (ended, host) = run_once(&compiled, Host::default(), json!({}));
     assert_eq!(ended, Ended::Value(json!("ok")));
     assert!(host.calls.is_empty());
+}
+
+/// Programs whose durability keys could collide are refused, whoever made them: here an
+/// embedder's forms, building the general kernel directly.
+#[test]
+fn shapes_keys_cannot_follow_are_refused() {
+    let effects = declarations(&["store/get-order"], &[]);
+    let refused = |body: &GExpr, what: &str| {
+        let err = compile_kernel(body, "shape", &effects, durable_runtime_bytes()).unwrap_err();
+        assert!(
+            matches!(&err, CompileError::Tree(w) if w.contains(what)),
+            "{err}"
+        );
+    };
+    let effect = || call("store/get-order", "id", GExpr::string("1"));
+
+    // A loop with no step around it: its passes would share one key.
+    let bare_loop = GExpr::Loop {
+        prev: "_".to_string(),
+        index: None,
+        condition: Box::new(GExpr::Lit {
+            value: json!(false),
+        }),
+        limit: Some(2),
+        body: Box::new(effect()),
+    };
+    refused(&bare_loop, "no step around it");
+
+    // An effect in a pure loop: its passes have no place in a key at all.
+    let pure_with_effect = GExpr::Iterate {
+        bindings: Vec::new(),
+        body: Box::new(effect()),
+    };
+    refused(&pure_with_effect, "pure loop");
+
+    // A parallel body that is no step: its number is left out of the key, so nothing would
+    // tell the bodies apart.
+    let unnamed_bodies = GExpr::Parallel {
+        bodies: vec![("a".to_string(), effect()), ("b".to_string(), effect())],
+    };
+    refused(&unnamed_bodies, "parallel body");
 }

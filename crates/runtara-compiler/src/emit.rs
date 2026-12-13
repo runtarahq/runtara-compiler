@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, HashMap};
 use runtara_lisp::pure_expr::{CollOp, PureExprOp};
 use runtara_lisp::{CoreType, EffectDeclarations, EffectName, HandedImport, ImportName};
 use runtara_lisp_forms::{EffectCall, GBinding, GExpr, GPattern, Handler, Step};
-use runtara_lisp_rt::tables::{self, Tables};
+use runtara_lisp_rt::tables::{self, Entry, Tables};
 use serde_json::Value;
 use wasm_encoder::{BlockType, Function, Instruction as I, MemArg, ValType};
 
@@ -281,6 +281,7 @@ impl<'d> Module<'d> {
         call: &EffectCall,
         group: Option<&u32>,
         need_start: bool,
+        path: &[Entry],
     ) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
         let name = &call.effect;
         let Some(declared) = self
@@ -338,6 +339,7 @@ impl<'d> Module<'d> {
             effect: name.to_string(),
             group: enclosing,
             ordinal,
+            path: path.to_vec(),
             required: declared
                 .signature
                 .required_inputs()
@@ -378,7 +380,7 @@ impl<'d> Module<'d> {
     fn group(
         &mut self,
         step: &Step,
-        path: &[Option<u32>],
+        path: &[Entry],
         parent: Option<u32>,
         liveness: StepLiveness,
     ) -> u32 {
@@ -440,9 +442,9 @@ pub(crate) struct Emit<'a, 'd> {
     path_depth: u32,
     /// The longest path in the function.
     deepest_path: u32,
-    /// For each entry of the path, the group that was innermost where the entry began:
-    /// the step whose loop, mapping form or parallel bodies count it.
-    path_groups: Vec<Option<u32>>,
+    /// What each entry of the path is: a pass of the group that was innermost where the
+    /// entry began (the step whose loop or mapping form counts it), or a parallel body.
+    path_groups: Vec<Entry>,
     /// The emissions under way that share ids with another, innermost last.
     ids: Vec<Ids>,
     /// The pure loops around the expression being emitted, innermost last: where a `recur`
@@ -544,10 +546,13 @@ impl<'a, 'd> Emit<'a, 'd> {
         let level = self.ids.len();
         let need_start = self.in_ahead_depth > 0;
         let given = self.given(level, &mut |emit| {
-            Given::Site(
-                emit.module
-                    .site(emit.program, call, emit.groups.last(), need_start),
-            )
+            Given::Site(emit.module.site(
+                emit.program,
+                call,
+                emit.groups.last(),
+                need_start,
+                &emit.path_groups,
+            ))
         });
         match given {
             Given::Site(site) => site,
@@ -618,16 +623,22 @@ impl<'a, 'd> Emit<'a, 'd> {
     fn enter_path(&mut self) {
         self.path_depth += 1;
         self.deepest_path = self.deepest_path.max(self.path_depth);
-        self.path_groups.push(self.groups.last().copied());
+        // A loop or mapping form is always a step's: `check_tree` refused any other.
+        let owner = self
+            .groups
+            .last()
+            .copied()
+            .expect("a loop or mapping form is inside a step");
+        self.path_groups.push(Entry::Pass(owner));
     }
 
     /// Go one level deeper in the path for a parallel form: the runtime path still carries
     /// the branch index (for ticket and group-enter tables), while durability keys omit it
-    /// because sibling parallel branches have distinct step IDs.
+    /// because each body is a step of its own, named after its binding.
     fn enter_parallel_path(&mut self) {
         self.path_depth += 1;
         self.deepest_path = self.deepest_path.max(self.path_depth);
-        self.path_groups.push(None);
+        self.path_groups.push(Entry::Branch);
     }
 
     fn leave_path(&mut self) {

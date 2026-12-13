@@ -356,10 +356,24 @@ impl Lower<'_> {
                 let body = self.within(&split.timeout_ms, body, locals)?;
                 self.step(expr.span, split.id.as_deref(), "Each", &split.name, body)?
             }
+            // Each body of a parallel form is a step of its own, named after its binding: a
+            // durability key leaves the body's number out, so its name tells the bodies apart,
+            // and reordering them changes no key. A body that is one step already is that step.
             KExpr::Control(Control::Parallel(branches)) => GExpr::Parallel {
                 bodies: branches
                     .iter()
-                    .map(|branch| Ok((branch.name.node.clone(), self.expr(&branch.value, locals)?)))
+                    .map(|branch| {
+                        let body = self.expr(&branch.value, locals)?;
+                        let body = match body {
+                            step if step.is_step() => step,
+                            body => {
+                                let id = runtara_durable_keys::normalize_step_id(&branch.name.node)
+                                    .unwrap_or_else(|| "branch".to_string());
+                                self.step(branch.name.span, Some(&id), "Branch", &None, body)?
+                            }
+                        };
+                        Ok((branch.name.node.clone(), body))
+                    })
                     .collect::<Result<_, _>>()?,
             },
             KExpr::Fn(_) => {

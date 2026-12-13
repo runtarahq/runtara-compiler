@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 use runtara_compiler::workflow::{Compiled, Description, compile_with};
 use runtara_durable_keys::{
+    KeyTables,
     Group as KeyGroup, Site as KeySite, Tables, group_key, inside, own_records, parse as parse_key,
     site_key as format_site_key,
 };
@@ -172,16 +173,17 @@ impl Tables for DescTables<'_> {
         })
     }
 
-    fn site(&self, site: u32) -> Option<KeySite> {
+    fn site(&self, site: u32) -> Option<KeySite<'_>> {
         self.0.sites.get(site as usize).map(|s| KeySite {
             group: s.group,
             ordinal: s.ordinal,
+            path: &s.path,
         })
     }
 }
 
 fn describe_wait_key(desc: &Description, site: u32, path: &[u32]) -> (Option<String>, String) {
-    let tables = DescTables(desc);
+    let tables = KeyTables::new(&DescTables(desc));
     if let Some(site_info) = desc.sites.get(site as usize)
         && let Some(gid) = site_info.group
     {

@@ -11,7 +11,7 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/runtarahq/runtara-compiler"
 
 [workspace.dependencies]
-runtara-durable-keys = { git = "https://github.com/runtarahq/runtara-durable-keys", rev = "98f63e75ed18bb7befb38d8fff417d7675ce6835" }
+runtara-durable-keys = { git = "https://github.com/runtarahq/runtara-durable-keys", rev = "877eb4878dcee2e7a3e08636e7d0c166db727d8b" }
 
 # A wasm runtime module is linked into every compiled program, so it is built
 # for size:
