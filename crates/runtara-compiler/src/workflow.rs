@@ -33,6 +33,7 @@
 
 use std::fmt;
 
+use runtara_lisp::pure_expr::PureExprOp;
 use runtara_lisp::span::Diagnostic;
 use runtara_lisp::{EffectDeclarations, EffectName, parse_workflow};
 use runtara_lisp_forms::{Forms, GExpr, LowerError, NoForms, lower_workflow_with};
@@ -250,6 +251,65 @@ pub fn compile_keeping(
     let workflow = parse_workflow(source).map_err(|d| CompileError::Parse(Box::new(d)))?;
     let body = lower_workflow_with(&workflow, effects, forms).map_err(CompileError::Lower)?;
     compile_kernel_keeping(&body, source, effects, runtime, keep)
+}
+
+/// Whether `expr` calls any `runtara.time` operator.
+///
+/// A program for which this returns `false` can be linked against a compact core runtime
+/// module built without the `time` feature (omitting the bundled time-zone database and
+/// `jiff` code).
+pub fn uses_time(expr: &GExpr) -> bool {
+    let mut found = false;
+    expr.walk(&mut |node| {
+        if let GExpr::Call { op, .. } = node
+            && matches!(
+                op,
+                PureExprOp::TimeParse
+                    | PureExprOp::TimeFormatIso
+                    | PureExprOp::TimeFormat
+                    | PureExprOp::TimePlus
+                    | PureExprOp::TimeBetween
+                    | PureExprOp::TimeRound
+                    | PureExprOp::TimeField
+            )
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// [`compile_keeping`], automatically selecting `core_runtime` (built without `time`) when
+/// the workflow calls no `runtara.time` operators and `time_runtime` otherwise.
+pub fn compile_selecting(
+    source: &str,
+    effects: &EffectDeclarations,
+    forms: &dyn Forms,
+    core_runtime: &[u8],
+    time_runtime: &[u8],
+    keep: &[&str],
+) -> Result<Compiled, CompileError> {
+    let workflow = parse_workflow(source).map_err(|d| CompileError::Parse(Box::new(d)))?;
+    let body = lower_workflow_with(&workflow, effects, forms).map_err(CompileError::Lower)?;
+    compile_kernel_selecting(&body, source, effects, core_runtime, time_runtime, keep)
+}
+
+/// [`compile_kernel_keeping`], automatically selecting `core_runtime` when `body` calls no
+/// `runtara.time` operators and `time_runtime` otherwise.
+pub fn compile_kernel_selecting(
+    body: &GExpr,
+    source: &str,
+    effects: &EffectDeclarations,
+    core_runtime: &[u8],
+    time_runtime: &[u8],
+    keep: &[&str],
+) -> Result<Compiled, CompileError> {
+    let runtime = if uses_time(body) {
+        time_runtime
+    } else {
+        core_runtime
+    };
+    compile_kernel_keeping(body, source, effects, runtime, keep)
 }
 
 /// Compile a program already in the general kernel. `source` is what the program was made

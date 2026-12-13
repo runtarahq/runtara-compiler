@@ -266,6 +266,89 @@ fn unrelated_operators_do_not_pull_each_other_in_when_pruned() {
 }
 
 #[test]
+fn core_runtime_without_time_shrinks_non_time_workflows_and_selects_automatically() {
+    use std::path::Path;
+    use std::process::Command;
+
+    use runtara_compiler::workflow::{CompileError, compile, compile_selecting};
+    use runtara_lisp::EffectDeclarations;
+    use runtara_lisp_forms::NoForms;
+
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let core_target = workspace.join("target/core-rt-test");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .current_dir(&workspace)
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "runtara-rt-plain",
+            "--no-default-features",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--profile",
+            "wasm-release",
+            "--target-dir",
+        ])
+        .arg(&core_target)
+        .status()
+        .expect("run cargo");
+    assert!(status.success(), "core runtime module failed to build");
+    let core_bytes = std::fs::read(
+        core_target.join("wasm32-unknown-unknown/wasm-release/runtara_rt_plain.wasm"),
+    )
+    .expect("read core runtime");
+    let full_bytes = runtime_bytes();
+
+    // Without `jiff` + bundled TZ database, the runtime module itself shrinks by >400 KB.
+    assert!(
+        core_bytes.len() + 350_000 < full_bytes.len(),
+        "core runtime ({} B) should be >350 KB smaller than full runtime ({} B)",
+        core_bytes.len(),
+        full_bytes.len()
+    );
+    let core_rt = Runtime::parse(&core_bytes).expect("core runtime parses");
+    assert!(!core_rt.exports_function("rt_op_time_parse"));
+    assert!(core_rt.exports_function("rt_op_add"));
+
+    let effects = EffectDeclarations::new();
+    let plain_src = "(ns t) (defn run [data] (+ (* 2 (:a data)) 1))";
+    let time_src =
+        "(ns t (:require [runtara.time :as time])) (defn run [_] (time/format-iso 0 \"UTC\"))";
+
+    let compiled_core =
+        compile_selecting(plain_src, &effects, &NoForms, &core_bytes, full_bytes, &[])
+            .expect("plain workflow selects core runtime");
+    let compiled_full = compile(plain_src, &effects, full_bytes).expect("plain on full runtime");
+    validate(&compiled_core.module);
+    assert!(
+        compiled_core.module.len() + 350_000 < compiled_full.module.len(),
+        "compiled plain workflow on core ({} B) vs full ({} B)",
+        compiled_core.module.len(),
+        compiled_full.module.len()
+    );
+
+    // Selecting on a time workflow picks the full runtime and validates cleanly.
+    let compiled_time =
+        compile_selecting(time_src, &effects, &NoForms, &core_bytes, full_bytes, &[])
+            .expect("time workflow selects time runtime");
+    validate(&compiled_time.module);
+
+    // Compiling a time workflow directly against the core runtime fails closed at link time.
+    assert!(matches!(
+        compile(time_src, &effects, &core_bytes),
+        Err(CompileError::Link(LinkError::NoSuchExport(name))) if name == "rt_op_time_format_iso"
+    ));
+
+    // Verify the core-linked workflow runs identically in wasmtime.
+    let engine = Engine::default();
+    let module = Module::new(&engine, &compiled_core.module).expect("compiles");
+    let ran = common::run_expression(&engine, &module, "run", r#"{"data":{"a":20}}"#);
+    assert_eq!(ran.outcome.as_deref(), Ok("41"));
+}
+
+#[test]
 fn a_file_that_is_not_a_runtime_module_is_refused() {
     assert!(matches!(
         Runtime::parse(b"not wasm"),

@@ -11,6 +11,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["time"]
+time = ["runtara-lisp-rt/time"]
+
 [dependencies]
-runtara-lisp-rt = { path = "../runtara-lisp-rt" }
+runtara-lisp-rt = { path = "../runtara-lisp-rt", default-features = false }
 runtara-plug-durable = { path = "../runtara-plug-durable" }

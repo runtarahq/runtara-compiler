@@ -7,6 +7,13 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["time"]
+# `runtara.time` operators and bundled IANA time-zone database (`jiff`).
+# Disable (`--no-default-features`) when building a compact core runtime module
+# for workflows that do not call `runtara.time` operators.
+time = ["dep:jiff"]
+
 [dependencies]
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 # Values: exact big integers.
@@ -18,7 +25,7 @@ num-integer = "0.1"
 libm = "0.2"
 # `runtara.time`: the bundled time-zone data only, never the host's, so every
 # build agrees.
-jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tzdb-bundle-always"], optional = true }
 
 [dev-dependencies]
 proptest = "1"

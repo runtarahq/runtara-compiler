@@ -1167,46 +1167,110 @@ pub fn math_pow(vals: Vec<RValue>) -> Res {
     finite(libm::pow(to_f64(&vals[0]), to_f64(&vals[1])), "math/pow")
 }
 
+#[cfg(not(feature = "time"))]
+fn time_unavailable(op: &'static str) -> Res {
+    Err(invalid(
+        op,
+        "this runtime module was built without the `time` feature",
+    ))
+}
+
 /// `time-parse`.
 pub fn time_parse(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::time::parse(&vals)
+    #[cfg(feature = "time")]
+    {
+        json_form(&vals)?;
+        crate::time::parse(&vals)
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = vals;
+        time_unavailable("time/parse")
+    }
 }
 
 /// `time-format-iso`.
 pub fn time_format_iso(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::time::format_iso(&vals)
+    #[cfg(feature = "time")]
+    {
+        json_form(&vals)?;
+        crate::time::format_iso(&vals)
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = vals;
+        time_unavailable("time/format-iso")
+    }
 }
 
 /// `time-format`.
 pub fn time_format(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::time::format(&vals)
+    #[cfg(feature = "time")]
+    {
+        json_form(&vals)?;
+        crate::time::format(&vals)
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = vals;
+        time_unavailable("time/format")
+    }
 }
 
 /// `time-plus`.
 pub fn time_plus(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::time::plus(&vals)
+    #[cfg(feature = "time")]
+    {
+        json_form(&vals)?;
+        crate::time::plus(&vals)
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = vals;
+        time_unavailable("time/plus")
+    }
 }
 
 /// `time-between`.
 pub fn time_between(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::time::between(&vals)
+    #[cfg(feature = "time")]
+    {
+        json_form(&vals)?;
+        crate::time::between(&vals)
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = vals;
+        time_unavailable("time/between")
+    }
 }
 
 /// `time-round`.
 pub fn time_round(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::time::round(&vals)
+    #[cfg(feature = "time")]
+    {
+        json_form(&vals)?;
+        crate::time::round(&vals)
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = vals;
+        time_unavailable("time/round")
+    }
 }
 
 /// `time-field`.
 pub fn time_field(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::time::field(&vals)
+    #[cfg(feature = "time")]
+    {
+        json_form(&vals)?;
+        crate::time::field(&vals)
+    }
+    #[cfg(not(feature = "time"))]
+    {
+        let _ = vals;
+        time_unavailable("time/field")
+    }
 }
 
 /// `journal-rand-double`.

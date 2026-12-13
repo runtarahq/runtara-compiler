@@ -65,6 +65,11 @@ impl From<LinkError> for CompileError {
     }
 }
 
+/// Whether `expr` calls any `runtara.time` operator.
+pub fn uses_time(expr: &PureExprIr) -> bool {
+    crate::workflow::uses_time(&GExpr::from(expr))
+}
+
 /// Compile each expression to a function exported under its name, linked with `runtime`.
 pub fn compile(
     runtime: &Runtime<'_>,

@@ -1483,6 +1483,39 @@ macro_rules! export_operator {
             }
         }
     };
+    (time_parse, $name:literal) => {
+        export_operator!(@time time_parse, $name);
+    };
+    (time_format_iso, $name:literal) => {
+        export_operator!(@time time_format_iso, $name);
+    };
+    (time_format, $name:literal) => {
+        export_operator!(@time time_format, $name);
+    };
+    (time_plus, $name:literal) => {
+        export_operator!(@time time_plus, $name);
+    };
+    (time_between, $name:literal) => {
+        export_operator!(@time time_between, $name);
+    };
+    (time_round, $name:literal) => {
+        export_operator!(@time time_round, $name);
+    };
+    (time_field, $name:literal) => {
+        export_operator!(@time time_field, $name);
+    };
+    (@time $function:ident, $name:literal) => {
+        #[cfg(feature = "time")]
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(
+            target_arch = "wasm32",
+            unsafe(export_name = concat!("rt_op_", stringify!($function)))
+        )]
+        pub unsafe extern "C" fn $function(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            apply(ops::$function, unsafe { slice(args, len) })
+        }
+    };
     ($function:ident, $name:literal) => {
         #[doc = concat!("`", $name, "`.")]
         #[cfg_attr(
