@@ -8,7 +8,7 @@ publish.workspace = true
 
 [dependencies]
 runtara-compiler = { path = "../../../crates/runtara-compiler" }
-runtara-durable-keys = { path = "../../../crates/runtara-durable-keys" }
+runtara-durable-keys = { git = "https://github.com/runtarahq/runtara-durable-keys", rev = "98f63e75ed18bb7befb38d8fff417d7675ce6835" }
 runtara-lisp = { path = "../../../crates/runtara-lisp" }
 runtara-lisp-forms = { path = "../../../crates/runtara-lisp-forms" }
 runtara-plug-durable = { path = "../../../crates/runtara-plug-durable" }
