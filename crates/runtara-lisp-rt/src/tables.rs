@@ -11,7 +11,10 @@
 //! The tables also hold what the embedder had the program carry to its own runtime module
 //! ([`carried`]): a text the compiler was given and does not read.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::cell::UnsafeCell;
 
 use serde_json::Value;
 
@@ -209,34 +212,63 @@ impl Tables {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static TABLES: RefCell<Tables> = RefCell::new(Tables::default());
 }
 
+#[cfg(target_arch = "wasm32")]
+struct WasmTables(UnsafeCell<Tables>);
+
+// SAFETY: `wasm32-unknown-unknown` is single-threaded.
+#[cfg(target_arch = "wasm32")]
+unsafe impl Sync for WasmTables {}
+
+#[cfg(target_arch = "wasm32")]
+static TABLES: WasmTables = WasmTables(UnsafeCell::new(Tables {
+    sites: Vec::new(),
+    groups: Vec::new(),
+    carried: None,
+}));
+
 /// Make `tables` the running program's.
 pub fn set(tables: Tables) {
+    #[cfg(not(target_arch = "wasm32"))]
     TABLES.with(|slot| *slot.borrow_mut() = tables);
+    #[cfg(target_arch = "wasm32")]
+    // SAFETY: single-threaded wasm; no reference to `TABLES` is live across `set`.
+    unsafe {
+        *TABLES.0.get() = tables;
+    }
 }
 
 /// The entry of an effect site.
 pub fn site(id: u32) -> Option<Site> {
-    TABLES.with(|slot| slot.borrow().sites.get(id as usize).cloned())
+    with(|tables| tables.sites.get(id as usize).cloned())
 }
 
 /// The entry of a group.
 pub fn group(id: u32) -> Option<Group> {
-    TABLES.with(|slot| slot.borrow().groups.get(id as usize).cloned())
+    with(|tables| tables.groups.get(id as usize).cloned())
 }
 
 /// `f` of the running program's tables, without a copy.
 pub fn with<R>(f: impl FnOnce(&Tables) -> R) -> R {
-    TABLES.with(|slot| f(&slot.borrow()))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        TABLES.with(|slot| f(&slot.borrow()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: single-threaded wasm; shared read reference only.
+        f(unsafe { &*TABLES.0.get() })
+    }
 }
 
 /// What the embedder had the running program carry, once the program has handed over its
 /// tables: before that, and where the embedder gave nothing, `None`.
 pub fn carried() -> Option<String> {
-    TABLES.with(|slot| slot.borrow().carried.clone())
+    with(|tables| tables.carried.clone())
 }
 
 #[cfg(test)]

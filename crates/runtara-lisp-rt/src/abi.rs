@@ -20,7 +20,10 @@
 // One contract holds for every export and is stated above, not on each.
 #![allow(clippy::missing_safety_doc)]
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::cell::UnsafeCell;
 use std::collections::HashMap;
 
 use num_bigint::BigInt;
@@ -28,7 +31,7 @@ use num_bigint::BigInt;
 use serde_json::Value;
 
 use crate::error::OpError;
-use crate::handles::{Handle, Handles, NO_HANDLE};
+use crate::handles::{FALSE, Handle, Handles, NIL, NO_HANDLE, TRUE};
 use crate::hook::{After, Before, GroupEnter, GroupOutcome, Outcome, Place, Settled};
 use crate::ops::{self, for_each_operator};
 use crate::value::{self, RMap, RSet, RValue, RVector};
@@ -128,14 +131,34 @@ impl Runtime {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-    // A wasm module has one thread, so this is the module's one runtime. On a host, each
-    // thread has its own.
+    // On a host, each test thread has its own runtime.
     static RUNTIME: RefCell<Runtime> = RefCell::new(Runtime::default());
 }
 
+#[cfg(target_arch = "wasm32")]
+struct WasmRuntime(UnsafeCell<Option<Runtime>>);
+
+// SAFETY: a wasm32-unknown-unknown module is single-threaded.
+#[cfg(target_arch = "wasm32")]
+unsafe impl Sync for WasmRuntime {}
+
+#[cfg(target_arch = "wasm32")]
+static RUNTIME: WasmRuntime = WasmRuntime(UnsafeCell::new(None));
+
+#[inline(always)]
 fn with<T>(f: impl FnOnce(&mut Runtime) -> T) -> T {
-    RUNTIME.with(|runtime| f(&mut runtime.borrow_mut()))
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: wasm32-unknown-unknown is single-threaded and `with` is never reentered.
+        let slot = unsafe { &mut *RUNTIME.0.get() };
+        f(slot.get_or_insert_with(Runtime::default))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        RUNTIME.with(|runtime| f(&mut runtime.borrow_mut()))
+    }
 }
 
 /// Give `result` to compiled code: a handle, or [`NO_HANDLE`] with the reason kept.
@@ -160,10 +183,6 @@ fn values(handles: &[Handle]) -> Result<Vec<RValue>, String> {
             })
             .collect()
     })
-}
-
-fn value_of(handle: Handle) -> Result<RValue, String> {
-    values(&[handle]).map(|mut v| v.remove(0))
 }
 
 /// # Safety
@@ -389,7 +408,7 @@ export! {
     /// Where a string value's bytes are. They stay there while the handle is live. Null for
     /// anything but a string.
     fn rt_str_ptr(handle: Handle) -> *const u8 {
-        with(|runtime| match runtime.handles.get(handle).map(|v| &**v) {
+        with(|runtime| match runtime.handles.get(handle) {
             Some(RValue::Str(s)) => s.as_ptr(),
             _ => std::ptr::null(),
         })
@@ -399,7 +418,7 @@ export! {
 export! {
     /// A string value's length in bytes; 0 for anything but a string.
     fn rt_str_len(handle: Handle) -> u32 {
-        with(|runtime| match runtime.handles.get(handle).map(|v| &**v) {
+        with(|runtime| match runtime.handles.get(handle) {
             Some(RValue::Str(s)) => s.len() as u32,
             _ => 0,
         })
@@ -410,27 +429,30 @@ export! {
     /// The items a collection form walks, as a vector: a vector's or a set's items, a map's
     /// entries, nothing for `nil`. Refuses anything else. A vector is shared, not copied.
     fn rt_seq_items(collection: Handle) -> Handle {
-        let shared = with(|runtime| match runtime.handles.get(collection).cloned() {
-            Some(value) if matches!(*value, RValue::Vector(_)) => {
-                Some(runtime.handles.put_shared(value))
+        with(|runtime| match runtime.handles.get(collection) {
+            Some(RValue::Vector(items)) => {
+                let shared = RValue::Vector(items.clone());
+                runtime.handles.put(shared)
             }
-            _ => None,
-        });
-        if let Some(handle) = shared {
-            return handle;
-        }
-        give(value_of(collection).and_then(|v| {
-            ops::seq_items(&v, "seq")
-                .map(|items| RValue::Vector(items.into()))
-                .map_err(|e| e.to_string())
-        }))
+            Some(other) => match ops::seq_items(other, "seq") {
+                Ok(items) => runtime.handles.put(RValue::Vector(items.into())),
+                Err(e) => {
+                    runtime.error = Some(e.to_string());
+                    NO_HANDLE
+                }
+            },
+            None => {
+                runtime.error = Some(format!("handle {collection} is not live"));
+                NO_HANDLE
+            }
+        })
     }
 }
 
 export! {
     /// How many items a vector has; 0 for anything but a vector.
     fn rt_len(vector: Handle) -> u32 {
-        with(|runtime| match runtime.handles.get(vector).map(|v| &**v) {
+        with(|runtime| match runtime.handles.get(vector) {
             Some(RValue::Vector(items)) => items.len() as u32,
             _ => 0,
         })
@@ -442,7 +464,7 @@ export! {
     /// vector. The vector is not copied.
     fn rt_item(vector: Handle, index: u32) -> Handle {
         with(|runtime| {
-            let item = match runtime.handles.get(vector).map(|v| &**v) {
+            let item = match runtime.handles.get(vector) {
                 Some(RValue::Vector(items)) => items.get(index as usize).cloned(),
                 _ => None,
             };
@@ -456,7 +478,7 @@ export! {
     /// anything but a vector. What `& rest` binds.
     fn rt_tail(vector: Handle, from: u32) -> Handle {
         with(|runtime| {
-            let tail = match runtime.handles.get(vector).map(|v| &**v) {
+            let tail = match runtime.handles.get(vector) {
                 Some(RValue::Vector(items)) if items.len() > from as usize => {
                     RValue::Vector(items.slice(from as usize, items.len()))
                 }
@@ -471,22 +493,24 @@ export! {
     /// `value` itself when a vector pattern can bind it: a vector or `nil`. Refuses anything
     /// else.
     fn rt_positional(value: Handle) -> Handle {
-        let refusal = with(|runtime| match runtime.handles.get(value).map(|v| &**v) {
-            Some(RValue::Vector(_) | RValue::Nil) => None,
-            Some(other) => Some(
-                OpError::TypeError {
-                    op: "let",
-                    expected: "a vector, a sequence or nil",
-                    got: other.type_name(),
-                }
-                .to_string(),
-            ),
-            None => Some(format!("handle {value} is not live")),
-        });
-        match refusal {
-            None => value,
-            Some(reason) => give(Err(reason)),
-        }
+        with(|runtime| match runtime.handles.get(value) {
+            Some(RValue::Vector(_) | RValue::Nil) => value,
+            Some(other) => {
+                runtime.error = Some(
+                    OpError::TypeError {
+                        op: "let",
+                        expected: "a vector, a sequence or nil",
+                        got: other.type_name(),
+                    }
+                    .to_string(),
+                );
+                NO_HANDLE
+            }
+            None => {
+                runtime.error = Some(format!("handle {value} is not live"));
+                NO_HANDLE
+            }
+        })
     }
 }
 
@@ -500,7 +524,7 @@ export! {
             return missing;
         };
         with(|runtime| {
-            let found = match runtime.handles.get(map).map(|v| &**v) {
+            let found = match runtime.handles.get(map) {
                 Some(RValue::Map(m)) => m.get_str(key).cloned(),
                 _ => None,
             };
@@ -517,9 +541,12 @@ export! {
     /// value from one iteration to the next carries a handle of its own, which it can release
     /// whatever else holds the value.
     fn rt_dup(handle: Handle) -> Handle {
-        with(|runtime| match runtime.handles.get(handle).cloned() {
+        with(|runtime| match runtime.handles.get(handle) {
             Some(_) if handle < 4 => handle,
-            Some(value) => runtime.handles.put_shared(value),
+            Some(value) => {
+                let cloned = value.clone();
+                runtime.handles.put(cloned)
+            }
             None => {
                 runtime.error = Some(format!("handle {handle} is not live"));
                 NO_HANDLE
@@ -546,13 +573,24 @@ export! {
     /// as one vector.
     fn rt_concat_items(chunks: *const Handle, len: u32) -> Handle {
         // SAFETY: the caller's promise.
-        give(values(unsafe { slice(chunks, len) }).and_then(|chunks| {
+        let handles = unsafe { slice(chunks, len) };
+        with(|runtime| {
             let mut out = Vec::new();
-            for chunk in &chunks {
-                out.extend(ops::seq_items(chunk, "mapcat").map_err(|e| e.to_string())?);
+            for &h in handles {
+                let Some(chunk) = runtime.handles.get(h) else {
+                    runtime.error = Some(format!("handle {h} is not live"));
+                    return NO_HANDLE;
+                };
+                match ops::seq_items(chunk, "mapcat") {
+                    Ok(items) => out.extend(items),
+                    Err(e) => {
+                        runtime.error = Some(e.to_string());
+                        return NO_HANDLE;
+                    }
+                }
             }
-            Ok(RValue::Vector(out.into()))
-        }))
+            runtime.handles.put(RValue::Vector(out.into()))
+        })
     }
 }
 
@@ -598,14 +636,24 @@ export! {
 export! {
     /// What `get` finds in `collection` under `key`, or `missing` when there is nothing.
     fn rt_lookup(collection: Handle, key: Handle, missing: Handle) -> Handle {
-        let found = values(&[collection, key]).and_then(|v| {
-            ops::lookup(&v[0], &v[1]).map_err(|e| e.to_string())
-        });
-        match found {
-            Ok(Some(value)) => give(Ok(value)),
-            Ok(None) => missing,
-            Err(reason) => give(Err(reason)),
-        }
+        with(|runtime| {
+            let Some(coll) = runtime.handles.get(collection) else {
+                runtime.error = Some(format!("handle {collection} is not live"));
+                return NO_HANDLE;
+            };
+            let Some(k) = runtime.handles.get(key) else {
+                runtime.error = Some(format!("handle {key} is not live"));
+                return NO_HANDLE;
+            };
+            match ops::lookup(coll, k) {
+                Ok(Some(value)) => runtime.handles.put(value),
+                Ok(None) => missing,
+                Err(e) => {
+                    runtime.error = Some(e.to_string());
+                    NO_HANDLE
+                }
+            }
+        })
     }
 }
 
@@ -650,7 +698,9 @@ fn refusal_error(reason: &str) -> RValue {
 /// is only a text.
 fn error_of_bytes(bytes: &[u8]) -> RValue {
     match serde_json::from_slice::<Value>(bytes) {
-        Ok(json @ Value::Object(_)) => value::decode(&json).unwrap_or_else(|e| refusal_error(&e.0)),
+        Ok(json @ Value::Object(_)) => {
+            value::decode_owned(json).unwrap_or_else(|e| refusal_error(&e.0))
+        }
         Ok(Value::String(text)) => refusal_error(&text),
         _ => refusal_error(&String::from_utf8_lossy(bytes)),
     }
@@ -659,19 +709,23 @@ fn error_of_bytes(bytes: &[u8]) -> RValue {
 /// `error` with the id of the step it came from as `stepId`, where it is a map that has
 /// none: a handler can always ask which step failed.
 fn with_step_id(error: RValue, site: u32) -> RValue {
-    let step = tables::site(site)
-        .and_then(|facts| facts.group)
-        .and_then(tables::group);
-    match (error, step) {
-        (RValue::Map(mut map), Some(step)) => {
-            let key = RValue::Str("stepId".to_string().into());
-            if map.get(&key).is_none() {
-                map.assoc(key, RValue::Str(step.step_id.into()));
-            }
-            RValue::Map(map)
-        }
-        (error, _) => error,
+    let RValue::Map(mut map) = error else {
+        return error;
+    };
+    if map.get_str("stepId").is_some() {
+        return RValue::Map(map);
     }
+    let step_id = tables::with(|t| {
+        let group_id = t.sites.get(site as usize)?.group?;
+        Some(t.groups.get(group_id as usize)?.step_id.clone())
+    });
+    if let Some(step_id) = step_id {
+        map.assoc(
+            RValue::Str("stepId".to_string().into()),
+            RValue::Str(step_id.into()),
+        );
+    }
+    RValue::Map(map)
 }
 
 /// An error value as the bytes a plug or the embedder is given: its JSON.
@@ -682,13 +736,6 @@ fn bytes_of_error(error: &RValue) -> Vec<u8> {
             .expect("an error of strings encodes")
             .into_bytes(),
     }
-}
-
-/// # Safety
-/// See the module.
-unsafe fn place_path(path: *const u32, len: u32) -> Vec<u32> {
-    // SAFETY: the caller's promise.
-    unsafe { slice(path, len) }.to_vec()
 }
 
 export! {
@@ -726,63 +773,97 @@ export! {
         input: Handle,
         options: Handle
     ) -> i32 {
-        if with(|runtime| matches!(runtime.raised, Some(Raised::Aborted(_)))) {
-            with(|runtime| runtime.call = None);
-            return 0;
-        }
         // SAFETY: the caller's promise.
-        let path = unsafe { place_path(path, path_len) };
-        let prepared = (|| -> Result<(RValue, Vec<u8>), RValue> {
-            let refused = |reason: String| refusal_error(&reason);
-            let input_val = value_of(input).map_err(refused)?;
-            let mut buf = String::from("{\"input\":");
-            value::encode_into(&mut buf, &input_val).map_err(|e| refused(e.0))?;
-            if options != NO_HANDLE {
-                let options = value_of(options).map_err(refused)?;
-                buf.push_str(",\"options\":");
-                value::encode_into(&mut buf, &options).map_err(|e| refused(e.0))?;
+        let path_slice = unsafe { slice(path, path_len) };
+        let state = with(|runtime| {
+            if matches!(runtime.raised, Some(Raised::Aborted(_))) {
+                runtime.call = None;
+                return None;
             }
-            buf.push('}');
-            Ok((input_val, buf.into_bytes()))
-        })();
-        let (input_val, arguments) = match prepared {
-            Ok(pair) => pair,
-            Err(error) => {
-                with(|runtime| {
+            let ahead = !runtime.ahead.is_empty();
+            let known = if !runtime.tickets.is_empty() {
+                let key = (site, path_slice.to_vec());
+                if ahead {
+                    runtime.tickets.get(&key).map(|entry| match entry {
+                        Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome.clone())), 0),
+                        Ticketed::Skipped => (Some(Answer::Skipped), 0),
+                        Ticketed::Settled(Answer::Outcome(outcome)) => {
+                            (Some(Answer::Outcome(outcome.clone())), 0)
+                        }
+                        // Not answered yet, or only after a suspension: the body stops here.
+                        Ticketed::Deferred | Ticketed::Started(_) | Ticketed::Settled(_) => {
+                            (None, 0)
+                        }
+                    })
+                } else {
+                    runtime.tickets.remove(&key).map(|entry| match entry {
+                        Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome)), 0),
+                        Ticketed::Skipped => (Some(Answer::Skipped), 0),
+                        Ticketed::Settled(answer) => (Some(answer), 0),
+                        // The call was not made: it is made now, in its turn.
+                        Ticketed::Deferred | Ticketed::Started(_) => (None, 1),
+                    })
+                }
+            } else {
+                None
+            };
+            if let Some((answer, 0)) = known {
+                runtime.call = Some(Call {
+                    site,
+                    path: path_slice.to_vec(),
+                    arguments: Vec::new(),
+                    answer,
+                });
+                return Some((ahead, true, None));
+            }
+            let encoded = (|| -> Result<Vec<u8>, RValue> {
+                let refused = |reason: String| refusal_error(&reason);
+                let input_val = runtime
+                    .handles
+                    .get(input)
+                    .ok_or_else(|| refused(format!("handle {input} is not live")))?;
+                let mut buf = String::from("{\"input\":");
+                value::encode_into(&mut buf, input_val).map_err(|e| refused(e.0))?;
+                if options != NO_HANDLE {
+                    let options_val = runtime
+                        .handles
+                        .get(options)
+                        .ok_or_else(|| refused(format!("handle {options} is not live")))?;
+                    buf.push_str(",\"options\":");
+                    value::encode_into(&mut buf, options_val).map_err(|e| refused(e.0))?;
+                }
+                buf.push('}');
+                Ok(buf.into_bytes())
+            })();
+            match encoded {
+                Ok(arguments) => {
+                    if let Some((answer, run)) = known {
+                        runtime.call = Some(Call {
+                            site,
+                            path: path_slice.to_vec(),
+                            arguments,
+                            answer,
+                        });
+                        Some((ahead, true, Some((Vec::new(), run))))
+                    } else {
+                        Some((ahead, false, Some((arguments, 0))))
+                    }
+                }
+                Err(error) => {
                     runtime.raised = Some(Raised::Error(error));
                     runtime.call = None;
-                });
-                return 0;
-            }
-        };
-        // What a run ahead of this one learned of the site: the plug is not asked again.
-        let key = (site, path.clone());
-        let ahead = with(|runtime| !runtime.ahead.is_empty());
-        let known = with(|runtime| {
-            if ahead {
-                runtime.tickets.get(&key).map(|entry| match entry {
-                    Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome.clone())), 0),
-                    Ticketed::Skipped => (Some(Answer::Skipped), 0),
-                    Ticketed::Settled(Answer::Outcome(outcome)) => {
-                        (Some(Answer::Outcome(outcome.clone())), 0)
-                    }
-                    // Not answered yet, or only after a suspension: the body stops here.
-                    Ticketed::Deferred | Ticketed::Started(_) | Ticketed::Settled(_) => (None, 0),
-                })
-            } else {
-                runtime.tickets.remove(&key).map(|entry| match entry {
-                    Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome)), 0),
-                    Ticketed::Skipped => (Some(Answer::Skipped), 0),
-                    Ticketed::Settled(answer) => (Some(answer), 0),
-                    // The call was not made: it is made now, in its turn.
-                    Ticketed::Deferred | Ticketed::Started(_) => (None, 1),
-                })
+                    None
+                }
             }
         });
-        if let Some((answer, run)) = known {
-            with(|runtime| runtime.call = Some(Call { site, path, arguments, answer }));
-            return run;
+        let Some((ahead, done, encoded)) = state else {
+            return 0;
+        };
+        if done {
+            return encoded.map_or(0, |(_, run)| run);
         }
+        let arguments = encoded.expect("encoded arguments").0;
+        let path = path_slice.to_vec();
         let before = plug::with_hook(|hook| match hook {
             Some(hook) => {
                 let expiry = with(|runtime| runtime.deadlines.last().copied());
@@ -794,39 +875,53 @@ export! {
             // Check required inputs only when the call is actually going to run, so a
             // recorded outcome, skip, or abort is served before validating new inputs.
             Before::Run => {
-                if let Some(facts) = tables::site(site).filter(|facts| !facts.required.is_empty()) {
-                    let group = facts.group.and_then(tables::group);
+                let required_err = tables::with(|t| {
+                    let facts = t.sites.get(site as usize)?;
+                    if facts.required.is_empty() {
+                        return None;
+                    }
+                    let group = facts.group.and_then(|g| t.groups.get(g as usize));
                     let (namespace, member) =
                         facts.effect.split_once('/').unwrap_or((&facts.effect, ""));
                     let step = required::Step {
-                        id: group.as_ref().map_or("", |g| &g.step_id),
-                        name: group.as_ref().and_then(|g| g.name.as_deref()),
-                        kind: group.as_ref().map_or("Effect", |g| &g.kind),
+                        id: group.map_or("", |g| g.step_id.as_str()),
+                        name: group.and_then(|g| g.name.as_deref()),
+                        kind: group.map_or("Effect", |g| g.kind.as_str()),
                         namespace,
                         member,
                     };
-                    if let Some(error) = required::check(step, &input_val, &facts.required) {
-                        let error = value::decode(&error).unwrap_or_else(|e| refusal_error(&e.0));
-                        with(|runtime| {
-                            runtime.raised = Some(Raised::Error(error));
-                            runtime.call = None;
-                        });
-                        return 0;
-                    }
+                    with(|runtime| {
+                        runtime
+                            .handles
+                            .get(input)
+                            .and_then(|v| required::check(step, v, &facts.required))
+                    })
+                });
+                if let Some(error) = required_err {
+                    let error = value::decode_owned(error).unwrap_or_else(|e| refusal_error(&e.0));
+                    with(|runtime| {
+                        runtime.raised = Some(Raised::Error(error));
+                        runtime.call = None;
+                    });
+                    return 0;
                 }
                 // Ahead of its turn a call is started, not made: 2.
                 (None, if ahead { 2 } else { 1 })
             }
             Before::Use(outcome) => {
                 if ahead {
+                    let key = (site, path.clone());
                     with(|runtime| {
-                        runtime.tickets.insert(key, Ticketed::Outcome(outcome.clone()));
+                        runtime
+                            .tickets
+                            .insert(key, Ticketed::Outcome(outcome.clone()));
                     });
                 }
                 (Some(Answer::Outcome(outcome)), 0)
             }
             Before::Skipped => {
                 if ahead {
+                    let key = (site, path.clone());
                     with(|runtime| {
                         runtime.tickets.insert(key, Ticketed::Skipped);
                     });
@@ -904,7 +999,7 @@ export! {
                 Some(Answer::Outcome(Outcome::Value(bytes))) => {
                     let decoded = serde_json::from_slice::<Value>(&bytes)
                         .ok()
-                        .and_then(|json| value::decode(&json).ok());
+                        .and_then(|json| value::decode_owned(json).ok());
                     match decoded {
                         Some(value) => return with(|runtime| runtime.handles.put(value)),
                         None => Raised::Ahead,
@@ -918,27 +1013,35 @@ export! {
             with(|runtime| runtime.raised = Some(raised));
             return NO_HANDLE;
         }
-        let place = Place { id: call.site, path: &call.path };
-        let after = plug::with_hook(|hook| match (hook, &call.answer) {
-            (_, None) => After::Continue(Outcome::Error(bytes_of_error(&error_value(
-                "EFFECT_NOT_CALLED",
-                "an effect's import was not called",
-            )))),
+        let place = Place {
+            id: call.site,
+            path: &call.path,
+        };
+        let (after, wake) = plug::with_hook(|hook| match (hook, call.answer) {
+            (_, None) => (
+                After::Continue(Outcome::Error(bytes_of_error(&error_value(
+                    "EFFECT_NOT_CALLED",
+                    "an effect's import was not called",
+                )))),
+                None,
+            ),
             (_, Some(Answer::Skipped)) => unreachable!("handled above"),
             (Some(hook), Some(Answer::Outcome(outcome))) => {
-                hook.after_effect(place, Settled::Outcome(outcome))
+                (hook.after_effect(place, Settled::Outcome(&outcome)), None)
             }
             (Some(hook), Some(Answer::NotYet(wake))) => {
-                hook.after_effect(place, Settled::NotYet { wake })
+                let after = hook.after_effect(place, Settled::NotYet { wake: &wake });
+                (after, Some(wake))
             }
-            (None, Some(Answer::Outcome(outcome))) => After::Continue(outcome.clone()),
+            (None, Some(Answer::Outcome(outcome))) => (After::Continue(outcome), None),
             // With no plug nothing could resume the program.
-            (None, Some(Answer::NotYet(_))) => After::Continue(Outcome::Error(bytes_of_error(
-                &error_value(
+            (None, Some(Answer::NotYet(_))) => (
+                After::Continue(Outcome::Error(bytes_of_error(&error_value(
                     "CANNOT_SUSPEND",
                     "an effect asked to suspend, and this program has no plug to resume it",
-                ),
-            ))),
+                )))),
+                None,
+            ),
         });
         let raised = match after {
             After::Continue(Outcome::Value(bytes)) => {
@@ -953,9 +1056,9 @@ export! {
             After::Continue(Outcome::Error(bytes)) => {
                 Raised::Error(with_step_id(error_of_bytes(&bytes), call.site))
             }
-            After::Suspend => Raised::Suspended(match call.answer {
-                Some(Answer::NotYet(wake)) => vec![wake],
-                _ => Vec::new(),
+            After::Suspend => Raised::Suspended(match wake {
+                Some(wake) => vec![wake],
+                None => Vec::new(),
             }),
             After::Abort(bytes) => Raised::Aborted(bytes),
         };
@@ -978,7 +1081,7 @@ export! {
     /// Gives 1, or 0 with the reason kept when either is not a whole number.
     fn rt_deadline_enter(now: Handle, millis: Handle) -> i32 {
         with(|runtime| {
-            let whole = |handle: Handle| match runtime.handles.get(handle).map(|v| &**v) {
+            let whole = |handle: Handle| match runtime.handles.get(handle) {
                 Some(RValue::Long(n)) => Some(*n),
                 _ => None,
             };
@@ -1201,7 +1304,9 @@ export! {
                     bytes_of_error(&refusal_error("the program gave no value"))
                 }
             };
-            runtime.handles.put(RValue::Str(String::from_utf8_lossy(&text).into_owned().into()))
+            let s = String::from_utf8(text)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            runtime.handles.put(RValue::Str(s.into()))
         })
     }
 }
@@ -1286,25 +1391,37 @@ export! {
     /// Before a group's body: ask the plug. Gives 0 to run the body, and 1 to skip it and
     /// take its recorded outcome from [`rt_group_skipped`]. With no plug it gives 0.
     fn rt_group_enter(group: u32, path: *const u32, path_len: u32) -> i32 {
-        if with(|runtime| matches!(runtime.raised, Some(Raised::Aborted(_)))) {
-            return 1;
-        }
         // SAFETY: the caller's promise.
-        let path = unsafe { place_path(path, path_len) };
-        // A group entered ahead of its turn is entered again in order: the plug is asked
-        // once, and its answer kept for the second time.
-        let key = (group, path.clone());
-        let ahead = with(|runtime| !runtime.ahead.is_empty());
-        let kept = with(|runtime| match ahead {
-            true => runtime.entered.get(&key).cloned(),
-            false => runtime.entered.remove(&key),
-        });
+        let path_slice = unsafe { slice(path, path_len) };
+        let (ahead, kept) = match with(|runtime| {
+            if matches!(runtime.raised, Some(Raised::Aborted(_))) {
+                return None;
+            }
+            let ahead = !runtime.ahead.is_empty();
+            let kept = if !runtime.entered.is_empty() {
+                let key = (group, path_slice.to_vec());
+                match ahead {
+                    true => runtime.entered.get(&key).cloned(),
+                    false => runtime.entered.remove(&key),
+                }
+            } else {
+                None
+            };
+            Some((ahead, kept))
+        }) {
+            Some(state) => state,
+            None => return 1,
+        };
         let entered = kept.unwrap_or_else(|| {
             let entered = plug::with_hook(|hook| match hook {
-                Some(hook) => hook.group_enter(Place { id: group, path: &path }),
+                Some(hook) => hook.group_enter(Place {
+                    id: group,
+                    path: path_slice,
+                }),
                 None => GroupEnter::Run,
             });
             if ahead {
+                let key = (group, path_slice.to_vec());
                 with(|runtime| runtime.entered.insert(key, entered.clone()));
             }
             entered
@@ -1360,13 +1477,11 @@ export! {
     /// [`NO_HANDLE`] when the body failed, in which case the error unwinding is the outcome
     /// and goes on unwinding. A body that suspended has no outcome and the plug is not told.
     fn rt_group_exit(group: u32, path: *const u32, path_len: u32, value: Handle) {
-        // SAFETY: the caller's promise.
-        let path = unsafe { place_path(path, path_len) };
         // Ahead of its turn a group has no outcome yet: it ends when its turn comes.
-        if with(|runtime| !runtime.ahead.is_empty()) {
-            return;
-        }
         let outcome = with(|runtime| {
+            if !runtime.ahead.is_empty() {
+                return None;
+            }
             if value != NO_HANDLE {
                 return runtime
                     .handles
@@ -1385,9 +1500,11 @@ export! {
             }
         });
         if let Some(outcome) = outcome {
+            // SAFETY: the caller's promise.
+            let path = unsafe { slice(path, path_len) };
             plug::with_hook(|hook| {
                 if let Some(hook) = hook {
-                    hook.group_exit(Place { id: group, path: &path }, &outcome);
+                    hook.group_exit(Place { id: group, path }, &outcome);
                 }
             });
         }
@@ -1423,11 +1540,19 @@ export! {
 export! {
     /// A value leaving the program, as a string value of its JSON text.
     fn rt_json_encode(handle: Handle) -> Handle {
-        give(value_of(handle).and_then(|v| {
-            value::encode_to_string(&v)
-                .map(|json| RValue::Str(json.into()))
-                .map_err(|e| e.0)
-        }))
+        with(|runtime| {
+            let Some(v) = runtime.handles.get(handle) else {
+                runtime.error = Some(format!("handle {handle} is not live"));
+                return NO_HANDLE;
+            };
+            match value::encode_to_string(v) {
+                Ok(json) => runtime.handles.put(RValue::Str(json.into())),
+                Err(e) => {
+                    runtime.error = Some(e.0);
+                    NO_HANDLE
+                }
+            }
+        })
     }
 }
 
@@ -1435,7 +1560,14 @@ export! {
     /// A value to store, as a string value of its exact encoding: what JSON would change (a
     /// set, a map's key order, a key that is not a string) is kept.
     fn rt_exact_encode(handle: Handle) -> Handle {
-        give(value_of(handle).map(|v| RValue::Str(value::encode_exact_to_string(&v).into())))
+        with(|runtime| {
+            let Some(v) = runtime.handles.get(handle) else {
+                runtime.error = Some(format!("handle {handle} is not live"));
+                return NO_HANDLE;
+            };
+            let encoded = value::encode_exact_to_string(v);
+            runtime.handles.put(RValue::Str(encoded.into()))
+        })
     }
 }
 
@@ -1454,19 +1586,422 @@ export! {
 // Operators
 // ============================================================================
 
+#[inline(always)]
+fn fast_bin_long(
+    args: &[Handle],
+    i_op: impl FnOnce(i64, i64) -> Option<i64>,
+    fallback: impl FnOnce(Vec<RValue>) -> ops::Res,
+) -> Handle {
+    if args.len() == 2 {
+        let fast = with(|runtime| {
+            if let (Some(RValue::Long(a)), Some(RValue::Long(b))) =
+                (runtime.handles.get(args[0]), runtime.handles.get(args[1]))
+                && let Some(res) = i_op(*a, *b)
+            {
+                return Some(runtime.handles.put(RValue::Long(res)));
+            }
+            None
+        });
+        if let Some(h) = fast {
+            return h;
+        }
+    }
+    apply(fallback, args)
+}
+
+#[inline(always)]
+fn fast_unary_long(
+    args: &[Handle],
+    i_op: impl FnOnce(i64) -> Option<i64>,
+    fallback: impl FnOnce(Vec<RValue>) -> ops::Res,
+) -> Handle {
+    if args.len() == 1 {
+        let fast = with(|runtime| {
+            if let Some(RValue::Long(n)) = runtime.handles.get(args[0])
+                && let Some(res) = i_op(*n)
+            {
+                return Some(runtime.handles.put(RValue::Long(res)));
+            }
+            None
+        });
+        if let Some(h) = fast {
+            return h;
+        }
+    }
+    apply(fallback, args)
+}
+
+#[inline(always)]
+fn fast_cmp_long(
+    args: &[Handle],
+    cmp: impl FnOnce(i64, i64) -> bool,
+    fallback: impl FnOnce(Vec<RValue>) -> ops::Res,
+) -> Handle {
+    if args.len() == 2 {
+        let fast = with(|runtime| {
+            if let (Some(RValue::Long(a)), Some(RValue::Long(b))) =
+                (runtime.handles.get(args[0]), runtime.handles.get(args[1]))
+            {
+                return Some(if cmp(*a, *b) { TRUE } else { FALSE });
+            }
+            None
+        });
+        if let Some(h) = fast {
+            return h;
+        }
+    }
+    apply(fallback, args)
+}
+
+#[inline(always)]
+fn fast_eq(
+    args: &[Handle],
+    negate: bool,
+    fallback: impl FnOnce(Vec<RValue>) -> ops::Res,
+) -> Handle {
+    if args.len() == 2 {
+        let fast = with(|runtime| {
+            if let (Some(a), Some(b)) = (runtime.handles.get(args[0]), runtime.handles.get(args[1]))
+            {
+                let eq = value::equiv(a, b);
+                return Some(if eq ^ negate { TRUE } else { FALSE });
+            }
+            None
+        });
+        if let Some(h) = fast {
+            return h;
+        }
+    }
+    apply(fallback, args)
+}
+
 macro_rules! export_operator {
+    (add, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_add"))]
+        pub unsafe extern "C" fn add(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_bin_long(unsafe { slice(args, len) }, i64::checked_add, ops::add)
+        }
+    };
+    (sub, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_sub"))]
+        pub unsafe extern "C" fn sub(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_bin_long(unsafe { slice(args, len) }, i64::checked_sub, ops::sub)
+        }
+    };
+    (mul, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_mul"))]
+        pub unsafe extern "C" fn mul(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_bin_long(unsafe { slice(args, len) }, i64::checked_mul, ops::mul)
+        }
+    };
+    (inc, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_inc"))]
+        pub unsafe extern "C" fn inc(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_unary_long(unsafe { slice(args, len) }, |n| n.checked_add(1), ops::inc)
+        }
+    };
+    (dec, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_dec"))]
+        pub unsafe extern "C" fn dec(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_unary_long(unsafe { slice(args, len) }, |n| n.checked_sub(1), ops::dec)
+        }
+    };
+    (lt, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_lt"))]
+        pub unsafe extern "C" fn lt(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_cmp_long(unsafe { slice(args, len) }, |a, b| a < b, ops::lt)
+        }
+    };
+    (lte, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_lte"))]
+        pub unsafe extern "C" fn lte(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_cmp_long(unsafe { slice(args, len) }, |a, b| a <= b, ops::lte)
+        }
+    };
+    (gt, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_gt"))]
+        pub unsafe extern "C" fn gt(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_cmp_long(unsafe { slice(args, len) }, |a, b| a > b, ops::gt)
+        }
+    };
+    (gte, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_gte"))]
+        pub unsafe extern "C" fn gte(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_cmp_long(unsafe { slice(args, len) }, |a, b| a >= b, ops::gte)
+        }
+    };
+    (eq, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_eq"))]
+        pub unsafe extern "C" fn eq(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_eq(unsafe { slice(args, len) }, false, ops::eq)
+        }
+    };
+    (ne, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_ne"))]
+        pub unsafe extern "C" fn ne(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            fast_eq(unsafe { slice(args, len) }, true, ops::ne)
+        }
+    };
+    (count, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_count"))]
+        pub unsafe extern "C" fn count(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() == 1 {
+                let fast = with(|runtime| {
+                    let n = match runtime.handles.get(handles[0])? {
+                        RValue::Nil => 0,
+                        RValue::Str(s) => {
+                            if s.is_ascii() {
+                                s.len() as i64
+                            } else {
+                                s.encode_utf16().count() as i64
+                            }
+                        }
+                        RValue::Vector(v) => v.len() as i64,
+                        RValue::Set(s) => s.len() as i64,
+                        RValue::Map(m) => m.len() as i64,
+                        _ => return None,
+                    };
+                    Some(runtime.handles.put(RValue::Long(n)))
+                });
+                if let Some(h) = fast {
+                    return h;
+                }
+            }
+            apply(ops::count, handles)
+        }
+    };
+    (nth, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_nth"))]
+        pub unsafe extern "C" fn nth(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() == 2 || handles.len() == 3 {
+                let fast = with(|runtime| {
+                    if handles.len() == 3 && runtime.handles.get(handles[2]).is_none() {
+                        return None;
+                    }
+                    match (runtime.handles.get(handles[0]), runtime.handles.get(handles[1])) {
+                        (Some(RValue::Vector(v)), Some(RValue::Long(i))) => {
+                            if *i >= 0
+                                && let Some(item) = v.get(*i as usize).cloned()
+                            {
+                                return Some(runtime.handles.put(item));
+                            }
+                            if handles.len() == 3 {
+                                let default = runtime.handles.get(handles[2])?.clone();
+                                return Some(runtime.handles.put(default));
+                            }
+                            None
+                        }
+                        (Some(RValue::Nil), Some(_)) => {
+                            if handles.len() == 3 {
+                                let default = runtime.handles.get(handles[2])?.clone();
+                                Some(runtime.handles.put(default))
+                            } else {
+                                Some(NIL)
+                            }
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(h) = fast {
+                    return h;
+                }
+            }
+            apply(ops::nth, handles)
+        }
+    };
+    (conj, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_conj"))]
+        pub unsafe extern "C" fn conj(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() == 2 {
+                let fast = with(|runtime| {
+                    let x = runtime.handles.get(handles[1])?;
+                    match runtime.handles.get(handles[0])? {
+                        RValue::Vector(v) => {
+                            let mut v = v.clone();
+                            v.push(x.clone());
+                            Some(runtime.handles.put(RValue::Vector(v)))
+                        }
+                        RValue::Nil => {
+                            let x = x.clone();
+                            Some(runtime.handles.put(RValue::Vector(vec![x].into())))
+                        }
+                        RValue::Set(s) => {
+                            let mut s = s.clone();
+                            s.conj(x.clone());
+                            Some(runtime.handles.put(RValue::Set(s)))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(h) = fast {
+                    return h;
+                }
+            }
+            apply(ops::conj, handles)
+        }
+    };
+    (get, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_get"))]
+        pub unsafe extern "C" fn get(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() == 2 || handles.len() == 3 {
+                let fast = with(|runtime| {
+                    if handles.len() == 3 && runtime.handles.get(handles[2]).is_none() {
+                        return None;
+                    }
+                    let coll = runtime.handles.get(handles[0])?;
+                    let key = runtime.handles.get(handles[1])?;
+                    match ops::lookup(coll, key) {
+                        Ok(Some(v)) => Some(runtime.handles.put(v)),
+                        Ok(None) => {
+                            if handles.len() == 3 {
+                                let default = runtime.handles.get(handles[2])?.clone();
+                                Some(runtime.handles.put(default))
+                            } else {
+                                Some(NIL)
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                });
+                if let Some(h) = fast {
+                    return h;
+                }
+            }
+            apply(ops::get, handles)
+        }
+    };
+    (assoc, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_assoc"))]
+        pub unsafe extern "C" fn assoc(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() == 3 {
+                let fast = with(|runtime| {
+                    let k = runtime.handles.get(handles[1])?;
+                    let v = runtime.handles.get(handles[2])?;
+                    match runtime.handles.get(handles[0])? {
+                        RValue::Map(m) => {
+                            let mut m = m.clone();
+                            m.assoc(k.clone(), v.clone());
+                            Some(runtime.handles.put(RValue::Map(m)))
+                        }
+                        RValue::Nil => {
+                            let mut m = RMap::new();
+                            m.assoc(k.clone(), v.clone());
+                            Some(runtime.handles.put(RValue::Map(m)))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(h) = fast {
+                    return h;
+                }
+            }
+            apply(ops::assoc, handles)
+        }
+    };
+    (first, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_first"))]
+        pub unsafe extern "C" fn first(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() == 1 {
+                let fast = with(|runtime| match runtime.handles.get(handles[0])? {
+                    RValue::Vector(v) => {
+                        Some(runtime.handles.put(v.get(0).cloned().unwrap_or(RValue::Nil)))
+                    }
+                    RValue::Nil => Some(NIL),
+                    _ => None,
+                });
+                if let Some(h) = fast {
+                    return h;
+                }
+            }
+            apply(ops::first, handles)
+        }
+    };
+    (second, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_second"))]
+        pub unsafe extern "C" fn second(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() == 1 {
+                let fast = with(|runtime| match runtime.handles.get(handles[0])? {
+                    RValue::Vector(v) => {
+                        Some(runtime.handles.put(v.get(1).cloned().unwrap_or(RValue::Nil)))
+                    }
+                    RValue::Nil => Some(NIL),
+                    _ => None,
+                });
+                if let Some(h) = fast {
+                    return h;
+                }
+            }
+            apply(ops::second, handles)
+        }
+    };
     (fail, $name:literal) => {
         #[doc = concat!("`", $name, "`.")]
         #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_fail"))]
         pub unsafe extern "C" fn fail(args: *const Handle, len: u32) -> Handle {
             // SAFETY: the caller's promise, as the module states it.
-            match values(unsafe { slice(args, len) }) {
+            let handles = unsafe { slice(args, len) };
+            if handles.is_empty() {
+                with(|runtime| runtime.raised = Some(Raised::Error(RValue::Nil)));
+                return NO_HANDLE;
+            }
+            if handles.len() == 1 {
+                return with(|runtime| match runtime.handles.get(handles[0]).cloned() {
+                    Some(error) => {
+                        runtime.raised = Some(Raised::Error(error));
+                        NO_HANDLE
+                    }
+                    None => {
+                        runtime.error = Some(format!("handle {} is not live", handles[0]));
+                        NO_HANDLE
+                    }
+                });
+            }
+            match values(handles) {
                 Ok(mut vals) => {
-                    let error = if vals.is_empty() {
-                        RValue::Nil
-                    } else {
-                        vals.swap_remove(0)
-                    };
+                    let error = vals.swap_remove(0);
                     with(|runtime| runtime.raised = Some(Raised::Error(error)));
                     NO_HANDLE
                 }
@@ -2212,6 +2747,34 @@ mod tests {
 
         assert_eq!(call(op::fail, &[4242]), NO_HANDLE);
         assert!(error().unwrap().contains("4242"));
+    }
+
+    #[test]
+    fn fast_path_operators_preserve_error_and_handle_semantics() {
+        let max = unsafe { rt_long(i64::MAX) };
+        let one = unsafe { rt_long(1) };
+        let vec = call(rt_vector, &[one]);
+        assert_eq!(call(op::add, &[max, one]), NO_HANDLE);
+        assert!(error().unwrap().contains("overflow"));
+        assert_eq!(call(op::inc, &[max]), NO_HANDLE);
+        assert!(error().unwrap().contains("overflow"));
+        // 3-arg `nth` and `get` still refuse dead default handles.
+        assert_eq!(
+            call(op::nth, &[vec, unsafe { rt_long(0) }, 4242]),
+            NO_HANDLE
+        );
+        assert!(error().unwrap().contains("4242"));
+        assert_eq!(
+            call(op::get, &[vec, unsafe { rt_long(0) }, 4242]),
+            NO_HANDLE
+        );
+        assert!(error().unwrap().contains("4242"));
+        // 3-arg `get` on missing key returns an independent handle owned by the innermost scope.
+        let default = unsafe { rt_long(99) };
+        let found = call(op::get, &[vec, unsafe { rt_long(5) }, default]);
+        assert_ne!(found, default);
+        unsafe { rt_release(default) };
+        assert_eq!(json(found), "99");
     }
 
     #[test]

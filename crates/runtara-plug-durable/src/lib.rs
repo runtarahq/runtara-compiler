@@ -269,13 +269,35 @@ pub fn site_key(site: Place<'_>) -> Vec<u8> {
 }
 
 fn site_meta(site_id: u32) -> String {
-    tables::site(site_id).map(|s| s.effect).unwrap_or_default()
+    tables::with(|t| {
+        t.sites
+            .get(site_id as usize)
+            .map(|s| s.effect.clone())
+            .unwrap_or_default()
+    })
+}
+
+fn site_meta_matches(site_id: u32, found: &str) -> Result<(), String> {
+    tables::with(|t| {
+        let expected = t
+            .sites
+            .get(site_id as usize)
+            .map_or("", |s| s.effect.as_str());
+        if expected == found {
+            Ok(())
+        } else {
+            Err(expected.to_string())
+        }
+    })
 }
 
 fn group_expected_meta(group_id: u32) -> String {
-    tables::group(group_id)
-        .map(|g| group_meta(&g.kind, g.effect.as_deref()))
-        .unwrap_or_default()
+    tables::with(|t| {
+        t.groups
+            .get(group_id as usize)
+            .map(|g| group_meta(&g.kind, g.effect.as_deref()))
+            .unwrap_or_default()
+    })
 }
 
 impl<S: Store> Durable<S> {
@@ -294,8 +316,9 @@ impl<S: Store> Durable<S> {
 
 impl<S: Store> Hook for Durable<S> {
     fn before_effect(&mut self, site: Place<'_>, _expiry: Option<i64>, _: &[u8]) -> Before {
-        let place_key = (site.id, site.path.to_vec());
-        self.replayed.remove(&place_key);
+        if !self.replayed.is_empty() {
+            self.replayed.remove(&(site.id, site.path.to_vec()));
+        }
         let key = site_key(site);
         let Some(stored) = self.store.get(&key) else {
             return Before::Run;
@@ -304,17 +327,16 @@ impl<S: Store> Hook for Durable<S> {
             Ok(view) => view,
             Err(err) => return Before::Abort(format_abort(&key, &err)),
         };
-        let expected = site_meta(site.id);
-        if view.meta != expected {
+        if let Err(expected) = site_meta_matches(site.id, view.meta) {
             return Before::Abort(provenance_abort(&key, &expected, view.meta));
         }
         match view.kind {
             RecordKind::Value => {
-                self.replayed.insert(place_key);
+                self.replayed.insert((site.id, site.path.to_vec()));
                 Before::Use(Outcome::Value(view.payload.to_vec()))
             }
             RecordKind::Error => {
-                self.replayed.insert(place_key);
+                self.replayed.insert((site.id, site.path.to_vec()));
                 Before::Use(Outcome::Error(view.payload.to_vec()))
             }
             RecordKind::Skipped => Before::Skipped,
@@ -322,7 +344,8 @@ impl<S: Store> Hook for Durable<S> {
     }
 
     fn after_effect(&mut self, site: Place<'_>, settled: Settled<'_>) -> After {
-        let replayed = self.replayed.remove(&(site.id, site.path.to_vec()));
+        let replayed =
+            !self.replayed.is_empty() && self.replayed.remove(&(site.id, site.path.to_vec()));
         match settled {
             Settled::Outcome(outcome) => {
                 if !replayed {

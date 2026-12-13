@@ -10,7 +10,6 @@
 //! enters a scope for each iteration holds no more than one iteration's values.
 
 use std::fmt;
-use std::rc::Rc;
 
 use crate::value::RValue;
 
@@ -27,6 +26,10 @@ pub const TRUE: Handle = 2;
 pub const FALSE: Handle = 3;
 
 const FIRST_SLOT: Handle = 4;
+
+const NIL_VALUE: RValue = RValue::Nil;
+const TRUE_VALUE: RValue = RValue::Bool(true);
+const FALSE_VALUE: RValue = RValue::Bool(false);
 
 /// A use of scopes that compiled code must not make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,18 +52,22 @@ impl fmt::Display for ScopeError {
 impl std::error::Error for ScopeError {}
 
 /// The values compiled code holds, by handle, and the scopes they were given out in.
+///
+/// Values are stored directly in `slots` (scalars are inline with no heap allocation; strings
+/// and collections share their backing storage internally via `Rc`), and scopes are tracked
+/// in a single flat stack (`scope_handles` + `scope_marks`) so entering and leaving a scope
+/// does not allocate.
 #[derive(Debug)]
 pub struct Handles {
     /// `slots[h - FIRST_SLOT]` is the value of handle `h`, or `None` when released.
-    slots: Vec<Option<Rc<RValue>>>,
+    slots: Vec<Option<RValue>>,
     /// Released handles, to give out again.
     free: Vec<Handle>,
-    /// The handles given out in each open scope; the first is the outermost, which is never
-    /// left.
-    scopes: Vec<Vec<Handle>>,
-    nil: Rc<RValue>,
-    truth: Rc<RValue>,
-    falsehood: Rc<RValue>,
+    /// Flat stack of handles allocated across all open scopes. Tombstoned entries from an
+    /// outer-scope [`Handles::release`] are marked with [`NO_HANDLE`].
+    scope_handles: Vec<Handle>,
+    /// Start index in `scope_handles` of each scope entered beyond the outermost.
+    scope_marks: Vec<usize>,
 }
 
 impl Default for Handles {
@@ -74,10 +81,8 @@ impl Handles {
         Self {
             slots: Vec::new(),
             free: Vec::new(),
-            scopes: vec![Vec::new()],
-            nil: Rc::new(RValue::Nil),
-            truth: Rc::new(RValue::Bool(true)),
-            falsehood: Rc::new(RValue::Bool(false)),
+            scope_handles: Vec::new(),
+            scope_marks: Vec::new(),
         }
     }
 
@@ -88,36 +93,30 @@ impl Handles {
             RValue::Nil => NIL,
             RValue::Bool(true) => TRUE,
             RValue::Bool(false) => FALSE,
-            other => self.put_shared(Rc::new(other)),
+            other => {
+                let handle = match self.free.pop() {
+                    Some(handle) => {
+                        self.slots[(handle - FIRST_SLOT) as usize] = Some(other);
+                        handle
+                    }
+                    None => {
+                        self.slots.push(Some(other));
+                        self.slots.len() as Handle - 1 + FIRST_SLOT
+                    }
+                };
+                self.scope_handles.push(handle);
+                handle
+            }
         }
     }
 
-    /// A handle to a value that is already shared.
-    pub fn put_shared(&mut self, value: Rc<RValue>) -> Handle {
-        let handle = match self.free.pop() {
-            Some(handle) => {
-                self.slots[(handle - FIRST_SLOT) as usize] = Some(value);
-                handle
-            }
-            None => {
-                self.slots.push(Some(value));
-                self.slots.len() as Handle - 1 + FIRST_SLOT
-            }
-        };
-        self.scopes
-            .last_mut()
-            .expect("the outermost scope is never left")
-            .push(handle);
-        handle
-    }
-
     /// The value of a live handle.
-    pub fn get(&self, handle: Handle) -> Option<&Rc<RValue>> {
+    pub fn get(&self, handle: Handle) -> Option<&RValue> {
         match handle {
             NO_HANDLE => None,
-            NIL => Some(&self.nil),
-            TRUE => Some(&self.truth),
-            FALSE => Some(&self.falsehood),
+            NIL => Some(&NIL_VALUE),
+            TRUE => Some(&TRUE_VALUE),
+            FALSE => Some(&FALSE_VALUE),
             _ => self
                 .slots
                 .get((handle - FIRST_SLOT) as usize)
@@ -127,29 +126,41 @@ impl Handles {
 
     /// Open a scope.
     pub fn enter(&mut self) {
-        self.scopes.push(Vec::new());
+        self.scope_marks.push(self.scope_handles.len());
     }
 
     /// Close the innermost scope. Each handle given out in it is released, unless it is one
     /// of `survivors`, which pass to the enclosing scope. A survivor from an outer scope, or a
     /// fixed handle, is left as it is.
     pub fn leave(&mut self, survivors: &[Handle]) -> Result<(), ScopeError> {
-        if self.scopes.len() == 1 {
+        let Some(&mark) = self.scope_marks.last() else {
             return Err(ScopeError::NotEntered);
-        }
+        };
         if let Some(dead) = survivors.iter().find(|h| self.get(**h).is_none()) {
             return Err(ScopeError::NotLive(*dead));
         }
-        let closed = self.scopes.pop().expect("more than one scope is open");
-        let outer = self.scopes.last_mut().expect("the outermost scope remains");
-        for handle in closed {
-            if survivors.contains(&handle) {
-                outer.push(handle);
+        self.scope_marks.pop();
+        let mut write = mark;
+        let len = self.scope_handles.len();
+        for read in mark..len {
+            let handle = self.scope_handles[read];
+            if handle == NO_HANDLE {
+                continue;
+            }
+            let keep = match survivors {
+                [] => false,
+                [only] => *only == handle,
+                many => many.contains(&handle),
+            };
+            if keep {
+                self.scope_handles[write] = handle;
+                write += 1;
             } else {
                 self.slots[(handle - FIRST_SLOT) as usize] = None;
                 self.free.push(handle);
             }
         }
+        self.scope_handles.truncate(write);
         Ok(())
     }
 
@@ -159,11 +170,15 @@ impl Handles {
         if handle < FIRST_SLOT || self.get(handle).is_none() {
             return;
         }
-        // The handle is noted in exactly one scope; a loop's is near the end of its list.
-        for scope in self.scopes.iter_mut().rev() {
-            if let Some(at) = scope.iter().rposition(|h| *h == handle) {
-                scope.swap_remove(at);
-                break;
+        // The handle is noted in at most one scope; a loop's is near the end of its list.
+        if let Some(at) = self.scope_handles.iter().rposition(|h| *h == handle) {
+            let inner_start = self.scope_marks.last().copied().unwrap_or(0);
+            if at >= inner_start {
+                self.scope_handles.swap_remove(at);
+            } else {
+                // In an outer scope while inner scopes are open: tombstone so `scope_marks`
+                // offsets stay valid.
+                self.scope_handles[at] = NO_HANDLE;
             }
         }
         self.slots[(handle - FIRST_SLOT) as usize] = None;
@@ -180,7 +195,7 @@ impl Handles {
 
     /// How many scopes are open beyond the outermost.
     pub fn depth(&self) -> usize {
-        self.scopes.len() - 1
+        self.scope_marks.len()
     }
 
     /// How many handles are live, not counting the fixed ones.
@@ -194,9 +209,9 @@ mod tests {
     use super::*;
 
     fn long(handles: &Handles, handle: Handle) -> i64 {
-        match **handles.get(handle).expect("live") {
-            RValue::Long(n) => n,
-            ref other => panic!("not a long: {other:?}"),
+        match handles.get(handle).expect("live") {
+            RValue::Long(n) => *n,
+            other => panic!("not a long: {other:?}"),
         }
     }
 
@@ -280,7 +295,7 @@ mod tests {
         }
         assert_eq!(long(&handles, acc), 499_500);
         // Nothing is left noted in the outermost scope but the last value.
-        assert_eq!(handles.scopes[0], [acc]);
+        assert_eq!(handles.scope_handles, [acc]);
     }
 
     #[test]
@@ -319,10 +334,44 @@ mod tests {
     #[test]
     fn a_shared_value_is_not_copied() {
         let mut handles = Handles::new();
-        let value = Rc::new(RValue::Vector(vec![RValue::Long(1)].into()));
-        let a = handles.put_shared(Rc::clone(&value));
-        let b = handles.put_shared(Rc::clone(&value));
+        let value = RValue::Vector(vec![RValue::Long(1)].into());
+        let a = handles.put(value.clone());
+        let b = handles.put(value);
         assert_ne!(a, b);
-        assert!(Rc::ptr_eq(handles.get(a).unwrap(), handles.get(b).unwrap()));
+        assert!(crate::value::equiv(
+            handles.get(a).unwrap(),
+            handles.get(b).unwrap()
+        ));
+    }
+
+    #[test]
+    fn outer_scope_tombstones_preserve_nested_scope_boundaries() {
+        let mut handles = Handles::new();
+        let a = handles.put(RValue::Long(1));
+        handles.enter();
+        let b = handles.put(RValue::Long(2));
+        let c = handles.put(RValue::Long(3));
+        handles.enter();
+        let d = handles.put(RValue::Long(4));
+        // Release handles from both outer scopes while two inner scopes are open.
+        handles.release(b);
+        handles.release(a);
+        assert!(handles.get(a).is_none());
+        assert!(handles.get(b).is_none());
+        assert_eq!(long(&handles, c), 3);
+        assert_eq!(long(&handles, d), 4);
+        assert_eq!(handles.live(), 2);
+
+        // Innermost scope leaves keeping `d`; middle scope still holds `c` and `d`.
+        handles.leave(&[d]).unwrap();
+        assert_eq!(long(&handles, c), 3);
+        assert_eq!(long(&handles, d), 4);
+        assert_eq!(handles.live(), 2);
+
+        // Middle scope leaves keeping nothing; tombstones are dropped cleanly.
+        handles.leave(&[]).unwrap();
+        assert!(handles.get(c).is_none());
+        assert!(handles.get(d).is_none());
+        assert_eq!(handles.live(), 0);
     }
 }
