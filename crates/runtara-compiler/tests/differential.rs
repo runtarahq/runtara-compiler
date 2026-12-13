@@ -353,8 +353,8 @@ fn bounded_parallelism_with_suspension_caps_in_flight_items() {
 fn nested_parallel_forms_with_start_and_suspension_complete_and_replay() {
     let src = r#"(ns t (:require [runtara.core :as wf] [store :as store]))
 (defn run [data]
-  (let [a (future (let [x (:v (store/get-order {:id 1}))]
-                    (+ x (:v (store/get-order {:id 2})))))
+  (let [a (future (let [x (:v (store/get-order {:id 1} {:id "one"}))]
+                    (+ x (:v (store/get-order {:id 2} {:id "two"})))))
         b (future (pmap (fn [id] (:v (store/get-order {:id id}))) [10 20]))]
     {:a @a :b @b}))
 "#;
@@ -534,10 +534,10 @@ fn mixed_start_and_non_start_effects_exercise_rt_effect_deferred() {
 fn durable_replay_with_start_waves_never_double_puts_store_keys() {
     let src = r#"(ns t (:require [runtara.core :as wf] [store :as store]))
 (defn run [data]
-  (let [a (future (let [x (:v (store/get-order {:id 1}))]
+  (let [a (future (let [x (:v (store/get-order {:id 1} {:id "one"}))]
                     (+ x (or (wf/delay 1) 0))))
-        b (future (let [y (:v (store/get-order {:id 2}))]
-                    (+ y (:v (store/get-order {:id 3})))))]
+        b (future (let [y (:v (store/get-order {:id 2} {:id "two"}))]
+                    (+ y (:v (store/get-order {:id 3} {:id "three"})))))]
     (+ @a @b)))
 "#;
     let engine = Engine::default();

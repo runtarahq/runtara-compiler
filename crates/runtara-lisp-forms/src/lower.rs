@@ -56,6 +56,10 @@ pub enum LowerError {
         nearest: String,
         at: Span,
     },
+    /// A step that asks for the id `id`, which another step has. A step's records are kept
+    /// under its id, so ids are never numbered: one numbered after where its step is would
+    /// pass that step's records to another when an edit moves the steps.
+    StepClash { id: String, at: Span },
 }
 
 impl fmt::Display for LowerError {
@@ -74,6 +78,13 @@ impl fmt::Display for LowerError {
                  at most {} characters, such as `{nearest}`",
                 at.line,
                 runtara_durable_keys::MAX_STEP_ID_LEN
+            ),
+            Self::StepClash { id, at } => write!(
+                f,
+                "line {}: another step has the ID `{id}`: give this step a name of its own \
+                 (bind it to a name, or give it an `:id`), so that no edit can pass one \
+                 step's records to the other",
+                at.line
             ),
         }
     }
@@ -396,8 +407,15 @@ impl Lower<'_> {
 
     /// The step id of the form at `at`: the one the construct ids give it. Where expansion
     /// moved the form's span outward (a `try`'s body is its `fn`), it is the first id not
-    /// yet given that lies inside. An `:id` that is no step ID is refused.
-    fn step_id(&mut self, at: Span, explicit: Option<&str>) -> Result<StepId, LowerError> {
+    /// yet given that lies inside. A step the source has no place for (one a form's expansion
+    /// made, a parallel body) is given `explicit`, else `unnamed`. An `:id` that is no step ID
+    /// is refused, and so is an id another step has: ids are never numbered.
+    fn step_id(
+        &mut self,
+        at: Span,
+        explicit: Option<&str>,
+        unnamed: &str,
+    ) -> Result<StepId, LowerError> {
         if let Some(id) = explicit
             && runtara_durable_keys::validate_step_id(id).is_err()
         {
@@ -420,30 +438,21 @@ impl Lower<'_> {
             .then_some(exact)
             .or_else(inside);
         if let Some(step) = found.and_then(|key| self.ids.remove(&key)) {
+            if let Some(id) = step.clash {
+                return Err(LowerError::StepClash { id, at });
+            }
             self.taken.insert(step.id.clone());
             return Ok(step);
         }
-        if let Some(id) = explicit {
-            let mut cand = id.to_string();
-            let mut n = 2;
-            while !self.taken.insert(cand.clone()) {
-                cand = runtara_durable_keys::numbered_step_id(id, n);
-                n += 1;
-            }
-            return Ok(StepId {
-                id: cand,
-                named: true,
-            });
+        let id = explicit.unwrap_or(unnamed).to_string();
+        if !self.taken.insert(id.clone()) {
+            return Err(LowerError::StepClash { id, at });
         }
-        // A call the expansion made, which the source has no place for.
-        let mut n = 1;
-        loop {
-            let id = runtara_durable_keys::numbered_step_id("call", n);
-            if self.taken.insert(id.clone()) {
-                return Ok(StepId { id, named: false });
-            }
-            n += 1;
-        }
+        Ok(StepId {
+            id,
+            named: explicit.is_some(),
+            clash: None,
+        })
     }
 
     /// `body` under a deadline of `timeout` milliseconds, when the form has one.
@@ -471,7 +480,12 @@ impl Lower<'_> {
         name: &Option<String>,
         body: GExpr,
     ) -> Lowered {
-        let StepId { id, named } = self.step_id(at, explicit)?;
+        let unnamed = match kind {
+            "Loop" => "while",
+            "Each" => "split",
+            _ => "branch",
+        };
+        let StepId { id, named, .. } = self.step_id(at, explicit, unnamed)?;
         Ok(GExpr::Group {
             step: Some(Step {
                 id,
@@ -518,7 +532,9 @@ impl Lower<'_> {
         for (key, value) in &call.options {
             options.push((key.clone(), self.arg(value, locals)?));
         }
-        let StepId { id, named } = self.step_id(at, call.id.as_deref())?;
+        let unnamed = runtara_durable_keys::normalize_step_id(&call.member)
+            .unwrap_or_else(|| "call".to_string());
+        let StepId { id, named, .. } = self.step_id(at, call.id.as_deref(), &unnamed)?;
         let form = FormCall {
             step: Step {
                 id,

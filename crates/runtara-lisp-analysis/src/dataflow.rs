@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use runtara_lisp::ast::*;
-use runtara_lisp::node_ids::{NodeIdMap, step_prefix};
+use runtara_lisp::node_ids::{NodeIdMap, unnamed_step_id};
 use runtara_lisp::span::Spanned;
 
 /// Category of a static data-flow dependency.
@@ -536,7 +536,7 @@ impl<'a> Analyzer<'a> {
                 .expr_node_ids
                 .get(&(expr as *const Expr))
                 .cloned()
-                .unwrap_or_else(|| step_prefix(expr).to_string());
+                .unwrap_or_else(|| unnamed_step_id(expr));
             let mut writes = StateWriters::new();
             for key in keys {
                 writes.insert(key, vec![step_id.clone()]);
@@ -875,7 +875,7 @@ impl<'a> Analyzer<'a> {
                     .expr_node_ids
                     .get(&(expr as *const Expr))
                     .cloned()
-                    .unwrap_or_else(|| step_prefix(step).to_string());
+                    .unwrap_or_else(|| unnamed_step_id(step));
                 self.walk_effect_step(step, &step_id, scope);
                 if let Some(target) = tail_target {
                     self.record_target_read(
