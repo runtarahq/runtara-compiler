@@ -164,6 +164,61 @@ impl Handles {
         Ok(())
     }
 
+    /// Close the innermost scope, promote `new` to a handle owned by the enclosing scope, and
+    /// release `old`.
+    ///
+    /// When `new` was allocated inside the closing scope, it is transferred directly without
+    /// duplicating its value. When `new` came from an enclosing scope, its value is duplicated
+    /// into a fresh handle in the enclosing scope before `old` is released, so releasing `old`
+    /// never invalidates `new` or any outer binding.
+    pub fn leave_replace(&mut self, old: Handle, new: Handle) -> Result<Handle, ScopeError> {
+        let Some(&mark) = self.scope_marks.last() else {
+            return Err(ScopeError::NotEntered);
+        };
+        if self.get(new).is_none() {
+            return Err(ScopeError::NotLive(new));
+        }
+        self.scope_marks.pop();
+        let len = self.scope_handles.len();
+        if new < FIRST_SLOT {
+            for read in mark..len {
+                let handle = self.scope_handles[read];
+                if handle != NO_HANDLE {
+                    self.slots[(handle - FIRST_SLOT) as usize] = None;
+                    self.free.push(handle);
+                }
+            }
+            self.scope_handles.truncate(mark);
+            self.release(old);
+            return Ok(new);
+        }
+        let mut found_in_inner = false;
+        let mut write = mark;
+        for read in mark..len {
+            let handle = self.scope_handles[read];
+            if handle == NO_HANDLE {
+                continue;
+            }
+            if handle == new {
+                self.scope_handles[write] = handle;
+                write += 1;
+                found_in_inner = true;
+            } else {
+                self.slots[(handle - FIRST_SLOT) as usize] = None;
+                self.free.push(handle);
+            }
+        }
+        self.scope_handles.truncate(write);
+        if found_in_inner {
+            self.release(old);
+            Ok(new)
+        } else {
+            let cloned = self.get(new).expect("checked live").clone();
+            self.release(old);
+            Ok(self.put(cloned))
+        }
+    }
+
     /// Release one handle ahead of its scope, as a loop does with the value an iteration
     /// replaced. Releasing a fixed handle, or one that is not live, does nothing.
     pub fn release(&mut self, handle: Handle) {
@@ -373,5 +428,61 @@ mod tests {
         assert!(handles.get(c).is_none());
         assert!(handles.get(d).is_none());
         assert_eq!(handles.live(), 0);
+    }
+
+    #[test]
+    fn leave_replace_handles_inner_outer_self_and_fixed_values() {
+        let mut handles = Handles::new();
+        // Error when no scope is entered.
+        assert_eq!(handles.leave_replace(NIL, NIL), Err(ScopeError::NotEntered));
+
+        let outer = handles.put(RValue::Long(10));
+        let mut acc = handles.put(RValue::Long(1));
+
+        // 1. Inner-scope value is transferred directly without allocating another slot.
+        handles.enter();
+        let scratch = handles.put(RValue::Long(999));
+        let next = handles.put(RValue::Long(2));
+        let carried = handles.leave_replace(acc, next).unwrap();
+        assert_eq!(carried, next);
+        assert!(handles.get(acc).is_none());
+        assert!(handles.get(scratch).is_none());
+        assert_eq!(long(&handles, carried), 2);
+        assert_eq!(handles.live(), 2); // `outer` and `carried`
+        acc = carried;
+
+        // 2. Returning `acc` itself (same handle as `old`) duplicates safely before release.
+        handles.enter();
+        let _tmp = handles.put(RValue::Long(777));
+        let carried = handles.leave_replace(acc, acc).unwrap();
+        assert_eq!(long(&handles, carried), 2);
+        assert_eq!(handles.live(), 2);
+        acc = carried;
+
+        // 3. Returning a different outer handle duplicates it so releasing `carried` later
+        //    leaves `outer` intact.
+        handles.enter();
+        let carried = handles.leave_replace(acc, outer).unwrap();
+        assert_ne!(carried, outer);
+        assert_eq!(long(&handles, carried), 10);
+        handles.release(carried);
+        assert_eq!(long(&handles, outer), 10);
+        assert_eq!(handles.live(), 1);
+
+        // 4. Returning a fixed handle releases `old` and returns the fixed handle.
+        acc = handles.put(RValue::Long(5));
+        handles.enter();
+        let _tmp = handles.put(RValue::Long(6));
+        assert_eq!(handles.leave_replace(acc, NIL).unwrap(), NIL);
+        assert!(handles.get(acc).is_none());
+        assert_eq!(handles.live(), 1);
+
+        // 5. Dead handle is refused without closing the scope.
+        handles.enter();
+        assert_eq!(
+            handles.leave_replace(NIL, 4242),
+            Err(ScopeError::NotLive(4242))
+        );
+        assert_eq!(handles.depth(), 1);
     }
 }

@@ -284,6 +284,25 @@ export! {
 }
 
 export! {
+    /// Close the innermost handle scope, carry `new` out under a handle of the enclosing
+    /// scope's own, and release `old`. Gives the carried handle, or [`NO_HANDLE`] with the
+    /// reason kept when no scope is open or `new` is not live.
+    fn rt_scope_leave_replace(old: Handle, new: Handle) -> Handle {
+        with(|runtime| match runtime.handles.leave_replace(old, new) {
+            Ok(carried) => {
+                let depth = runtime.handles.depth();
+                runtime.free_buffers(depth);
+                carried
+            }
+            Err(e) => {
+                runtime.error = Some(e.to_string());
+                NO_HANDLE
+            }
+        })
+    }
+}
+
+export! {
     /// Release one handle ahead of its scope: the value a loop's iteration replaced.
     fn rt_release(handle: Handle) {
         with(|runtime| runtime.handles.release(handle));
@@ -526,6 +545,28 @@ export! {
         with(|runtime| {
             let found = match runtime.handles.get(map) {
                 Some(RValue::Map(m)) => m.get_str(key).cloned(),
+                _ => None,
+            };
+            match found {
+                Some(value) => runtime.handles.put(value),
+                None => missing,
+            }
+        })
+    }
+}
+
+export! {
+    /// A map's value under the string key at `ptr`, or a set's matching string member, or
+    /// `missing` when there is none or the target is neither. Never refuses.
+    fn rt_get_key(target: Handle, ptr: *const u8, len: u32, missing: Handle) -> Handle {
+        // SAFETY: the caller's promise.
+        let Ok(key) = (unsafe { text(ptr, len) }) else {
+            return missing;
+        };
+        with(|runtime| {
+            let found = match runtime.handles.get(target) {
+                Some(RValue::Map(m)) => m.get_str(key).cloned(),
+                Some(RValue::Set(s)) if s.contains_str(key) => Some(RValue::Str(key.into())),
                 _ => None,
             };
             match found {
@@ -2080,6 +2121,7 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_free",
     "rt_scope_enter",
     "rt_scope_leave",
+    "rt_scope_leave_replace",
     "rt_release",
     "rt_error",
     "rt_bool",
@@ -2099,6 +2141,7 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_tail",
     "rt_positional",
     "rt_field",
+    "rt_get_key",
     "rt_dup",
     "rt_refuse",
     "rt_concat_items",
@@ -2775,6 +2818,52 @@ mod tests {
         assert_ne!(found, default);
         unsafe { rt_release(default) };
         assert_eq!(json(found), "99");
+    }
+
+    #[test]
+    fn get_key_reads_maps_and_sets_and_never_refuses() {
+        let entries = [str_handle("a"), NIL, str_handle("b"), unsafe { rt_long(7) }];
+        let map = unsafe { rt_map(entries.as_ptr(), 2) };
+        let set = call(rt_set, &[str_handle("x"), unsafe { rt_long(1) }]);
+        let vec = call(rt_vector, &[str_handle("x")]);
+        unsafe {
+            assert_eq!(rt_get_key(map, "a".as_ptr(), 1, NO_HANDLE), NIL);
+            assert_eq!(json(rt_get_key(map, "b".as_ptr(), 1, NO_HANDLE)), "7");
+            assert_eq!(rt_get_key(map, "z".as_ptr(), 1, NO_HANDLE), NO_HANDLE);
+            assert_eq!(rt_get_key(map, "z".as_ptr(), 1, TRUE), TRUE);
+
+            assert_eq!(read(rt_get_key(set, "x".as_ptr(), 1, NO_HANDLE)), "x");
+            assert_eq!(rt_get_key(set, "y".as_ptr(), 1, NIL), NIL);
+
+            // Non-map/non-set values return `missing` without refusing.
+            assert_eq!(rt_get_key(vec, "x".as_ptr(), 1, NIL), NIL);
+            assert_eq!(rt_get_key(str_handle("abc"), "a".as_ptr(), 1, NIL), NIL);
+            assert_eq!(rt_get_key(NIL, "a".as_ptr(), 1, TRUE), TRUE);
+        }
+        assert_eq!(error(), None);
+    }
+
+    #[test]
+    fn scope_leave_replace_frees_inner_buffers_and_replaces_carried_handle() {
+        unsafe {
+            let mut acc = rt_long(1);
+            rt_scope_enter();
+            assert!(!rt_scope_alloc(32).is_null());
+            assert_eq!(with(|runtime| runtime.buffers.len()), 1);
+            let next = rt_long(2);
+            let replaced = rt_scope_leave_replace(acc, next);
+            assert_eq!(replaced, next);
+            assert_eq!(with(|runtime| runtime.buffers.len()), 0);
+            assert_eq!(rt_truthy(acc), 0);
+            assert!(error().is_some());
+            assert_eq!(json(replaced), "2");
+            acc = replaced;
+
+            // Replacing with self duplicates safely.
+            rt_scope_enter();
+            let same = rt_scope_leave_replace(acc, acc);
+            assert_eq!(json(same), "2");
+        }
     }
 
     #[test]
