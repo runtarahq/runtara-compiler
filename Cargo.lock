@@ -1041,9 +1041,7 @@ dependencies = [
 [[package]]
 name = "runtara-durable-keys"
 version = "0.0.0"
-dependencies = [
- "proptest",
-]
+source = "git+https://github.com/runtarahq/runtara-durable-keys?rev=98f63e75ed18bb7befb38d8fff417d7675ce6835#98f63e75ed18bb7befb38d8fff417d7675ce6835"
 
 [[package]]
 name = "runtara-lisp"
