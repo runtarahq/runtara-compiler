@@ -10,3 +10,6 @@ repository.workspace = true
 [dependencies]
 runtara-durable-keys.workspace = true
 runtara-lisp-rt = { path = "../runtara-lisp-rt" }
+
+[dev-dependencies]
+proptest = "1"

@@ -145,8 +145,21 @@ impl NodeIdMap {
     /// The id of a step: its `:id` or the name it is bound to, else [`unnamed_step_id`]. One
     /// another step has is numbered, and noted as a clash.
     fn alloc_step_id(&mut self, preferred: Option<&str>, step: &Expr) -> String {
+        self.alloc_step_id_raw(preferred, || unnamed_step_id(step))
+    }
+
+    /// The id of a multi-step parallel branch: its binding name, else `"branch"`.
+    fn alloc_branch_step_id(&mut self, name: &str) -> String {
+        self.alloc_step_id_raw(Some(name), || "branch".to_string())
+    }
+
+    fn alloc_step_id_raw(
+        &mut self,
+        preferred: Option<&str>,
+        fallback: impl FnOnce() -> String,
+    ) -> String {
         let named = preferred.filter(|n| *n != "_").and_then(normalize_step_id);
-        let wanted = named.clone().unwrap_or_else(|| unnamed_step_id(step));
+        let wanted = named.clone().unwrap_or_else(fallback);
         let mut id = wanted.clone();
         let mut n = 2usize;
         while !self.used_ids.insert(id.clone()) {
@@ -244,7 +257,19 @@ impl NodeIdMap {
                     self.expr_node_ids.insert(expr as *const Expr, id);
                 }
                 for br in branches {
-                    self.visit(&br.value, Some(&br.name.node), later, pass);
+                    if is_single_step_branch(&br.value.node) {
+                        self.visit(&br.value, Some(&br.name.node), later, pass);
+                    } else {
+                        // A multi-step (or pure) parallel body lowers into a `Branch` step named
+                        // after the future's binding; allocate that step ID here and do not hand
+                        // the branch name to an inner tail step (which would clash with it).
+                        if pass == Pass::Steps {
+                            let id = self.alloc_branch_step_id(&br.name.node);
+                            self.spans.insert(id.clone(), br.name.span);
+                            self.steps.insert(id);
+                        }
+                        self.visit(&br.value, None, later, pass);
+                    }
                 }
             }
             Expr::If {
@@ -667,15 +692,26 @@ pub struct StepId {
     pub clash: Option<String>,
 }
 
-/// The id of every step of a workflow (a call, a mapping form, a loop), by where the form
-/// is in the source: the start and the end of its span. The ids are [`NodeIdMap`]'s, so a
-/// compiled program names a step as a canvas and the analyses do. A branching form, a `try`
-/// and a `fail` have ids too, and are no steps: none is here, so no step is given one.
+/// Whether a parallel branch's body lowers directly to a single step (`GExpr::is_step`),
+/// rather than needing a wrapping `Branch` step named after the future's binding.
+fn is_single_step_branch(expr: &Expr) -> bool {
+    match expr {
+        e if e.is_effect_step() => true,
+        Expr::Do(items) if items.len() == 1 => is_single_step_branch(&items[0].node),
+        Expr::Try { body, .. } => is_single_step_branch(&body.node),
+        _ => false,
+    }
+}
+
+/// The id of every step of a workflow (a call, a mapping form, a loop, or a multi-step
+/// parallel branch), by where the form is in the source: the start and the end of its span.
+/// The ids are [`NodeIdMap`]'s, so a compiled program names a step as a canvas and the
+/// analyses do. A branching form, a `try` and a `fail` have ids too, and are no steps: none
+/// is here, so no step is given one.
 pub fn step_ids(wf: &LispWorkflow) -> std::collections::BTreeMap<(usize, usize), StepId> {
     let map = NodeIdMap::build(wf);
-    map.expr_node_ids
-        .values()
-        .filter(|id| map.steps.contains(*id))
+    map.steps
+        .iter()
         .filter_map(|id| {
             map.span(id).map(|span| {
                 let step = StepId {
@@ -1159,5 +1195,32 @@ mod tests {
         // namespace too: nothing else has that id, so the call has it wherever it is.
         let start = ids("(control/start {:workflowId \"w\"}) (control/finish {})");
         assert_eq!(start, [named("control-finish"), named("control-start")]);
+    }
+
+    #[test]
+    fn multi_step_future_branch_owns_its_binding_name_without_clashing_with_tail() {
+        let wf = parse_workflow(
+            r#"(ns t (:require [store :as store] [mail :as mail]))
+(defn run [data]
+  (let [a (future (let [x (store/get-order {:id 1})]
+                    (mail/send {:to (:email x)})))
+        b (future (store/get-order {:id 2}))]
+    [@a @b]))"#,
+        )
+        .unwrap();
+        let mut steps: Vec<(String, bool, Option<String>)> = step_ids(&wf)
+            .into_values()
+            .map(|s| (s.id, s.named, s.clash))
+            .collect();
+        steps.sort_unstable();
+        assert_eq!(
+            steps,
+            [
+                ("a".to_string(), true, None),
+                ("b".to_string(), true, None),
+                ("send".to_string(), false, None),
+                ("x".to_string(), true, None),
+            ]
+        );
     }
 }

@@ -26,7 +26,7 @@ use std::fmt;
 use runtara_lisp::ast::{
     CtxParam, DataParam, EffectCallExpr, LispWorkflow, MapKey, Parallelism, PathExpr,
 };
-use runtara_lisp::kernel::{Control, KExpr, expand};
+use runtara_lisp::kernel::{Control, KExpr, MAIN_BRANCH, expand};
 use runtara_lisp::node_ids::{
     RESERVED_STEP_IDS, StepId, nearest_step_id, step_ids, unnamed_call_id,
 };
@@ -391,6 +391,31 @@ impl Lower<'_> {
                         let body = self.expr(&branch.value, locals)?;
                         let body = match body {
                             step if step.is_step() => step,
+                            body if branch.name.node == MAIN_BRANCH => {
+                                // Synthetic branch created by `futures_let` for bindings running
+                                // alongside a futures group. It never appears in `NodeIdMap`, so
+                                // do not look up its outer `let` span in `self.ids` (which could
+                                // steal a later step's ID), and derive a position-independent ID
+                                // from its own first step so multiple futures groups never clash.
+                                let id = main_branch_id(&body);
+                                if !self.taken.insert(id.clone()) {
+                                    return Err(LowerError::StepClash {
+                                        id,
+                                        at: branch.name.span,
+                                    });
+                                }
+                                GExpr::Group {
+                                    step: Some(Step {
+                                        id,
+                                        kind: "Branch".to_string(),
+                                        effect: None,
+                                        name: None,
+                                        named: false,
+                                    }),
+                                    handler: None,
+                                    body: Box::new(body),
+                                }
+                            }
                             body => {
                                 let id = runtara_durable_keys::normalize_step_id(&branch.name.node)
                                     .unwrap_or_else(|| "branch".to_string());
@@ -569,5 +594,40 @@ impl Lower<'_> {
             Some(expanded) => expanded,
             None => Ok(form.as_step(form.call(&[])?)),
         }
+    }
+}
+
+/// The step ID of the first step inside `expr` (outermost, left-to-right), if any.
+fn first_step_id(expr: &GExpr) -> Option<String> {
+    let mut found = None;
+    expr.walk(&mut |node| {
+        if found.is_none()
+            && let GExpr::Group {
+                step: Some(step), ..
+            } = node
+        {
+            found = Some(step.id.clone());
+        }
+    });
+    found
+}
+
+/// Position-independent step ID for a synthetic `MAIN_BRANCH` wrapping bindings that run
+/// alongside a futures group: `main-<first-step-id>`, truncated cleanly to `MAX_STEP_ID_LEN`.
+fn main_branch_id(body: &GExpr) -> String {
+    const PREFIX: &str = "main-";
+    match first_step_id(body) {
+        Some(first) => {
+            let keep = first
+                .len()
+                .min(runtara_durable_keys::MAX_STEP_ID_LEN - PREFIX.len());
+            let trimmed = first[..keep].trim_end_matches('-');
+            if trimmed.is_empty() {
+                "runtara-main".to_string()
+            } else {
+                format!("{PREFIX}{trimmed}")
+            }
+        }
+        None => "runtara-main".to_string(),
     }
 }

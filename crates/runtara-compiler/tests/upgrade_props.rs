@@ -19,9 +19,13 @@ use std::sync::OnceLock;
 
 use common::durable_runtime_bytes;
 use proptest::prelude::*;
-use runtara_compiler::workflow::{Compiled, compile};
+use runtara_compiler::link::Runtime;
+use runtara_compiler::workflow::{Compiled, compile, compile_with_runtime};
 use runtara_lisp::EffectDeclarations;
-use runtara_test_host::{Ended, Host, declarations, run};
+use runtara_lisp::node_ids::step_ids;
+use runtara_lisp::parse_workflow;
+use runtara_lisp_forms::NoForms;
+use runtara_test_host::{Answer, Ended, Host, declarations, run};
 use serde_json::{Value, json};
 use wasmtime::{Engine, Module};
 
@@ -312,4 +316,226 @@ fn calls_of_one_effect_with_no_names_are_refused() {
         error.to_string().contains("another step has the ID `a`"),
         "{error}"
     );
+}
+
+fn durable_rt() -> &'static Runtime<'static> {
+    static RT: OnceLock<Runtime<'static>> = OnceLock::new();
+    RT.get_or_init(|| Runtime::parse(durable_runtime_bytes()).expect("parse durable runtime"))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Upgrade-preserving workflow edits (inserting pure bindings/wrappers, reordering
+    /// single-step and multi-step `future` branches, wrapping/unwrapping a multi-step future's
+    /// tail call, adding steps on an untaken `if` branch or after a wait, editing finished-step
+    /// inputs, and adding newly required inputs to already-recorded sites) must:
+    /// - keep `NodeIdMap::step_ids` in exact parity with `Description.steps`,
+    /// - keep every preserved pre-wait step's ID, path, parent, and site ordinal unchanged,
+    /// - produce only valid `runtara_durable_keys` keys, and
+    /// - replay v1's suspended store through v2 with zero duplicate pre-wait effect calls.
+    #[test]
+    fn upgrade_preserving_edits_keep_step_ids_ordinals_and_node_id_parity(
+        insert_pure_before in any::<bool>(),
+        reorder_futures in any::<bool>(),
+        wrap_future_tail in any::<bool>(),
+        add_untaken_branch_step in any::<bool>(),
+        edit_finished_inputs in any::<bool>(),
+        add_required_input_in_v2 in any::<bool>(),
+        add_post_wait_step in any::<bool>(),
+        val_a in 1i64..=20,
+        val_b in 1i64..=20,
+    ) {
+        let v1_src = format!(
+            "(ns upgrade.in-flight\n\
+               (:require [runtara.core :as wf] [echo :as echo]))\n\
+             (defn run [data]\n\
+               (let [first-step (echo/a {{:v {val_a}}})\n\
+                     par (let [fa (future (echo/b {{:v {val_b}}}))\n\
+                               fb (future (let [inner (echo/c {{:v 3}})]\n\
+                                            (echo/d {{:v (:echo inner)}})))]\n\
+                           [(:echo @fa) (:echo @fb)])\n\
+                     rows (mapv (fn [x] (echo/e {{:v x}})) [10 20])\n\
+                     _ (wf/delay 50)\n\
+                     after (echo/f {{:v 1}})]\n\
+                 [(:echo first-step) par (count rows) (:echo after)]))\n"
+        );
+
+        let pure_prefix = if insert_pure_before {
+            "pure-a (+ 1 2)\n        pure-b (if (> pure-a 0) {:ok true} {:ok false})\n        "
+        } else {
+            ""
+        };
+        let untaken_branch = if add_untaken_branch_step {
+            "_ (if false (echo/a {:v 999} {:id \"never-runs\"}) nil)\n        "
+        } else {
+            ""
+        };
+        let first_input = if edit_finished_inputs {
+            format!("{{:v {} :extra \"v2\"}}", val_a + 100)
+        } else {
+            format!("{{:v {val_a}}}")
+        };
+        let fb_tail = if wrap_future_tail {
+            "(let [p (+ 1 2)] (if (> p 0) (echo/d {:v (:echo inner)}) nil))"
+        } else {
+            "(echo/d {:v (:echo inner)})"
+        };
+        let fa_branch = format!("fa (future (echo/b {{:v {val_b}}}))");
+        let fb_branch = format!(
+            "fb (future (let [inner (echo/c {{:v 3}})]\n                         {fb_tail}))"
+        );
+        let par_branches = if reorder_futures {
+            format!("{fb_branch}\n                  {fa_branch}")
+        } else {
+            format!("{fa_branch}\n                  {fb_branch}")
+        };
+        let post_wait = if add_post_wait_step {
+            "after (echo/f {:v 2})\n        extra (echo/f {:v 3} {:id \"extra-post\"})"
+        } else {
+            "after (echo/f {:v 2})"
+        };
+        let post_out = if add_post_wait_step {
+            "[(:echo after) (:echo extra)]"
+        } else {
+            "(:echo after)"
+        };
+
+        let v2_src = format!(
+            "(ns upgrade.in-flight\n\
+               (:require [runtara.core :as wf] [echo :as echo]))\n\
+             (defn run [data]\n\
+               (let [{pure_prefix}first-step (echo/a {first_input})\n\
+                     {untaken_branch}par (let [{par_branches}]\n\
+                           [(:echo @fa) (:echo @fb)])\n\
+                     rows (mapv (fn [x] (echo/e {{:v x}})) [10 20])\n\
+                     _ (wf/delay 50)\n\
+                     {post_wait}]\n\
+                 [(:echo first-step) par (count rows) {post_out}]))\n"
+        );
+
+        let v1_decls = declarations(&["echo/a", "echo/b", "echo/c", "echo/d", "echo/e", "echo/f"], &[]);
+        let v2_req: &[(&str, &str)] = if add_required_input_in_v2 {
+            // `v2` newly requires `:region` on `echo/a`, which v1 never passed!
+            // Replay of the recorded `first-step` must succeed without triggering required-input error.
+            &[("echo/a", "region")]
+        } else {
+            &[]
+        };
+        let v2_decls = declarations(
+            &["echo/a", "echo/b", "echo/c", "echo/d", "echo/e", "echo/f"],
+            v2_req,
+        );
+
+        let rt = durable_rt();
+        let v1 = compile_with_runtime(&v1_src, &v1_decls, &NoForms, rt, &[])
+            .unwrap_or_else(|e| panic!("v1 compile failed: {e}\n{v1_src}"));
+        let v2 = compile_with_runtime(&v2_src, &v2_decls, &NoForms, rt, &[])
+            .unwrap_or_else(|e| panic!("v2 compile failed: {e}\n{v2_src}"));
+
+        // 1. `NodeIdMap::step_ids` must agree exactly with `Description.steps` for both v1 and v2.
+        for (label, src, compiled) in [("v1", &v1_src, &v1), ("v2", &v2_src, &v2)] {
+            let wf = parse_workflow(src).expect("workflow parses");
+            let mut node_steps: Vec<String> = step_ids(&wf).into_values().map(|s| s.id).collect();
+            let mut desc_steps: Vec<String> = compiled
+                .description
+                .steps
+                .iter()
+                .map(|s| s.step_id.clone())
+                .collect();
+            node_steps.sort();
+            desc_steps.sort();
+            prop_assert_eq!(
+                node_steps,
+                desc_steps,
+                "{}: NodeIdMap::step_ids diverged from Description.steps\n{}",
+                label,
+                src
+            );
+        }
+
+        // 2. Every preserved pre-wait step keeps the same parent step ID and per-group site ordinal 0.
+        let parent_name = |c: &Compiled, id: &str| -> Option<String> {
+            let g = c.description.steps.iter().find(|s| s.step_id == id)?;
+            g.parent.map(|pid| c.description.steps[pid as usize].step_id.clone())
+        };
+        for preserved in ["first-step", "fa", "fb", "inner", "d", "rows", "e", "delay"] {
+            prop_assert_eq!(
+                parent_name(&v1, preserved),
+                parent_name(&v2, preserved),
+                "parent changed for preserved step `{}`",
+                preserved
+            );
+        }
+        for site in &v2.description.sites {
+            prop_assert_eq!(site.ordinal, 0, "unexpected site ordinal shift in v2");
+        }
+
+        // 3. Run v1 until it parks on `wf/delay`.
+        let mut host = Host::default();
+        host.script("runtara.core/delay", Answer::NotYet(json!({"timer": 50})));
+        let (ended1, mut host) = run_over(&v1, host);
+        prop_assert_eq!(ended1, Ended::Suspended(json!([{"timer": 50}])));
+        for key in host.store.keys() {
+            let text = std::str::from_utf8(key).expect("utf8 key");
+            prop_assert!(
+                runtara_durable_keys::parse(text).is_ok(),
+                "invalid durability key `{}`",
+                text
+            );
+        }
+        let pre_wait_calls = host.calls.len();
+
+        // 4. Wake and run v2 over v1's store: ZERO pre-wait effects may re-run!
+        host.script("runtara.core/delay", Answer::Value(json!(null)));
+        let (ended2, host) = run_over(&v2, host);
+        let expected_after = if add_post_wait_step {
+            json!([{"v": 2}, {"v": 3}])
+        } else {
+            json!({"v": 2})
+        };
+        prop_assert_eq!(
+            ended2,
+            Ended::Value(json!([
+                {"v": val_a},
+                [{"v": val_b}, {"v": {"v": 3}}],
+                2,
+                expected_after
+            ])),
+            "v2 did not preserve pre-wait values\n--- v1\n{}--- v2\n{}",
+            v1_src,
+            v2_src
+        );
+        let new_effects: Vec<&str> = host.calls[pre_wait_calls..]
+            .iter()
+            .map(|c| c.effect.as_str())
+            .collect();
+        let expected_new: Vec<&str> = if add_post_wait_step {
+            vec!["runtara.core/delay", "echo/f", "echo/f"]
+        } else {
+            vec!["runtara.core/delay", "echo/f"]
+        };
+        prop_assert_eq!(
+            new_effects,
+            expected_new,
+            "v2 re-ran a pre-wait effect or missed a post-wait effect"
+        );
+
+        // 5. Final replay of v2 makes zero calls and zero puts.
+        let calls_before_replay = host.calls.len();
+        let puts_before_replay = host.puts;
+        let (replayed, host) = run_over(&v2, host);
+        prop_assert_eq!(replayed, Ended::Value(json!([
+            {"v": val_a},
+            [{"v": val_b}, {"v": {"v": 3}}],
+            2,
+            expected_after
+        ])));
+        prop_assert_eq!(host.calls.len(), calls_before_replay);
+        prop_assert_eq!(host.puts, puts_before_replay);
+    }
 }

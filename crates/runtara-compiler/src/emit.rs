@@ -1379,15 +1379,16 @@ impl<'a, 'd> Emit<'a, 'd> {
 
     fn waves_ahead(&mut self, bodies: impl FnOnce(&mut Self, u32)) {
         let (wait, take) = self.module.waits(self.program);
-        let [outside, scopes, started, ticket] = std::array::from_fn(|_| self.local());
+        let [outside, scopes, started, ticket, probing] = std::array::from_fn(|_| self.local());
         let out = self.module.out as i32;
         self.rt("rt_scope_depth");
-        self.op(I::LocalSet(outside));
-        // `br 1` ends the waves and `br 0` begins the next.
+        self.ops([I::LocalSet(outside), I::I32Const(1), I::LocalSet(probing)]);
+        // `br 1` ends the waves and `br 0` begins the next pass (probe -> start -> wait -> probe).
         self.ops([I::Block(BlockType::Empty), I::Loop(BlockType::Empty)]);
         self.rt("rt_scope_enter");
         self.rt("rt_scope_depth");
         self.op(I::LocalSet(scopes));
+        self.op(I::LocalGet(probing));
         self.rt("rt_ahead_begin");
         bodies(self, scopes);
         self.rt("rt_ahead_end");
@@ -1396,6 +1397,15 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.op(I::LocalGet(outside));
         self.rt("rt_scope_unwind");
         self.ops([I::LocalGet(started), I::I32Eqz, I::BrIf(1)]);
+        // Probe pass found pending calls with no aborts: switch to start pass and run again.
+        self.ops([
+            I::LocalGet(probing),
+            I::If(BlockType::Empty),
+            I::I32Const(0),
+            I::LocalSet(probing),
+            I::Br(1),
+            I::End,
+        ]);
         self.rt("rt_tickets_ptr");
         self.ops([I::LocalGet(started), I::Call(wait)]);
         self.ops([I::Block(BlockType::Empty), I::Loop(BlockType::Empty)]);
@@ -1418,8 +1428,17 @@ impl<'a, 'd> Emit<'a, 'd> {
             load(4),
         ]);
         self.rt("rt_ticket_settle");
-        self.ops([I::Br(0), I::End, I::End, I::Br(0), I::End, I::End]);
-        self.free(&[outside, scopes, started, ticket]);
+        self.ops([
+            I::Br(0),
+            I::End,
+            I::End,
+            I::I32Const(1),
+            I::LocalSet(probing),
+            I::Br(0),
+            I::End,
+            I::End,
+        ]);
+        self.free(&[outside, scopes, started, ticket, probing]);
     }
 
     /// After the bodies of a parallel form: when any is waiting, the program suspends.

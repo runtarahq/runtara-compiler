@@ -1114,6 +1114,7 @@ dependencies = [
 name = "runtara-plug-durable"
 version = "0.0.0"
 dependencies = [
+ "proptest",
  "runtara-durable-keys",
  "runtara-lisp-rt",
 ]

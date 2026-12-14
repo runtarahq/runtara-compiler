@@ -39,51 +39,38 @@ pub(crate) fn analyze(root: &GExpr) -> HashMap<*const GExpr, StepLiveness> {
     out
 }
 
-fn pattern_bound_names<'a>(pattern: &'a GPattern, out: &mut Vec<&'a str>) {
-    match pattern {
-        GPattern::Wildcard => {}
-        GPattern::Ident { name } => {
-            if name != "_" {
-                out.push(name);
-            }
-        }
-        GPattern::Keys { keys, .. } => {
-            for k in keys {
-                if k != "_" {
-                    out.push(k);
-                }
-            }
-        }
-        GPattern::Vector { items, rest } => {
-            for item in items {
-                pattern_bound_names(item, out);
-            }
-            if let Some(r) = rest {
-                pattern_bound_names(r, out);
-            }
-        }
-    }
-}
-
-fn walk_pattern_defaults(
+/// Walk `pattern` right-to-left (matching left-to-right binding of `GPattern::Vector` and
+/// pre-binding default scope of `GPattern::Keys`), removing bound names from `live` and
+/// adding any free locals referenced by pattern defaults.
+fn walk_pattern_reverse(
     pattern: &GPattern,
     caught: bool,
     out: &mut HashMap<*const GExpr, StepLiveness>,
     live: &mut HashSet<String>,
 ) {
     match pattern {
-        GPattern::Wildcard | GPattern::Ident { .. } => {}
-        GPattern::Keys { defaults, .. } => {
+        GPattern::Wildcard => {}
+        GPattern::Ident { name } => {
+            if name != "_" {
+                live.remove(name);
+            }
+        }
+        GPattern::Keys { keys, defaults } => {
+            for k in keys {
+                if k != "_" {
+                    live.remove(k);
+                }
+            }
             for default in defaults.values() {
                 live.extend(walk(default, true, caught, out));
             }
         }
         GPattern::Vector { items, rest } => {
-            for item in items {
-                walk_pattern_defaults(item, caught, out, live);
-            }
             if let Some(r) = rest {
-                walk_pattern_defaults(r, caught, out, live);
+                walk_pattern_reverse(r, caught, out, live);
+            }
+            for item in items.iter().rev() {
+                walk_pattern_reverse(item, caught, out, live);
             }
         }
     }
@@ -155,8 +142,6 @@ fn walk(
         GExpr::Let { bindings, body } => {
             let mut live = walk(body, used, caught, out);
             for binding in bindings.iter().rev() {
-                let mut names = Vec::new();
-                pattern_bound_names(&binding.pattern, &mut names);
                 // Destructuring patterns unpack the value eagerly, so only Wildcard and
                 // unreferenced Ident bindings leave the RHS value completely unread.
                 let rhs_used = match &binding.pattern {
@@ -164,10 +149,7 @@ fn walk(
                     GPattern::Ident { name } => name != "_" && live.contains(name),
                     GPattern::Keys { .. } | GPattern::Vector { .. } => true,
                 };
-                for name in names {
-                    live.remove(name);
-                }
-                walk_pattern_defaults(&binding.pattern, caught, out, &mut live);
+                walk_pattern_reverse(&binding.pattern, caught, out, &mut live);
                 live.extend(walk(&binding.value, rhs_used, caught, out));
             }
             live
@@ -175,12 +157,7 @@ fn walk(
         GExpr::Iterate { bindings, body } => {
             let mut live = walk(body, used, caught, out);
             for binding in bindings.iter().rev() {
-                let mut names = Vec::new();
-                pattern_bound_names(&binding.pattern, &mut names);
-                for name in names {
-                    live.remove(name);
-                }
-                walk_pattern_defaults(&binding.pattern, caught, out, &mut live);
+                walk_pattern_reverse(&binding.pattern, caught, out, &mut live);
                 live.extend(walk(&binding.value, true, caught, out));
             }
             live
