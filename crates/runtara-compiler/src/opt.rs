@@ -527,19 +527,9 @@ fn prune_let(bindings: Vec<GBinding>, body: GExpr) -> GExpr {
             GPattern::Vector { items, rest } => {
                 // Keep `GPattern::Vector` itself so `rt_positional` validation still runs,
                 // while turning unused bound items/rest into wildcards (skipping `rt_item`/`rt_tail`).
-                let mut all_bound = HashSet::new();
-                collect_pattern_bound_names(
-                    &GPattern::Vector {
-                        items: items.clone(),
-                        rest: rest.clone(),
-                    },
-                    &mut all_bound,
-                );
-                let pruned = prune_vector_pattern(GPattern::Vector { items, rest }, &used);
-                for name in all_bound {
-                    used.remove(&name);
-                }
-                collect_pattern_default_free_locals(&pruned, &HashSet::new(), &mut used);
+                // Vector patterns bind left-to-right, so prune right-to-left so a later element's
+                // `:or` default keeps earlier elements live.
+                let pruned = prune_vector_pattern(GPattern::Vector { items, rest }, &mut used);
                 collect_free_locals(&value, &HashSet::new(), &mut used);
                 kept_rev.push(GBinding {
                     pattern: pruned,
@@ -560,11 +550,11 @@ fn prune_let(bindings: Vec<GBinding>, body: GExpr) -> GExpr {
     }
 }
 
-fn prune_vector_pattern(pattern: GPattern, used: &HashSet<String>) -> GPattern {
+fn prune_vector_pattern(pattern: GPattern, used: &mut HashSet<String>) -> GPattern {
     match pattern {
         GPattern::Wildcard => GPattern::Wildcard,
         GPattern::Ident { name } => {
-            if used.contains(&name) {
+            if used.remove(&name) {
                 GPattern::Ident { name }
             } else {
                 GPattern::Wildcard
@@ -573,18 +563,24 @@ fn prune_vector_pattern(pattern: GPattern, used: &HashSet<String>) -> GPattern {
         GPattern::Keys { keys, defaults } => {
             let mut kept_keys = Vec::with_capacity(keys.len());
             let mut kept_defaults = BTreeMap::new();
-            for key in keys {
-                let is_used = used.contains(&key);
-                match defaults.get(&key) {
+            for key in &keys {
+                let is_used = used.contains(key);
+                match defaults.get(key) {
                     Some(d) => {
                         if is_used || !is_total_pure(d) {
                             kept_defaults.insert(key.clone(), d.clone());
-                            kept_keys.push(key);
+                            kept_keys.push(key.clone());
                         }
                     }
-                    None if is_used => kept_keys.push(key),
+                    None if is_used => kept_keys.push(key.clone()),
                     None => {}
                 }
+            }
+            for key in &keys {
+                used.remove(key);
+            }
+            for d in kept_defaults.values() {
+                collect_free_locals(d, &HashSet::new(), used);
             }
             if kept_keys.is_empty() {
                 GPattern::Wildcard
@@ -595,56 +591,52 @@ fn prune_vector_pattern(pattern: GPattern, used: &HashSet<String>) -> GPattern {
                 }
             }
         }
-        GPattern::Vector { items, rest } => GPattern::Vector {
-            items: items
-                .into_iter()
-                .map(|item| prune_vector_pattern(item, used))
-                .collect(),
-            rest: rest.map(|r| Box::new(prune_vector_pattern(*r, used))),
-        },
-    }
-}
-
-fn collect_pattern_bound_names(pattern: &GPattern, out: &mut HashSet<String>) {
-    match pattern {
-        GPattern::Wildcard => {}
-        GPattern::Ident { name } => {
-            out.insert(name.clone());
-        }
-        GPattern::Keys { keys, .. } => {
-            for key in keys {
-                out.insert(key.clone());
-            }
-        }
         GPattern::Vector { items, rest } => {
-            for item in items {
-                collect_pattern_bound_names(item, out);
+            let rest = rest.map(|r| Box::new(prune_vector_pattern(*r, used)));
+            let mut pruned_rev = Vec::with_capacity(items.len());
+            for item in items.into_iter().rev() {
+                pruned_rev.push(prune_vector_pattern(item, used));
             }
-            if let Some(rest) = rest {
-                collect_pattern_bound_names(rest, out);
+            pruned_rev.reverse();
+            GPattern::Vector {
+                items: pruned_rev,
+                rest,
             }
         }
     }
 }
 
-fn collect_pattern_default_free_locals(
+/// Collect free locals from `pattern`'s defaults and bind `pattern`'s names into `shadowed`,
+/// matching left-to-right binding order of `GPattern::Vector` and pre-binding default scope of
+/// `GPattern::Keys`.
+fn collect_pattern_free_locals_and_bind(
     pattern: &GPattern,
-    shadowed: &HashSet<String>,
+    shadowed: &mut HashSet<String>,
     out: &mut HashSet<String>,
 ) {
     match pattern {
-        GPattern::Wildcard | GPattern::Ident { .. } => {}
-        GPattern::Keys { defaults, .. } => {
+        GPattern::Wildcard => {}
+        GPattern::Ident { name } => {
+            if name != "_" {
+                shadowed.insert(name.clone());
+            }
+        }
+        GPattern::Keys { keys, defaults } => {
             for d in defaults.values() {
                 collect_free_locals(d, shadowed, out);
+            }
+            for key in keys {
+                if key != "_" {
+                    shadowed.insert(key.clone());
+                }
             }
         }
         GPattern::Vector { items, rest } => {
             for item in items {
-                collect_pattern_default_free_locals(item, shadowed, out);
+                collect_pattern_free_locals_and_bind(item, shadowed, out);
             }
             if let Some(rest) = rest {
-                collect_pattern_default_free_locals(rest, shadowed, out);
+                collect_pattern_free_locals_and_bind(rest, shadowed, out);
             }
         }
     }
@@ -705,8 +697,7 @@ fn collect_free_locals(expr: &GExpr, shadowed: &HashSet<String>, out: &mut HashS
             let mut inner = shadowed.clone();
             for binding in bindings {
                 collect_free_locals(&binding.value, &inner, out);
-                collect_pattern_default_free_locals(&binding.pattern, &inner, out);
-                collect_pattern_bound_names(&binding.pattern, &mut inner);
+                collect_pattern_free_locals_and_bind(&binding.pattern, &mut inner, out);
             }
             collect_free_locals(body, &inner, out);
         }
@@ -903,6 +894,63 @@ mod tests {
             GPattern::Keys {
                 keys: vec!["a".to_string()],
                 defaults: BTreeMap::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_earlier_vector_element_referenced_by_later_default() {
+        // `(let [a 99 [a {:keys [b] :or {b a}}] [10 {}]] b)` -> outer `a` is dead, inner `a` is
+        // live solely because `b`'s default reads it.
+        let expr = GExpr::Let {
+            bindings: vec![
+                GBinding {
+                    pattern: GPattern::Ident {
+                        name: "a".to_string(),
+                    },
+                    value: lit_i64(99),
+                },
+                GBinding {
+                    pattern: GPattern::Vector {
+                        items: vec![
+                            GPattern::Ident {
+                                name: "a".to_string(),
+                            },
+                            GPattern::Keys {
+                                keys: vec!["b".to_string()],
+                                defaults: BTreeMap::from([(
+                                    "b".to_string(),
+                                    GExpr::Local {
+                                        name: "a".to_string(),
+                                    },
+                                )]),
+                            },
+                        ],
+                        rest: None,
+                    },
+                    value: GExpr::Vector {
+                        items: vec![lit_i64(10), GExpr::Entries { entries: vec![] }],
+                    },
+                },
+            ],
+            body: Box::new(GExpr::Local {
+                name: "b".to_string(),
+            }),
+        };
+        let optimized = optimize(&expr);
+        let GExpr::Let { bindings, .. } = optimized else {
+            panic!("expected let");
+        };
+        // Outer `a = 99` is dropped because inner vector element `a` shadows it.
+        assert_eq!(bindings.len(), 1);
+        let GPattern::Vector { items, .. } = &bindings[0].pattern else {
+            panic!("expected vector pattern");
+        };
+        // Inner `a` MUST stay bound so `b`'s default can read it.
+        assert_eq!(
+            items[0],
+            GPattern::Ident {
+                name: "a".to_string()
             }
         );
     }

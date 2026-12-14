@@ -377,8 +377,35 @@ pub fn compile_kernel_carrying_with_runtime(
     keep: &[&str],
     carried: Option<&str>,
 ) -> Result<Compiled, CompileError> {
+    compile_kernel_impl(body, source, effects, rt, keep, carried, true)
+}
+
+/// Compile a general kernel without running IR optimizations; for differential testing of `opt`.
+#[doc(hidden)]
+pub fn compile_kernel_unoptimized_with_runtime(
+    body: &GExpr,
+    source: &str,
+    effects: &EffectDeclarations,
+    rt: &Runtime<'_>,
+) -> Result<Compiled, CompileError> {
+    compile_kernel_impl(body, source, effects, rt, &[], None, false)
+}
+
+fn compile_kernel_impl(
+    body: &GExpr,
+    source: &str,
+    effects: &EffectDeclarations,
+    rt: &Runtime<'_>,
+    keep: &[&str],
+    carried: Option<&str>,
+    optimize: bool,
+) -> Result<Compiled, CompileError> {
     check_tree(body)?;
-    let optimized = crate::opt::optimize(body);
+    let optimized = if optimize {
+        crate::opt::optimize(body)
+    } else {
+        body.clone()
+    };
     let has_plug = rt.exports_function("rt_plug_install");
 
     let mut program = Program::new(rt);
@@ -571,7 +598,10 @@ fn check_tree(body: &GExpr) -> Result<(), CompileError> {
         GExpr::Iterate { .. } => {
             let mut effectful = false;
             e.walk(&mut |inner| {
-                effectful |= matches!(inner, GExpr::Effect(_) | GExpr::Group { step: Some(_), .. })
+                effectful |= matches!(
+                    inner,
+                    GExpr::Effect(_) | GExpr::Deadline { .. } | GExpr::Group { step: Some(_), .. }
+                )
             });
             if effectful {
                 problem.get_or_insert("an effect or a step inside a pure loop");

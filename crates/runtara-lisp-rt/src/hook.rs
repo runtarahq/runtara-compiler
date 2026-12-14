@@ -68,7 +68,7 @@ pub enum After {
     Abort(Vec<u8>),
 }
 
-/// What a group gave: a language value in the runtime's exact encoding, or an error.
+/// What a group gave: a language value or error in the runtime's exact encoding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupOutcome {
     Value(Vec<u8>),

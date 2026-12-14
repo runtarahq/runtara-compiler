@@ -66,6 +66,7 @@ pub enum RecordError {
     UnknownKind(u8),
     Truncated,
     InvalidMetaUtf8,
+    UnexpectedSkippedPayload,
 }
 
 impl fmt::Display for RecordError {
@@ -81,6 +82,9 @@ impl fmt::Display for RecordError {
             Self::UnknownKind(k) => write!(f, "unknown durable record kind byte 0x{k:02x}"),
             Self::Truncated => write!(f, "durable record header is truncated"),
             Self::InvalidMetaUtf8 => write!(f, "durable record provenance metadata is not UTF-8"),
+            Self::UnexpectedSkippedPayload => {
+                write!(f, "durable skipped record carries an unexpected payload")
+            }
         }
     }
 }
@@ -151,6 +155,9 @@ pub fn decode_record(bytes: &[u8]) -> Result<RecordView<'_>, RecordError> {
     }
     let meta = std::str::from_utf8(&body[..meta_len]).map_err(|_| RecordError::InvalidMetaUtf8)?;
     let payload = &body[meta_len..];
+    if kind == RecordKind::Skipped && !payload.is_empty() {
+        return Err(RecordError::UnexpectedSkippedPayload);
+    }
     Ok(RecordView {
         version,
         kind,
@@ -538,6 +545,16 @@ mod tests {
         assert_eq!(view.kind, RecordKind::Skipped);
         assert_eq!(view.meta, meta);
         assert!(view.payload.is_empty());
+
+        // A skipped record carrying trailing bytes is rejected fail-closed.
+        let mut bad_skipped = bytes.clone();
+        bad_skipped.push(b'!');
+        assert_eq!(
+            decode_record(&bad_skipped),
+            Err(RecordError::UnexpectedSkippedPayload)
+        );
+        plug.store().put(b"save", &bad_skipped);
+        assert!(matches!(plug.group_enter(group), GroupEnter::Abort(_)));
 
         plug.store().put(b"save", &bytes);
         assert_eq!(plug.group_enter(group), GroupEnter::Skipped);

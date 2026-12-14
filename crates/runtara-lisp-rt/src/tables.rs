@@ -163,12 +163,15 @@ impl Tables {
             }
             tables.sites.push(Site {
                 effect: text(site, "effect")?,
-                group: site.get("group").and_then(Value::as_u64).map(|g| g as u32),
-                ordinal: site
-                    .get("ordinal")
-                    .and_then(Value::as_u64)
-                    .map_or(index as u32, |o| o as u32),
-                path: entries(site),
+                group: opt_u32(site, "group")?,
+                ordinal: match site.get("ordinal") {
+                    None | Some(Value::Null) => index as u32,
+                    Some(v) => v
+                        .as_u64()
+                        .and_then(|o| u32::try_from(o).ok())
+                        .ok_or_else(|| format!("invalid tables: bad `ordinal` `{v}`"))?,
+                },
+                path: entries(site)?,
                 required,
             });
         }
@@ -184,12 +187,9 @@ impl Tables {
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                path: entries(group),
+                path: entries(group)?,
                 // And tables written before a group had this say of no group around it.
-                parent: group
-                    .get("parent")
-                    .and_then(Value::as_u64)
-                    .map(|g| g as u32),
+                parent: opt_u32(group, "parent")?,
                 named: group.get("named").and_then(Value::as_bool).unwrap_or(false),
                 continuation_of: group
                     .get("continuationOf")
@@ -223,16 +223,34 @@ fn entries_json(path: &[Entry]) -> Vec<Value> {
         .collect()
 }
 
+fn opt_u32(value: &Value, key: &str) -> Result<Option<u32>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("invalid tables: bad `{key}` `{v}`")),
+    }
+}
+
 /// The path entries of a group or a site in JSON: none, in tables written before it had them.
-fn entries(value: &Value) -> Vec<Entry> {
-    value
-        .get("path")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|entry| match entry.as_u64() {
-            Some(group) => Entry::Pass(group as u32),
-            None => Entry::Branch,
+fn entries(value: &Value) -> Result<Vec<Entry>, String> {
+    let Some(raw) = value.get("path") else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| "invalid tables: `path` must be an array".to_string())?;
+    arr.iter()
+        .map(|entry| {
+            if entry.is_null() {
+                Ok(Entry::Branch)
+            } else if let Some(group) = entry.as_u64().and_then(|g| u32::try_from(g).ok()) {
+                Ok(Entry::Pass(group))
+            } else {
+                Err(format!("invalid tables: bad path entry `{entry}`"))
+            }
         })
         .collect()
 }

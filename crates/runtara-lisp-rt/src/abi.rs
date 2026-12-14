@@ -59,6 +59,9 @@ enum Ticketed {
     Outcome(Outcome),
     /// The plug skipped the effect (`Before::Skipped`).
     Skipped,
+    /// Probing checked `before_effect` and required inputs and saw `Before::Run`; ready to
+    /// start in the non-probing pass of this wave, or run directly if ordered.
+    Pending,
     /// The plug said to call the import, and the call was not started: the effect has no
     /// way to start, so it is called when its turn comes.
     Deferred,
@@ -66,6 +69,17 @@ enum Ticketed {
     Started(u32),
     /// The started call was answered.
     Settled(Answer),
+}
+
+/// One active wave pass of a parallel form.
+#[derive(Default)]
+struct AheadFrame {
+    /// Whether this frame is probing branches before starting any imports.
+    probing: bool,
+    /// Set while probing when any branch reaches an unrecorded effect ready to start.
+    pending: bool,
+    /// Tickets started during a non-probing wave pass.
+    tickets: Vec<u32>,
 }
 
 /// What an effect's import answered.
@@ -102,9 +116,9 @@ struct Runtime {
     buffers: Vec<(usize, usize, u32)>,
     /// The ticket table: what a run ahead learned of each effect site, by site and path.
     tickets: HashMap<(u32, Vec<u32>), Ticketed>,
-    /// For each parallel form running its bodies ahead, innermost last: the tickets started in
-    /// its current wave, so an inner parallel form waits only for its own tickets.
-    ahead: Vec<Vec<u32>>,
+    /// For each parallel form running its bodies ahead, innermost last: the active wave frame,
+    /// so an inner parallel form waits only for its own tickets and respects enclosing probes.
+    ahead: Vec<AheadFrame>,
     /// What "group enter" answered for a group entered ahead of its turn, by group and path,
     /// so that the plug is asked once.
     entered: HashMap<(u32, Vec<u32>), GroupEnter>,
@@ -118,6 +132,11 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// Whether any active wave pass is probing branches before starting imports.
+    fn is_probing(&self) -> bool {
+        self.ahead.iter().any(|frame| frame.probing)
+    }
+
     /// Give back the memory owned by scopes deeper than `depth`.
     fn free_buffers(&mut self, depth: usize) {
         self.buffers.retain(|(owner, address, len)| {
@@ -769,6 +788,16 @@ fn with_step_id(error: RValue, site: u32) -> RValue {
     RValue::Map(map)
 }
 
+/// Uncatchable abort payload for a durable record whose payload fails to decode.
+fn record_format_abort(message: &str) -> Vec<u8> {
+    serde_json::json!({
+        "code": "RECORD_FORMAT_INCOMPATIBLE",
+        "message": message,
+    })
+    .to_string()
+    .into_bytes()
+}
+
 /// An error value as the bytes a plug or the embedder is given: its JSON.
 fn bytes_of_error(error: &RValue) -> Vec<u8> {
     match value::encode_to_string(error) {
@@ -826,6 +855,7 @@ export! {
                 return None;
             }
             let ahead = !runtime.ahead.is_empty();
+            let probing = runtime.is_probing();
             let known = if !runtime.tickets.is_empty() {
                 let key = (site, path_slice.to_vec());
                 if ahead {
@@ -834,6 +864,16 @@ export! {
                         Ticketed::Skipped => (Some(Answer::Skipped), 0),
                         Ticketed::Settled(Answer::Outcome(outcome)) => {
                             (Some(Answer::Outcome(outcome.clone())), 0)
+                        }
+                        Ticketed::Pending => {
+                            if probing {
+                                if let Some(frame) = runtime.ahead.last_mut() {
+                                    frame.pending = true;
+                                }
+                                (None, 0)
+                            } else {
+                                (None, 2)
+                            }
                         }
                         // Not answered yet, or only after a suspension: the body stops here.
                         Ticketed::Deferred | Ticketed::Started(_) | Ticketed::Settled(_) => {
@@ -846,7 +886,7 @@ export! {
                         Ticketed::Skipped => (Some(Answer::Skipped), 0),
                         Ticketed::Settled(answer) => (Some(answer), 0),
                         // The call was not made: it is made now, in its turn.
-                        Ticketed::Deferred | Ticketed::Started(_) => (None, 1),
+                        Ticketed::Pending | Ticketed::Deferred | Ticketed::Started(_) => (None, 1),
                     })
                 }
             } else {
@@ -859,7 +899,7 @@ export! {
                     arguments: Vec::new(),
                     answer,
                 });
-                return Some((ahead, true, None));
+                return Some((ahead, probing, true, None));
             }
             let encoded = (|| -> Result<Vec<u8>, RValue> {
                 let refused = |reason: String| refusal_error(&reason);
@@ -889,9 +929,9 @@ export! {
                             arguments,
                             answer,
                         });
-                        Some((ahead, true, Some((Vec::new(), run))))
+                        Some((ahead, probing, true, Some((Vec::new(), run))))
                     } else {
-                        Some((ahead, false, Some((arguments, 0))))
+                        Some((ahead, probing, false, Some((arguments, 0))))
                     }
                 }
                 Err(error) => {
@@ -901,7 +941,7 @@ export! {
                 }
             }
         });
-        let Some((ahead, done, encoded)) = state else {
+        let Some((ahead, probing, done, encoded)) = state else {
             return 0;
         };
         if done {
@@ -950,10 +990,38 @@ export! {
                     });
                     return 0;
                 }
-                // Ahead of its turn a call is started, not made: 2.
-                (None, if ahead { 2 } else { 1 })
+                if probing {
+                    // During a probe pass, defer starting the import until all sibling
+                    // branches in the wave have been checked without aborting.
+                    let key = (site, path.clone());
+                    with(|runtime| {
+                        runtime.tickets.insert(key, Ticketed::Pending);
+                        if let Some(frame) = runtime.ahead.last_mut() {
+                            frame.pending = true;
+                        }
+                    });
+                    (None, 0)
+                } else {
+                    // Ahead of its turn a call is started, not made: 2.
+                    (None, if ahead { 2 } else { 1 })
+                }
             }
             Before::Use(outcome) => {
+                // Fail closed with an uncatchable abort if a recorded value payload is corrupt.
+                if let Outcome::Value(ref bytes) = outcome
+                    && let Err(reason) = serde_json::from_slice::<Value>(bytes)
+                        .map_err(|e| e.to_string())
+                        .and_then(|json| value::decode_owned(json).map(|_| ()).map_err(|e| e.0))
+                {
+                    let payload = record_format_abort(&format!(
+                        "a recorded effect's value does not read: {reason}"
+                    ));
+                    with(|runtime| {
+                        runtime.raised = Some(Raised::Aborted(payload));
+                        runtime.call = None;
+                    });
+                    return 0;
+                }
                 if ahead {
                     let key = (site, path.clone());
                     with(|runtime| {
@@ -1166,7 +1234,7 @@ export! {
             if let Some(call) = &runtime.call {
                 runtime.tickets.insert((call.site, call.path.clone()), Ticketed::Started(ticket));
                 if let Some(wave) = runtime.ahead.last_mut() {
-                    wave.push(ticket);
+                    wave.tickets.push(ticket);
                 }
             }
         });
@@ -1185,10 +1253,18 @@ export! {
 }
 
 export! {
-    /// A parallel form begins a wave: its bodies run ahead of their turn, each as far as the
-    /// first effect whose outcome is not known, which is started there.
-    fn rt_ahead_begin() {
-        with(|runtime| runtime.ahead.push(Vec::new()));
+    /// A parallel form begins a wave pass: with `probing != 0` (or inside an enclosing probe),
+    /// bodies run ahead to check hooks and records without starting imports; with `probing == 0`,
+    /// pending calls are started.
+    fn rt_ahead_begin(probing: i32) {
+        with(|runtime| {
+            let probing = probing != 0 || runtime.is_probing();
+            runtime.ahead.push(AheadFrame {
+                probing,
+                pending: false,
+                tickets: Vec::new(),
+            });
+        });
     }
 }
 
@@ -1208,18 +1284,32 @@ export! {
 }
 
 export! {
-    /// The wave ends. Gives how many calls it started and that are not answered: the
-    /// tickets to wait for, from [`rt_ticket_next`]. With 0 the form runs its bodies in
-    /// order.
+    /// The wave pass ends. For a probe pass, gives 1 when at least one call is ready to start
+    /// and no abort occurred (propagating to an enclosing probe instead if one is active), or 0
+    /// to end the waves. For a start pass, gives how many calls it started and that are not
+    /// answered: the tickets to wait for, from [`rt_ticket_next`].
     fn rt_ahead_end() -> u32 {
         with(|runtime| {
-            let wave = runtime.ahead.pop().unwrap_or_default();
+            let frame = runtime.ahead.pop().unwrap_or_default();
             if matches!(runtime.raised, Some(Raised::Aborted(_))) {
                 runtime.waited.clear();
                 runtime.taken = 0;
                 return 0;
             }
-            runtime.waited = wave
+            if frame.probing {
+                if frame.pending {
+                    if let Some(outer) = runtime.ahead.last_mut()
+                        && outer.probing
+                    {
+                        outer.pending = true;
+                        return 0;
+                    }
+                    return 1;
+                }
+                return 0;
+            }
+            runtime.waited = frame
+                .tickets
                 .into_iter()
                 .filter(|ticket| {
                     runtime
@@ -1481,13 +1571,54 @@ export! {
                 });
                 return 1;
             }
-            GroupEnter::Skip(GroupOutcome::Value(bytes)) => serde_json::from_slice::<Value>(&bytes)
-                .map_err(|e| e.to_string())
-                .and_then(|stored| value::decode_exact_owned(stored).map_err(|e| e.0))
-                .map_err(|reason| {
-                    refusal_error(&format!("a group's recorded value does not read: {reason}"))
-                }),
-            GroupEnter::Skip(GroupOutcome::Error(bytes)) => Err(error_of_bytes(&bytes)),
+            GroupEnter::Skip(GroupOutcome::Value(bytes)) => {
+                match serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|e| e.to_string())
+                    .and_then(|stored| value::decode_exact_owned(stored).map_err(|e| e.0))
+                {
+                    Ok(value) => Ok(value),
+                    Err(reason) => {
+                        let payload = record_format_abort(&format!(
+                            "a group's recorded value does not read: {reason}"
+                        ));
+                        with(|runtime| {
+                            if ahead {
+                                runtime.entered.insert(
+                                    (group, path_slice.to_vec()),
+                                    GroupEnter::Abort(payload.clone()),
+                                );
+                            }
+                            runtime.raised = Some(Raised::Aborted(payload));
+                            runtime.skipped = None;
+                        });
+                        return 1;
+                    }
+                }
+            }
+            GroupEnter::Skip(GroupOutcome::Error(bytes)) => {
+                match serde_json::from_slice::<Value>(&bytes)
+                    .map_err(|e| e.to_string())
+                    .and_then(|stored| value::decode_exact_owned(stored).map_err(|e| e.0))
+                {
+                    Ok(error) => Err(error),
+                    Err(reason) => {
+                        let payload = record_format_abort(&format!(
+                            "a group's recorded error does not read: {reason}"
+                        ));
+                        with(|runtime| {
+                            if ahead {
+                                runtime.entered.insert(
+                                    (group, path_slice.to_vec()),
+                                    GroupEnter::Abort(payload.clone()),
+                                );
+                            }
+                            runtime.raised = Some(Raised::Aborted(payload));
+                            runtime.skipped = None;
+                        });
+                        return 1;
+                    }
+                }
+            }
         };
         with(|runtime| runtime.skipped = Some(skipped));
         1
@@ -1540,7 +1671,9 @@ export! {
                 runtime.raised = Some(Raised::Error(refusal_error(&reason)));
             }
             match &runtime.raised {
-                Some(Raised::Error(error)) => Some(GroupOutcome::Error(bytes_of_error(error))),
+                Some(Raised::Error(error)) => Some(GroupOutcome::Error(
+                    value::encode_exact_to_string(error).into_bytes(),
+                )),
                 _ => None,
             }
         });
@@ -2769,6 +2902,19 @@ mod tests {
             assert_eq!(rt_group_enter(2, std::ptr::null(), 0), 1);
             assert_eq!(rt_group_skipped(), NO_HANDLE);
             assert_eq!(json(rt_catch()), r#"{"code":"GONE"}"#);
+
+            // A body that failed with a rich Lisp value: the error is kept in exact encoding.
+            let err_set = call(rt_set, &[rt_long(7), rt_long(8)]);
+            assert_eq!(rt_group_enter(4, std::ptr::null(), 0), 0);
+            assert_eq!(call(op::fail, &[err_set]), NO_HANDLE);
+            rt_group_exit(4, std::ptr::null(), 0, NO_HANDLE);
+            let first_err = rt_catch();
+            assert_eq!(call(op::set_pred, &[first_err]), TRUE);
+            assert_eq!(rt_group_enter(4, std::ptr::null(), 0), 1);
+            assert_eq!(rt_group_skipped(), NO_HANDLE);
+            let replayed_err = rt_catch();
+            assert_eq!(call(op::set_pred, &[replayed_err]), TRUE);
+            assert_eq!(call(op::eq, &[replayed_err, err_set]), TRUE);
 
             // A body that suspended has no outcome.
             assert_eq!(rt_group_enter(3, std::ptr::null(), 0), 0);
