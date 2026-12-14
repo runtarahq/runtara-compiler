@@ -95,7 +95,7 @@ fn the_description_names_steps_sites_and_imports() {
                 {"stepId": "order", "kind": "store/get-order", "effect": "store/get-order",
                  "name": null, "path": [], "parent": null, "named": true,
                  "continuationOf": null, "resultUsed": true, "caught": false},
-                {"stepId": "call-1", "kind": "Log", "effect": "runtara.core/log",
+                {"stepId": "log", "kind": "Log", "effect": "runtara.core/log",
                  "name": null, "path": [], "parent": null, "named": false,
                  "continuationOf": null, "resultUsed": false, "caught": false},
             ],
@@ -257,14 +257,14 @@ fn a_durable_run_keys_each_record_by_the_steps_around_it() {
             "rows",
             "rows~0.order",
             "rows~0.order_e0",
-            "rows~0.while-1",
-            "rows~0.while-1~0.call-2",
-            "rows~0.while-1~0.call-2_e0",
+            "rows~0.while",
+            "rows~0.while~0.log",
+            "rows~0.while~0.log_e0",
             "rows~1.order",
             "rows~1.order_e0",
-            "rows~1.while-1",
-            "rows~1.while-1~0.call-2",
-            "rows~1.while-1~0.call-2_e0",
+            "rows~1.while",
+            "rows~1.while~0.log",
+            "rows~1.while~0.log_e0",
         ]
     );
 }
@@ -334,7 +334,7 @@ fn a_recorded_run_replays_without_calling_an_effect() {
         .keys()
         .map(|k| String::from_utf8(k.clone()).unwrap())
         .collect();
-    assert_eq!(keys, ["call-1", "call-1_e0", "order", "order_e0"]);
+    assert_eq!(keys, ["log", "log_e0", "order", "order_e0"]);
 
     let gets = host.gets;
     let (again, host) = run_once(&compiled, host, json!({"id": "o1"}));

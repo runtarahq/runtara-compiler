@@ -26,8 +26,17 @@ pub struct NodeIdOptions {
 ///
 /// Every id is a step ID as `runtara_durable_keys` has it: lowercase letters, digits and
 /// `-`. A construct's name (its `:id`, or the name it is bound to) is normalized into one
-/// (`order_total` is `order-total`). A second construct that asks for an id already taken is
-/// numbered (`order-2`), and one with no name is numbered after its kind (`call-1`, `if-2`).
+/// (`order_total` is `order-total`).
+///
+/// A step with no name is named after what it does: a call after its effect
+/// (`store/get-order` is `get-order`), a loop `while`, a mapping form `split`. A step's id is
+/// never a number: a step's records are kept under its id, so an id that came from where the
+/// step is would pass one step's records to another when an edit moves the steps (delete
+/// the first of three calls, and the third would be given the second's records). A step that
+/// asks for an id another step has is a clash ([`NodeIdMap::clash`]): the map numbers it
+/// (`order-2`), so that a canvas can show a workflow being edited, and the compiler refuses
+/// it, asking for a name of its own. A construct that is no step has no records, and one with
+/// no name is numbered after its kind (`if-2`).
 ///
 /// The maps are keyed by address, so a map is valid only while the tree it was built from is
 /// neither moved nor changed.
@@ -42,10 +51,10 @@ pub struct NodeIdMap {
     steps: HashSet<String>,
     /// The ids made from a name: an `:id`, or the name a construct is bound to.
     named: HashSet<String>,
+    /// The steps given a number because another step has the id they ask for: by the id
+    /// given, the one asked for.
+    clashes: HashMap<String, String>,
     used_ids: HashSet<String>,
-    /// Synthetic counter for effect steps (`call-1`, `while-2`, `split-3`), kept apart from
-    /// non-step constructs so editing pure bindings or control flow never renumbers steps.
-    step_synthetic_counter: usize,
     /// Synthetic counter for non-step canvas constructs (`if-1`, `bind-2`, `try-3`, ...).
     non_step_synthetic_counter: usize,
     /// How many `fail`s have been named. They are counted apart, so naming them moves no
@@ -74,8 +83,8 @@ impl NodeIdMap {
             spans: HashMap::new(),
             steps: HashSet::new(),
             named: HashSet::new(),
+            clashes: HashMap::new(),
             used_ids: HashSet::from(["start".to_string(), "finish".to_string()]),
-            step_synthetic_counter: 0,
             non_step_synthetic_counter: 0,
             fail_counter: 0,
             options,
@@ -127,19 +136,35 @@ impl NodeIdMap {
         self.named.contains(id)
     }
 
-    /// An id not yet taken: made from `preferred` where it gives one, else `prefix` and a
-    /// number from the step counter.
-    pub fn alloc_id(&mut self, preferred: Option<&str>, prefix: &str) -> String {
-        self.alloc_id_with(preferred, prefix, true)
+    /// The id the step with id `id` asks for, where another step has it: the step was given
+    /// a number in its place, which the compiler does not accept.
+    pub fn clash(&self, id: &str) -> Option<&str> {
+        self.clashes.get(id).map(String::as_str)
+    }
+
+    /// The id of a step: its `:id` or the name it is bound to, else [`unnamed_step_id`]. One
+    /// another step has is numbered, and noted as a clash.
+    fn alloc_step_id(&mut self, preferred: Option<&str>, step: &Expr) -> String {
+        let named = preferred.filter(|n| *n != "_").and_then(normalize_step_id);
+        let wanted = named.clone().unwrap_or_else(|| unnamed_step_id(step));
+        let mut id = wanted.clone();
+        let mut n = 2usize;
+        while !self.used_ids.insert(id.clone()) {
+            id = numbered_step_id(&wanted, n);
+            n += 1;
+        }
+        if id != wanted {
+            self.clashes.insert(id.clone(), wanted);
+        }
+        if named.is_some() {
+            self.named.insert(id.clone());
+        }
+        id
     }
 
     /// An id for a non-step construct, using the non-step synthetic counter while avoiding all
     /// already-assigned IDs (including all step IDs from Pass 1).
     fn alloc_non_step_id(&mut self, preferred: Option<&str>, prefix: &str) -> String {
-        self.alloc_id_with(preferred, prefix, false)
-    }
-
-    fn alloc_id_with(&mut self, preferred: Option<&str>, prefix: &str, is_step: bool) -> String {
         if let Some(name) = preferred.filter(|n| *n != "_").and_then(normalize_step_id) {
             let mut cand = name.clone();
             let mut n = 2usize;
@@ -150,14 +175,9 @@ impl NodeIdMap {
             self.named.insert(cand.clone());
             return cand;
         }
-        let counter = if is_step {
-            &mut self.step_synthetic_counter
-        } else {
-            &mut self.non_step_synthetic_counter
-        };
         loop {
-            *counter += 1;
-            let cand = numbered_step_id(prefix, *counter);
+            self.non_step_synthetic_counter += 1;
+            let cand = numbered_step_id(prefix, self.non_step_synthetic_counter);
             if self.used_ids.insert(cand.clone()) {
                 return cand;
             }
@@ -315,7 +335,7 @@ impl NodeIdMap {
             Expr::Fn { body, .. } => self.visit(body, None, later, pass),
             step if step.is_effect_step() => {
                 if pass == Pass::Steps {
-                    let id = self.alloc_id(step.explicit_id().or(binding_name), step_prefix(step));
+                    let id = self.alloc_step_id(step.explicit_id().or(binding_name), step);
                     self.spans.insert(id.clone(), spanned.span);
                     self.steps.insert(id.clone());
                     self.expr_node_ids.insert(expr as *const Expr, id);
@@ -640,8 +660,11 @@ impl NodeIdMap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepId {
     pub id: String,
-    /// Made from the step's `:id` or the name it is bound to: not numbered after its kind.
+    /// Made from the step's `:id` or the name it is bound to, not from what it does.
     pub named: bool,
+    /// The id the step asks for, where another step has it ([`NodeIdMap::clash`]): `id` is
+    /// then numbered, which no compiled program has.
+    pub clash: Option<String>,
 }
 
 /// The id of every step of a workflow (a call, a mapping form, a loop), by where the form
@@ -658,6 +681,7 @@ pub fn step_ids(wf: &LispWorkflow) -> std::collections::BTreeMap<(usize, usize),
                 let step = StepId {
                     id: id.clone(),
                     named: map.is_named(id),
+                    clash: map.clash(id).map(str::to_string),
                 };
                 ((span.start, span.end), step)
             })
@@ -681,7 +705,17 @@ pub fn nearest_step_id(text: &str) -> String {
     normalize_step_id(text).unwrap_or_else(|| "step".to_string())
 }
 
-/// The prefix of the id given to a step with no name: its kind.
+/// The id of a step with no name: a call's is its effect's (`store/get-order` is
+/// `get-order`), a loop's `while`, a mapping form's `split`.
+pub fn unnamed_step_id(expr: &Expr) -> String {
+    match expr {
+        Expr::Call(call) => normalize_step_id(&call.member),
+        _ => None,
+    }
+    .unwrap_or_else(|| step_prefix(expr).to_string())
+}
+
+/// The kind of a step, as the id of one with no name says it where its effect gives none.
 pub fn step_prefix(expr: &Expr) -> &'static str {
     match expr {
         Expr::Call(_) => "call",
@@ -739,9 +773,12 @@ mod tests {
         let ids = NodeIdMap::build(&wf);
         let mut steps: Vec<&str> = ids.expr_node_ids.values().map(String::as_str).collect();
         steps.sort_unstable();
-        // The second step asks for the id `order`, which the first already has. Steps have
-        // their own synthetic counter, apart from non-step constructs like `if-1`.
-        assert_eq!(steps, ["call-1", "call-2", "if-1", "order", "order-2"]);
+        // A step with no name is named after its effect. The second step asks for the id
+        // `order`, which the first already has: a clash, numbered for a canvas. A construct
+        // that is no step is numbered after its kind (`if-1`).
+        assert_eq!(steps, ["if-1", "log", "order", "order-2", "reserve"]);
+        assert_eq!(ids.clash("order-2"), Some("order"));
+        assert_eq!(ids.clash("order"), None);
         assert_eq!(ids.pure_binding_order, ["total"]);
         assert!(ids.pure_binding_ids.contains("total"));
     }
@@ -763,9 +800,9 @@ mod tests {
             .collect();
         steps.sort_unstable();
         let expected = [
-            ("call-1", false),
             ("order-total", true),
             ("order-total-2", true),
+            ("reserve", false),
             ("valid", true),
         ];
         let expected: Vec<(String, bool)> = expected
@@ -781,7 +818,16 @@ mod tests {
         let mut steps: Vec<String> = step_ids(&wf).into_values().map(|s| s.id).collect();
         steps.sort_unstable();
         // The `if` has an id, and is no step.
-        assert_eq!(steps, ["call-1", "call-2", "order", "order-2"]);
+        assert_eq!(steps, ["log", "order", "order-2", "reserve"]);
+        let clashes: Vec<(String, Option<String>)> = step_ids(&wf)
+            .into_values()
+            .filter(|s| s.clash.is_some())
+            .map(|s| (s.id, s.clash))
+            .collect();
+        assert_eq!(
+            clashes,
+            [("order-2".to_string(), Some("order".to_string()))]
+        );
     }
 
     #[test]
@@ -797,8 +843,8 @@ mod tests {
         let ids = NodeIdMap::build(&with);
         let mut all: Vec<&str> = ids.expr_node_ids.values().map(String::as_str).collect();
         all.sort_unstable();
-        // The call is numbered independently of both `if`s and `fail`s.
-        assert_eq!(all, ["call-1", "fail-1", "fail-2", "if-1", "if-2"]);
+        // The call is named after its effect, whatever `if`s and `fail`s are around it.
+        assert_eq!(all, ["fail-1", "fail-2", "if-1", "if-2", "log"]);
         let span = ids.span("fail-2").unwrap();
         assert_eq!(span.end - span.start, r#"(fail {:code "WORSE"})"#.len());
     }
@@ -815,17 +861,16 @@ mod tests {
         let ids = NodeIdMap::build(&wf);
         let mut steps: Vec<String> = step_ids(&wf).into_values().map(|s| s.id).collect();
         steps.sort_unstable();
-        // The call that stands alone keeps the number it had before values were looked
-        // into; the two inside the map come after it, in the order written.
-        assert_eq!(steps, ["call-1", "call-2", "call-3"]);
+        // Each is named after its effect, wherever it is.
+        assert_eq!(steps, ["get-order", "random-uuid", "reserve"]);
         let at = |id: &str| {
             let span = ids.span(id).unwrap();
             (span.line, span.col)
         };
-        assert_eq!(at("call-1").0, 4);
-        assert_eq!(at("call-2").0, 3);
-        assert_eq!(at("call-3").0, 3);
-        assert!(at("call-2").1 < at("call-3").1);
+        assert_eq!(at("reserve").0, 4);
+        assert_eq!(at("random-uuid").0, 3);
+        assert_eq!(at("get-order").0, 3);
+        assert!(at("random-uuid").1 < at("get-order").1);
     }
 
     #[test]
@@ -848,7 +893,7 @@ mod tests {
             "(store/get-order {:id (:id data)})"
         );
         assert!(text(ids.span("if-1").unwrap()).starts_with("(if (> total 10)"));
-        assert_eq!(text(ids.span("call-1").unwrap()), "(wf/log :info \"big\")");
+        assert_eq!(text(ids.span("log").unwrap()), "(wf/log :info \"big\")");
         assert!(ids.span("total").is_some());
         assert_eq!(ids.span("missing"), None);
         // The workflow's own two ids: its parameters, and its output when it ends in a pure
@@ -1049,7 +1094,49 @@ mod tests {
         .unwrap();
         let ids_before: Vec<String> = step_ids(&before).into_values().map(|s| s.id).collect();
         let ids_after: Vec<String> = step_ids(&after).into_values().map(|s| s.id).collect();
-        assert_eq!(ids_before, ["call-1"]);
-        assert_eq!(ids_after, ["call-1"]);
+        assert_eq!(ids_before, ["reserve"]);
+        assert_eq!(ids_after, ["reserve"]);
+    }
+
+    /// A step's id is never where it is: deleting, adding or moving another step gives no
+    /// step an id another one had, so no step can be given another's records.
+    #[test]
+    fn a_step_s_id_does_not_depend_on_the_steps_before_it() {
+        let ids = |body: &str| -> Vec<(String, Option<String>)> {
+            let source = format!(
+                "(ns t (:require [runtara.core :as wf] [store :as store] [mail :as mail]))\n\
+                 (defn run [data]\n  (do {body}))"
+            );
+            let mut ids: Vec<(String, Option<String>)> =
+                step_ids(&parse_workflow(&source).unwrap())
+                    .into_values()
+                    .map(|s| (s.id, s.clash))
+                    .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let three = ids("(wf/log :info \"a\") (store/get-order {:id 1}) (mail/send {:to \"b\"})");
+        let two = ids("(store/get-order {:id 1}) (mail/send {:to \"b\"})");
+        let moved = ids("(mail/send {:to \"b\"}) (wf/log :info \"a\") (store/get-order {:id 1})");
+        let named = |id: &str| (id.to_string(), None);
+        assert_eq!(three, [named("get-order"), named("log"), named("send")]);
+        assert_eq!(two, [named("get-order"), named("send")]);
+        assert_eq!(moved, three);
+        // Two that would have one id clash: the second is numbered for a canvas, and noted,
+        // so that the compiler refuses it.
+        let twice = ids("(store/get-order {:id 1}) (store/get-order {:id 2})");
+        assert_eq!(
+            twice,
+            [
+                named("get-order"),
+                ("get-order-2".to_string(), Some("get-order".to_string()))
+            ]
+        );
+        // A step may not take an id the workflow itself has.
+        let reserved = ids("(store/get-order {:id 1} {:id \"start\"})");
+        assert_eq!(
+            reserved,
+            [("start-2".to_string(), Some("start".to_string()))]
+        );
     }
 }

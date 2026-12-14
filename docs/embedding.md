@@ -536,12 +536,20 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   does not compile (`LowerError::StepId`, and `E153` in validation, with
   the nearest valid id); two explicit `:id`s that normalize to the same
   step id are refused by validation (`E152`). A name a step is bound to is
-  normalized: `order_total` is `order-total`, `valid?` is `valid`. A second
-  step that asks for an id already taken is numbered, `order-2`; a step
-  with no name is numbered after its kind, `call-1`. A kernel an embedder
-  makes is held to the same rule (`CompileError::StepId`). `named`
-  (`Group::named`) says whether the id was made from a name (an `:id` or a
-  binding) rather than numbered. `continuationOf` (`Group::continuation_of`)
+  normalized: `order_total` is `order-total`, `valid?` is `valid`. A step
+  with no name is named after what it does: a call after its effect
+  (`store/get-order` is `get-order`), a loop `while`, a mapping form
+  `split`. A step id is never numbered: a step's records are kept under its
+  id, so an id that came from where the step is would pass one step's
+  records to another when an edit moves the steps. Two steps that would
+  have one id do not compile (`LowerError::StepClash`): the second needs a
+  name of its own, a binding or an `:id` (a canvas still shows such a
+  workflow, numbering the second, `order-2`, with
+  `runtara_lisp::node_ids::NodeIdMap::clash` saying so). `start` and
+  `finish` are the workflow's own. A kernel an embedder makes is held to
+  the same rule (`CompileError::StepId`). `named` (`Group::named`) says
+  whether the id was made from a name (an `:id` or a binding) rather than
+  from what the step does. `continuationOf` (`Group::continuation_of`)
   is the id of the step a copy continues; the compiler makes no copies, so
   it is `null`. `resultUsed` (`Group::result_used`) is a conservative
   liveness flag (`false` only when the step's value is provably discarded,

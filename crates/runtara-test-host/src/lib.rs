@@ -122,6 +122,9 @@ impl Host {
             // The effects of `runtara.core` this host knows have an answer of their own.
             "runtara.core/now" => Answer::Value(json!(self.clock)),
             "runtara.core/log" | "runtara.core/delay" => Answer::Value(Value::Null),
+            // An effect of `echo` answers with what it was given: a record then says which
+            // call wrote it.
+            echo if echo.starts_with("echo/") => Answer::Value(json!({"echo": input.clone()})),
             "runtara.core/get-state" => Answer::Value(Value::Object(self.state.clone())),
             "runtara.core/set-state" => {
                 if let Value::Object(values) = &input {

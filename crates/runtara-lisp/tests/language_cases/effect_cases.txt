@@ -82,7 +82,9 @@ mail/send {"input": {"subject": "Order 7", "to": "ann@example.com"}}
 
 === the items of a vector are called in order
 (defn run [data]
-  [(:n (store/get-order {:id 1})) (:n (store/get-order {:id 2})) (:n (store/get-order {:id 3}))])
+  [(:n (store/get-order {:id 1} {:id "first"}))
+   (:n (store/get-order {:id 2} {:id "second"}))
+   (:n (store/get-order {:id 3} {:id "third"}))])
 --- script
 store/get-order => {"n": "first"}
 store/get-order => {"n": "second"}
@@ -349,7 +351,7 @@ store/get-order id
 --- require
 store/get-order id
 --- result
-= ["STEP_REQUIRED_INPUT_MISSING", "call-1", "store", "get-order", "id"]
+= ["STEP_REQUIRED_INPUT_MISSING", "get-order", "store", "get-order", "id"]
 
 === a required input that is given passes
 (defn run [data]
@@ -399,9 +401,9 @@ mail/send {"input": {"subject": "approved", "to": "ann@example.com"}}
 === a program suspends more than once
 (defn run [data]
   (let [a (store/get-order {:id 1})
-        _ (wf/delay 10)
+        first-pause (wf/delay 10)
         b (store/get-order {:id 2})
-        _ (wf/delay 20)
+        second-pause (wf/delay 20)
         c (store/get-order {:id 3})]
     [(:n a) (:n b) (:n c)]))
 --- script
@@ -967,7 +969,9 @@ mail/send {"input": {"to": "ops"}}
 (ns case (:require [workflow.pricing :as pricing]))
 (def config {:name "Case"})
 (defn run [data]
-  [(:price (pricing/run {:id 1})) (:price (pricing/run {:id 2}))])
+  (let [first (pricing/run {:id 1})
+        second (pricing/run {:id 2})]
+    [(:price first) (:price second)]))
 --- child workflow.pricing
 (ns workflow.pricing (:require [store :as store]))
 (def config {:name "Pricing"})
@@ -1008,8 +1012,8 @@ store/get-order {"input": {"id": 1}}
 (defn- dup [x] [x x])
 (defn- ignore [_] 42)
 (defn run [data]
-  [(dup (:n (store/get-order {:id 1})))
-   (ignore (store/get-order {:id 2}))])
+  [(dup (:n (store/get-order {:id 1} {:id "first"})))
+   (ignore (store/get-order {:id 2} {:id "second"}))])
 --- script
 store/get-order => {"n": 7}
 store/get-order => {"n": 8}
@@ -1038,9 +1042,9 @@ store/get-order {"input": {"id": 1}}
 === merge-with evaluates its map arguments left to right
 (defn run [data]
   (merge-with +
-    (store/get-order {:id 1})
-    (store/get-order {:id 2})
-    (store/get-order {:id 3})))
+    (store/get-order {:id 1} {:id "first"})
+    (store/get-order {:id 2} {:id "second"})
+    (store/get-order {:id 3} {:id "third"})))
 --- script
 store/get-order => {"a": 1}
 store/get-order => {"a": 2}
@@ -1055,8 +1059,8 @@ store/get-order {"input": {"id": 3}}
 === reduce-kv evaluates init before map
 (defn run [data]
   (reduce-kv (fn [acc k v] (+ acc v))
-    (:start (store/get-order {:id 1}))
-    (store/get-order {:id 2})))
+    (:start (store/get-order {:id 1} {:id "init"}))
+    (store/get-order {:id 2} {:id "values"})))
 --- script
 store/get-order => {"start": 10}
 store/get-order => {"a": 1, "b": 2}
