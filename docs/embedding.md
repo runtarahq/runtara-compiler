@@ -546,7 +546,10 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   name of its own, a binding or an `:id` (a canvas still shows such a
   workflow, numbering the second, `order-2`, with
   `runtara_lisp::node_ids::NodeIdMap::clash` saying so). `start` and
-  `finish` are the workflow's own. A kernel an embedder makes is held to
+  `finish` are the workflow's own (`RESERVED_STEP_IDS`): a step bound to
+  either, or given either as its `:id`, does not compile, and a call with no
+  name whose effect has either name is named with its namespace too
+  (`control/start` is `control-start`). A kernel an embedder makes is held to
   the same rule (`CompileError::StepId`). `named` (`Group::named`) says
   whether the id was made from a name (an `:id` or a binding) rather than
   from what the step does. `continuationOf` (`Group::continuation_of`)

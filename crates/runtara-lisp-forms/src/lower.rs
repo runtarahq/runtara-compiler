@@ -27,7 +27,9 @@ use runtara_lisp::ast::{
     CtxParam, DataParam, EffectCallExpr, LispWorkflow, MapKey, Parallelism, PathExpr,
 };
 use runtara_lisp::kernel::{Control, KExpr, expand};
-use runtara_lisp::node_ids::{StepId, nearest_step_id, step_ids};
+use runtara_lisp::node_ids::{
+    RESERVED_STEP_IDS, StepId, nearest_step_id, step_ids, unnamed_call_id,
+};
 use runtara_lisp::pure_expr::{PureExprIr, PureLetPattern};
 use runtara_lisp::pure_ir::{get_chain, kernel_to_pure_ir, let_pattern_to_pure_ir};
 use runtara_lisp::span::{Span, Spanned};
@@ -79,6 +81,14 @@ impl fmt::Display for LowerError {
                 at.line,
                 runtara_durable_keys::MAX_STEP_ID_LEN
             ),
+            Self::StepClash { id, at } if RESERVED_STEP_IDS.contains(&id.as_str()) => {
+                write!(
+                    f,
+                    "line {}: `{id}` is the ID of the canvas's {id} node: give this step \
+                     another name (bind it to another name, or give it another `:id`)",
+                    at.line
+                )
+            }
             Self::StepClash { id, at } => write!(
                 f,
                 "line {}: another step has the ID `{id}`: give this step a name of its own \
@@ -122,7 +132,11 @@ pub fn lower_workflow_with(
         workflow,
         effects,
         forms,
-        taken: ids.values().map(|step| step.id.clone()).collect(),
+        taken: ids
+            .values()
+            .map(|step| step.id.clone())
+            .chain(RESERVED_STEP_IDS.map(str::to_string))
+            .collect(),
         ids,
     };
     let body = expand(&workflow.body);
@@ -532,8 +546,8 @@ impl Lower<'_> {
         for (key, value) in &call.options {
             options.push((key.clone(), self.arg(value, locals)?));
         }
-        let unnamed = runtara_durable_keys::normalize_step_id(&call.member)
-            .unwrap_or_else(|| "call".to_string());
+        let unnamed =
+            unnamed_call_id(&call.namespace, &call.member).unwrap_or_else(|| "call".to_string());
         let StepId { id, named, .. } = self.step_id(at, call.id.as_deref(), &unnamed)?;
         let form = FormCall {
             step: Step {

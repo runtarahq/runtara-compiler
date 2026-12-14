@@ -84,7 +84,7 @@ impl NodeIdMap {
             steps: HashSet::new(),
             named: HashSet::new(),
             clashes: HashMap::new(),
-            used_ids: HashSet::from(["start".to_string(), "finish".to_string()]),
+            used_ids: RESERVED_STEP_IDS.iter().map(|id| id.to_string()).collect(),
             non_step_synthetic_counter: 0,
             fail_counter: 0,
             options,
@@ -705,14 +705,30 @@ pub fn nearest_step_id(text: &str) -> String {
     normalize_step_id(text).unwrap_or_else(|| "step".to_string())
 }
 
+/// The ids no step has: the canvas's start node and finish node have them.
+pub const RESERVED_STEP_IDS: [&str; 2] = ["start", "finish"];
+
 /// The id of a step with no name: a call's is its effect's (`store/get-order` is
 /// `get-order`), a loop's `while`, a mapping form's `split`.
 pub fn unnamed_step_id(expr: &Expr) -> String {
     match expr {
-        Expr::Call(call) => normalize_step_id(&call.member),
+        Expr::Call(call) => unnamed_call_id(&call.namespace, &call.member),
         _ => None,
     }
     .unwrap_or_else(|| step_prefix(expr).to_string())
+}
+
+/// The id of a call with no name: its effect's (`store/get-order` is `get-order`), or, where
+/// that is reserved ([`RESERVED_STEP_IDS`]), its effect's with the namespace's
+/// (`control/start` is `control-start`). Only the call says what it is, so no edit to the
+/// steps around it changes it. `None` where the effect's name makes no step id.
+pub fn unnamed_call_id(namespace: &str, member: &str) -> Option<String> {
+    let id = normalize_step_id(member)?;
+    if !RESERVED_STEP_IDS.contains(&id.as_str()) {
+        return Some(id);
+    }
+    let namespace = namespace.rsplit('.').next().unwrap_or(namespace);
+    normalize_step_id(&format!("{namespace}-{member}"))
 }
 
 /// The kind of a step, as the id of one with no name says it where its effect gives none.
@@ -1104,7 +1120,8 @@ mod tests {
     fn a_step_s_id_does_not_depend_on_the_steps_before_it() {
         let ids = |body: &str| -> Vec<(String, Option<String>)> {
             let source = format!(
-                "(ns t (:require [runtara.core :as wf] [store :as store] [mail :as mail]))\n\
+                "(ns t (:require [runtara.core :as wf] [store :as store] [mail :as mail] \
+                 [control :as control]))\n\
                  (defn run [data]\n  (do {body}))"
             );
             let mut ids: Vec<(String, Option<String>)> =
@@ -1138,5 +1155,9 @@ mod tests {
             reserved,
             [("start-2".to_string(), Some("start".to_string()))]
         );
+        // A call with no name to an effect whose name is reserved is named with its
+        // namespace too: nothing else has that id, so the call has it wherever it is.
+        let start = ids("(control/start {:workflowId \"w\"}) (control/finish {})");
+        assert_eq!(start, [named("control-finish"), named("control-start")]);
     }
 }

@@ -49,6 +49,7 @@ fn effects() -> EffectDeclarations {
         ("runtara.core/wait-for-signal", &[], None),
         ("runtara.core/wait-for-instances", &["instanceIds"], None),
         ("http/http-request", &[], None),
+        ("control/start", &[], None),
     ])
 }
 
@@ -463,4 +464,39 @@ fn replace_refs_does_not_recurse_into_its_own_replacement() {
         }
     });
     assert_eq!(ref_count, 1);
+}
+
+/// `start` and `finish` are the canvas's own nodes. A call with no name to an effect that
+/// has one of those names is named with its namespace too, as nothing else is; a step named
+/// so by its author is refused, and the message says why.
+#[test]
+fn a_reserved_id_is_never_a_step_s() {
+    let source = |body: &str| {
+        format!(
+            "(ns t (:require [runtara.core :as wf] [control :as control]))\n\
+             (def config {{:name \"T\"}})\n\
+             (defn run [data] {body})"
+        )
+    };
+    let unnamed = lower(&source("(control/start {:workflowId \"w\"})")).unwrap();
+    assert_eq!(
+        outline(&unnamed),
+        ["control/start control-start", "control/start"]
+    );
+    for named in [
+        "(let [start (control/start {:workflowId \"w\"})] start)",
+        "(wf/log :info \"a\" {:id \"finish\"})",
+    ] {
+        let refused = lower(&source(named)).unwrap_err();
+        assert!(
+            matches!(&refused, LowerError::StepClash { id, .. } if id == "start" || id == "finish"),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .contains("node: give this step another name"),
+            "{refused}"
+        );
+    }
 }
