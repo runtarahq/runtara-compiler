@@ -44,6 +44,37 @@ pub struct Site {
     pub required: Vec<RequiredInput>,
 }
 
+/// Where a step's ID came from. It says how the ID was made, not whether the step has a name
+/// to show: that is the step's `name`, its `:name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IdFrom {
+    /// A name the author gave: the step's `:id`, or the name it is bound to.
+    Name,
+    /// What the step does: a call is named after its effect, a loop `while`, a mapping form
+    /// `split`. An edit that adds or removes a step doing the same can make two steps want
+    /// one such ID.
+    Derived,
+}
+
+impl IdFrom {
+    /// The name in the tables and the description: `name` or `derived`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Derived => "derived",
+        }
+    }
+
+    /// The value of [`as_str`](Self::as_str).
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "name" => Some(Self::Name),
+            "derived" => Some(Self::Derived),
+            _ => None,
+        }
+    }
+}
+
 /// What is known of a group: the step it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
@@ -61,9 +92,8 @@ pub struct Group {
     /// The group this one is directly inside: the step whose recorded outcome stands for
     /// this one's as well. `None` for a group no other is around.
     pub parent: Option<u32>,
-    /// Whether the step ID was made from a name (an `:id`, or the name the step is bound
-    /// to), not numbered after the step's kind.
-    pub named: bool,
+    /// Where the step ID came from.
+    pub id_from: IdFrom,
     /// The step this one continues, where it is a copy of another made to carry on its work.
     /// The compiler makes no such copy: it is `None` in every table the compiler writes.
     pub continuation_of: Option<String>,
@@ -117,7 +147,7 @@ impl Tables {
                     "name": g.name,
                     "path": entries_json(&g.path),
                     "parent": g.parent,
-                    "named": g.named,
+                    "idFrom": g.id_from.as_str(),
                     "continuationOf": g.continuation_of,
                     "resultUsed": g.result_used,
                     "caught": g.caught,
@@ -190,7 +220,17 @@ impl Tables {
                 path: entries(group)?,
                 // And tables written before a group had this say of no group around it.
                 parent: opt_u32(group, "parent")?,
-                named: group.get("named").and_then(Value::as_bool).unwrap_or(false),
+                id_from: match group.get("idFrom") {
+                    Some(from) => from
+                        .as_str()
+                        .and_then(IdFrom::parse)
+                        .ok_or_else(|| format!("invalid tables: bad `idFrom` `{from}`"))?,
+                    // Tables written before it said so as `named`.
+                    None => match group.get("named").and_then(Value::as_bool) {
+                        Some(true) => IdFrom::Name,
+                        _ => IdFrom::Derived,
+                    },
+                },
                 continuation_of: group
                     .get("continuationOf")
                     .and_then(Value::as_str)
@@ -413,7 +453,7 @@ mod tests {
                 name: None,
                 path: vec![Entry::Pass(3), Entry::Branch],
                 parent: Some(3),
-                named: true,
+                id_from: IdFrom::Name,
                 continuation_of: Some("order-1".to_string()),
                 result_used: true,
                 caught: false,
@@ -432,6 +472,33 @@ mod tests {
     }
 
     #[test]
+    fn where_a_step_id_came_from_is_read_and_older_tables_say_it_as_named() {
+        let id_from = |group: &str| {
+            let text = format!(r#"{{"sites": [], "groups": [{group}]}}"#);
+            Tables::parse(text.as_bytes()).map(|t| t.groups[0].id_from)
+        };
+        let base = r#""stepId": "a", "kind": "Call", "path": []"#;
+        assert_eq!(
+            id_from(&format!(r#"{{{base}, "idFrom": "name"}}"#)),
+            Ok(IdFrom::Name)
+        );
+        assert_eq!(
+            id_from(&format!(r#"{{{base}, "idFrom": "derived"}}"#)),
+            Ok(IdFrom::Derived)
+        );
+        assert!(id_from(&format!(r#"{{{base}, "idFrom": "binding"}}"#)).is_err());
+        assert_eq!(
+            id_from(&format!(r#"{{{base}, "named": true}}"#)),
+            Ok(IdFrom::Name)
+        );
+        assert_eq!(
+            id_from(&format!(r#"{{{base}, "named": false}}"#)),
+            Ok(IdFrom::Derived)
+        );
+        assert_eq!(id_from(&format!("{{{base}}}")), Ok(IdFrom::Derived));
+    }
+
+    #[test]
     fn tables_that_could_give_two_places_one_key_are_refused() {
         let group = |step_id: &str, parent: Option<u32>, path: Vec<Entry>| Group {
             step_id: step_id.to_string(),
@@ -440,7 +507,7 @@ mod tests {
             name: None,
             path,
             parent,
-            named: true,
+            id_from: IdFrom::Name,
             continuation_of: None,
             result_used: true,
             caught: false,

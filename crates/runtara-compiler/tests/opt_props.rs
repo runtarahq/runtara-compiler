@@ -17,7 +17,7 @@ use runtara_compiler::workflow::{
 };
 use runtara_lisp::pure_expr::PureExprOp;
 use runtara_lisp::{EffectDeclarations, EffectName};
-use runtara_lisp_forms::{EffectCall, GBinding, GExpr, GPattern, Handler, Step};
+use runtara_lisp_forms::{EffectCall, GBinding, GExpr, GPattern, Handler, IdFrom, Step};
 use runtara_test_host::{Host, declarations, run};
 use serde_json::{Value, json};
 use wasmtime::{Engine, Module};
@@ -57,7 +57,7 @@ fn echo_step(step_id: &str, effect: &str, arg: GExpr) -> GExpr {
             kind: effect.to_string(),
             effect: Some(effect.to_string()),
             name: None,
-            named: true,
+            id_from: IdFrom::Name,
         }),
         handler: None,
         body: Box::new(GExpr::Effect(EffectCall {
@@ -368,7 +368,7 @@ proptest! {
             prop_assert_eq!(&o.effect, &u.effect);
             prop_assert_eq!(&o.path, &u.path);
             prop_assert_eq!(o.parent, u.parent);
-            prop_assert_eq!(o.named, u.named);
+            prop_assert_eq!(o.id_from, u.id_from);
             prop_assert_eq!(o.caught, u.caught);
             prop_assert!(!o.result_used || u.result_used);
         }

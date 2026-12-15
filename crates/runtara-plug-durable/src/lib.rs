@@ -420,7 +420,7 @@ mod tests {
             name: None,
             path,
             parent,
-            named: true,
+            id_from: tables::IdFrom::Name,
             continuation_of: None,
             result_used: true,
             caught: false,

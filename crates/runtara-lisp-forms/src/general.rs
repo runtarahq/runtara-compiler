@@ -13,6 +13,8 @@ use runtara_lisp::EffectName;
 use runtara_lisp::pure_expr::{CollOp, PureExprIr, PureExprOp, PureLetPattern};
 use serde_json::Value;
 
+pub use runtara_lisp::node_ids::IdFrom;
+
 /// A call of a declared effect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectCall {
@@ -36,9 +38,9 @@ pub struct Step {
     /// effect. `None` for composite control-flow steps (`Loop`, `Each`).
     pub effect: Option<String>,
     pub name: Option<String>,
-    /// Whether the id was made from a name (the step's `:id`, or the name it is bound to),
-    /// not numbered after the step's kind.
-    pub named: bool,
+    /// Where the id came from: a name (the step's `:id`, or the name it is bound to), or what
+    /// the step does. A name to show is `name`.
+    pub id_from: IdFrom,
 }
 
 /// What a group does when its body fails: `body` runs with the error bound to `error`, and

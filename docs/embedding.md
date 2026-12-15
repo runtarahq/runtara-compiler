@@ -550,11 +550,14 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   either, or given either as its `:id`, does not compile, and a call with no
   name whose effect has either name is named with its namespace too
   (`control/start` is `control-start`). A kernel an embedder makes is held to
-  the same rule (`CompileError::StepId`). `named` (`Group::named`) says
-  whether the id was made from a name (an `:id` or a binding) rather than
-  from what the step does. `continuationOf` (`Group::continuation_of`)
-  is the id of the step a copy continues; the compiler makes no copies, so
-  it is `null`. `resultUsed` (`Group::result_used`) is a conservative
+  the same rule (`CompileError::StepId`). `idFrom` (`Group::id_from`,
+  `IdFrom`) says where the id came from: `name` where it was made from a
+  name the author gave (an `:id` or a binding), `derived` where it was made
+  from what the step does. It is no name to show: that is `name`, the
+  step's `:name`, which a step may have whatever its id came from. Tables
+  written before `idFrom` say it as `named` (`true` for `name`), and are
+  read so. `continuationOf` (`Group::continuation_of`) is the id of the
+  step a copy continues; the compiler makes no copies, so it is `null`. `resultUsed` (`Group::result_used`) is a conservative
   liveness flag (`false` only when the step's value is provably discarded,
   such as bound to `_` or an unreferenced local). `caught` (`Group::caught`)
   says whether the step executes inside a `try` or group error handler.

@@ -37,7 +37,7 @@ use runtara_lisp::{EffectDeclarations, EffectName};
 use serde_json::Value;
 
 use crate::forms::{Arg, FormCall, Forms, NoForms};
-use crate::general::{GBinding, GExpr, GPattern, Handler, Step};
+use crate::general::{GBinding, GExpr, GPattern, Handler, IdFrom, Step};
 
 /// Why a workflow has no general kernel form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,16 +410,17 @@ impl Lower<'_> {
                                         kind: "Branch".to_string(),
                                         effect: None,
                                         name: None,
-                                        named: false,
+                                        id_from: IdFrom::Derived,
                                     }),
                                     handler: None,
                                     body: Box::new(body),
                                 }
                             }
                             body => {
-                                let id = runtara_durable_keys::normalize_step_id(&branch.name.node)
-                                    .unwrap_or_else(|| "branch".to_string());
-                                self.step(branch.name.span, Some(&id), "Branch", &None, body)?
+                                // A body with no name to make an ID from is `branch`, as one
+                                // with no name is.
+                                let id = runtara_durable_keys::normalize_step_id(&branch.name.node);
+                                self.step(branch.name.span, id.as_deref(), "Branch", &None, body)?
                             }
                         };
                         Ok((branch.name.node.clone(), body))
@@ -489,7 +490,11 @@ impl Lower<'_> {
         }
         Ok(StepId {
             id,
-            named: explicit.is_some(),
+            id_from: if explicit.is_some() {
+                IdFrom::Name
+            } else {
+                IdFrom::Derived
+            },
             clash: None,
         })
     }
@@ -524,14 +529,14 @@ impl Lower<'_> {
             "Each" => "split",
             _ => "branch",
         };
-        let StepId { id, named, .. } = self.step_id(at, explicit, unnamed)?;
+        let StepId { id, id_from, .. } = self.step_id(at, explicit, unnamed)?;
         Ok(GExpr::Group {
             step: Some(Step {
                 id,
                 kind: kind.to_string(),
                 effect: None,
                 name: name.clone(),
-                named,
+                id_from,
             }),
             handler: None,
             body: Box::new(body),
@@ -573,7 +578,7 @@ impl Lower<'_> {
         }
         let unnamed =
             unnamed_call_id(&call.namespace, &call.member).unwrap_or_else(|| "call".to_string());
-        let StepId { id, named, .. } = self.step_id(at, call.id.as_deref(), &unnamed)?;
+        let StepId { id, id_from, .. } = self.step_id(at, call.id.as_deref(), &unnamed)?;
         let form = FormCall {
             step: Step {
                 id,
@@ -582,7 +587,7 @@ impl Lower<'_> {
                     .unwrap_or_else(|| effect.to_string()),
                 effect: Some(effect.to_string()),
                 name: call.name.clone(),
-                named,
+                id_from,
             },
             effect,
             declared,

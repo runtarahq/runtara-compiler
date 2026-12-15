@@ -782,7 +782,7 @@ fn collect_free_locals(expr: &GExpr, shadowed: &HashSet<String>, out: &mut HashS
 mod tests {
     use super::*;
     use runtara_lisp::EffectName;
-    use runtara_lisp_forms::Step;
+    use runtara_lisp_forms::{IdFrom, Step};
     use serde_json::json;
 
     #[test]
@@ -835,7 +835,7 @@ mod tests {
                     kind: "Effect".to_string(),
                     effect: Some("pay/charge".to_string()),
                     name: None,
-                    named: true,
+                    id_from: IdFrom::Name,
                 }),
                 handler: None,
                 body: Box::new(GExpr::Effect(EffectCall {

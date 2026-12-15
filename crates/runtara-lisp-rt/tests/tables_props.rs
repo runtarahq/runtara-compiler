@@ -5,7 +5,7 @@
 
 use proptest::prelude::*;
 use runtara_lisp_rt::abi::rt_tables;
-use runtara_lisp_rt::tables::{Entry, Group, RequiredInput, Site, Tables};
+use runtara_lisp_rt::tables::{Entry, Group, IdFrom, RequiredInput, Site, Tables};
 
 fn arb_step_id(idx: usize) -> impl Strategy<Value = String> {
     prop::string::string_regex("[a-z][a-z0-9-]{0,12}")
@@ -52,7 +52,7 @@ fn arb_valid_tables() -> impl Strategy<Value = Tables> {
                     name: named.then(|| format!("Step {i}")),
                     path,
                     parent,
-                    named,
+                    id_from: if named { IdFrom::Name } else { IdFrom::Derived },
                     continuation_of: None,
                     result_used,
                     caught,
@@ -123,7 +123,7 @@ proptest! {
             name: None,
             path,
             parent: None,
-            named: true,
+            id_from: IdFrom::Name,
             continuation_of: None,
             result_used: true,
             caught: false,
