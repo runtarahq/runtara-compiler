@@ -786,6 +786,47 @@ mail/send {"input": {"to": "a"}}
 --- result
 = ["GONE", "m-1"]
 
+=== a future no one reads fails its let when the let ends
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))
+        sent  (mail/send {:to "a"})]
+    (:id sent)))
+--- script
+store/get-order !> {"code": "GONE"}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+!code GONE
+
+=== a future no one reads that succeeds leaves its let as it was
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))]
+    (:id (mail/send {:to "a"}))))
+--- script
+store/get-order => {"total": 3}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+= "m-1"
+
+=== a future no one reads fails its let even when it suspended first
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))]
+    (:id (mail/send {:to "a"}))))
+--- script
+store/get-order ~> {"after": 1}
+store/get-order !> {"code": "LATE"}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+!code LATE
+
 === parallel items each run to where they wait
 (defn run [data]
   ^{:parallelism 4} (pmap (fn [id] (let [_ (wf/delay id)] (:total (store/get-order {:id id})))) (:ids data)))
@@ -847,6 +888,19 @@ store/get-order {"input": {"id": 0}}
 store/get-order {"input": {"id": 1}}
 --- result
 = 2
+
+=== a deadline of no time is refused, and no call is made under it
+(defn run [data]
+  ^{:timeout-ms (:ms data)} (loop [n 0]
+    (if (< n 2)
+      (recur (+ n (:step (store/get-order {:id n}))))
+      n)))
+--- input
+{"ms": 0}
+--- calls
+runtara.core/now {"input": {}}
+--- result
+! {"category": "unknown", "code": null, "message": "a deadline needs the clock's time as a whole number and its own length as a positive whole number of milliseconds (> 0)", "severity": "error"}
 
 === a call made after the deadline fails, and the loop with it
 (defn run [data]

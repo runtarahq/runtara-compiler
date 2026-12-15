@@ -944,6 +944,23 @@ fn formatting_keeps_metadata_on_a_pure_mapping_form() {
 }
 
 #[test]
+fn a_deadline_of_no_time_is_e147() {
+    for body in [
+        r#"^{:timeout-ms 0} (loop [i 0] (let [r (crm/poll {:i i})] (if (:done r) i (recur (inc i)))))"#,
+        r#"(let [r ^{:timeout-ms 0} (future (crm/fetch {:id 1}))] @r)"#,
+        r#"^{:timeout-ms 0} (mapv (fn [x] (crm/fetch {:id x})) [1 2])"#,
+    ] {
+        let src = format!("(ns t.d (:require [crm :as crm]))\n(defn run [data]\n  {body})");
+        let wf = parse_workflow(&src).unwrap_or_else(|d| panic!("{body}: {d}"));
+        let codes: Vec<String> = validate_workflow(&wf, None)
+            .into_iter()
+            .map(|d| d.code)
+            .collect();
+        assert!(codes.iter().any(|c| c == "E147"), "{body}: {codes:?}");
+    }
+}
+
+#[test]
 fn an_invalid_future_id_is_e153_as_any_steps() {
     let src = r#"(ns t.f (:require [crm :as crm]))
 (defn run [data]

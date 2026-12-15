@@ -344,3 +344,20 @@ fn inlined_ops_direct_get_key_root_caching_and_leave_replace_preserve_semantics(
     .unwrap();
     assert_eq!(inlined.kept_functions, literal.kept_functions);
 }
+
+#[test]
+fn a_helper_call_lowered_without_its_helper_fails_instead_of_giving_an_argument() {
+    let wf = runtara_lisp::parse_workflow(
+        "(ns t.h)\n(defn- add2 [a b] (+ a b))\n(defn run [data]\n  (add2 1 2))\n",
+    )
+    .expect("parses");
+    let ctx = EvalContext::workflow();
+    // With its helper the call is the helper's body.
+    let with = runtara_lisp::eval::lower_pure_expr_with_helpers(&wf.body.node, &wf.helpers, &ctx)
+        .expect("pure");
+    assert_eq!(run_ir(&with, &json!({"data": {}})).outcome.unwrap(), "3");
+    // Without it the call fails, naming the helper, rather than giving `2`.
+    let without = lower_pure_expr(&wf.body.node, &ctx).expect("pure");
+    let error = run_ir(&without, &json!({"data": {}})).outcome.unwrap_err();
+    assert!(error.contains("`add2`"), "{error}");
+}

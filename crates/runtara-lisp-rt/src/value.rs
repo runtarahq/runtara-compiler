@@ -808,6 +808,8 @@ pub fn equiv(a: &RValue, b: &RValue) -> bool {
             x.len() == y.len() && x.all_entries(|k, v| y.get(k).is_some_and(|w| equiv(v, w)))
         }
         (Set(x), Set(y)) => x.len() == y.len() && x.members.all_entries(|k, _| y.contains(k)),
+        // Equal as what they hold, as `hasheq` hashes them: a value is equal to itself.
+        (DeferredError(x), DeferredError(y)) => equiv(x, y),
         _ => false,
     }
 }
@@ -1703,6 +1705,7 @@ fn identical(a: &RValue, b: &RValue) -> bool {
                     .zip(&ys)
                     .all(|((k1, v1), (k2, v2))| identical(k1, k2) && identical(v1, v2))
         }
+        (DeferredError(x), DeferredError(y)) => identical(x, y),
         _ => false,
     }
 }
@@ -1752,14 +1755,16 @@ pub fn encode_exact(v: &RValue) -> Value {
 }
 
 /// Serialize `v` directly to its exact JSON encoding without building an intermediate
-/// `serde_json::Value` tree.
-pub fn encode_exact_to_string(v: &RValue) -> String {
+/// `serde_json::Value` tree. A deferred error (a future's failure not yet read) has no form
+/// to store: it is refused, never written as `null`, so that what is read back is never a
+/// value in place of a failure.
+pub fn encode_exact_to_string(v: &RValue) -> VResult<String> {
     let mut out = String::new();
-    encode_exact_into(&mut out, v);
-    out
+    encode_exact_into(&mut out, v)?;
+    Ok(out)
 }
 
-fn encode_exact_into(out: &mut String, v: &RValue) {
+fn encode_exact_into(out: &mut String, v: &RValue) -> VResult<()> {
     match v {
         RValue::Nil => out.push_str("null"),
         RValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -1799,40 +1804,54 @@ fn encode_exact_into(out: &mut String, v: &RValue) {
                 if i > 0 {
                     out.push(',');
                 }
-                encode_exact_into(out, item);
+                encode_exact_into(out, item)?;
             }
             out.push(']');
         }
         RValue::Set(set) => {
             out.push_str("{\"~s\":[");
             let mut first = true;
+            let mut result = Ok(());
             set.for_each(|item| {
+                if result.is_err() {
+                    return;
+                }
                 if !first {
                     out.push(',');
                 }
                 first = false;
-                encode_exact_into(out, item);
+                result = encode_exact_into(out, item);
             });
+            result?;
             out.push_str("]}");
         }
         RValue::Map(map) => {
             out.push_str("{\"~m\":[");
             let mut first = true;
+            let mut result = Ok(());
             map.for_each(|k, val| {
+                if result.is_err() {
+                    return;
+                }
                 if !first {
                     out.push(',');
                 }
                 first = false;
                 out.push('[');
-                encode_exact_into(out, k);
-                out.push(',');
-                encode_exact_into(out, val);
+                result = encode_exact_into(out, k).and_then(|()| {
+                    out.push(',');
+                    encode_exact_into(out, val)
+                });
                 out.push(']');
             });
+            result?;
             out.push_str("]}");
         }
-        RValue::DeferredError(_) => out.push_str("null"),
+        RValue::DeferredError(_) => {
+            return err("a deferred error (a future's failure not yet read) cannot be stored");
+        }
     }
+    Ok(())
 }
 
 /// Owned exact-encoded JSON → value, moving strings and building collections in one pass.
@@ -2172,9 +2191,32 @@ mod tests {
             encode_to_string(&v).unwrap(),
             encode(&v).unwrap().to_string()
         );
-        assert_eq!(encode_exact_to_string(&v), encode_exact(&v).to_string());
-        let parsed: Value = serde_json::from_str(&encode_exact_to_string(&v)).unwrap();
+        assert_eq!(
+            encode_exact_to_string(&v).unwrap(),
+            encode_exact(&v).to_string()
+        );
+        let parsed: Value = serde_json::from_str(&encode_exact_to_string(&v).unwrap()).unwrap();
         assert!(identical(&decode_exact_owned(parsed).unwrap(), &v));
+
+        // A future's failure not yet read has no form to store, at any depth: it is refused,
+        // never written as `null`.
+        let deferred = RValue::DeferredError(Box::new(RValue::Str("boom".into())));
+        let mut holding = RMap::new();
+        holding.assoc(RValue::Str("k".into()), deferred.clone());
+        for v in [
+            deferred.clone(),
+            RValue::Map(holding),
+            RValue::Set(RSet::from_items(vec![long(1), deferred.clone()], 2)),
+        ] {
+            assert!(encode_exact_to_string(&v).is_err(), "{v:?}");
+        }
+        // It is equal to itself, as its hash says.
+        assert!(equiv(&deferred, &deferred.clone()));
+        assert_eq!(hasheq(&deferred), hasheq(&deferred.clone()));
+        assert!(!equiv(
+            &deferred,
+            &RValue::DeferredError(Box::new(RValue::Str("other".into())))
+        ));
 
         // Duplicate JSON keys (e.g. `1` and `"1"`) are refused identically.
         let mut colliding = RMap::new();

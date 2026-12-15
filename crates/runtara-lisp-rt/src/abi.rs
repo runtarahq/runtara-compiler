@@ -1683,11 +1683,15 @@ export! {
             if !runtime.ahead.is_empty() {
                 return None;
             }
+            // An outcome that cannot be stored (one that holds a future's failure not yet read)
+            // is not recorded: the group runs again on replay, as one that suspended does,
+            // rather than read back a value in place of the failure.
             if value != NO_HANDLE {
                 return runtime
                     .handles
                     .get(value)
-                    .map(|v| GroupOutcome::Value(value::encode_exact_to_string(v).into_bytes()));
+                    .and_then(|v| value::encode_exact_to_string(v).ok())
+                    .map(|text| GroupOutcome::Value(text.into_bytes()));
             }
             // A refusal becomes the error it would be caught as.
             if runtime.raised.is_none()
@@ -1696,9 +1700,9 @@ export! {
                 runtime.raised = Some(Raised::Error(refusal_error(&reason)));
             }
             match &runtime.raised {
-                Some(Raised::Error(error)) => Some(GroupOutcome::Error(
-                    value::encode_exact_to_string(error).into_bytes(),
-                )),
+                Some(Raised::Error(error)) => value::encode_exact_to_string(error)
+                    .ok()
+                    .map(|text| GroupOutcome::Error(text.into_bytes())),
                 _ => None,
             }
         });
@@ -1768,8 +1772,13 @@ export! {
                 runtime.error = Some(format!("handle {handle} is not live"));
                 return NO_HANDLE;
             };
-            let encoded = value::encode_exact_to_string(v);
-            runtime.handles.put(RValue::Str(encoded.into()))
+            match value::encode_exact_to_string(v) {
+                Ok(encoded) => runtime.handles.put(RValue::Str(encoded.into())),
+                Err(error) => {
+                    runtime.error = Some(error.0);
+                    NO_HANDLE
+                }
+            }
         })
     }
 }
@@ -2976,6 +2985,17 @@ mod tests {
             let replayed_err = rt_catch();
             assert_eq!(call(op::set_pred, &[replayed_err]), TRUE);
             assert_eq!(call(op::eq, &[replayed_err, err_set]), TRUE);
+
+            // A value that holds a future's failure not yet read cannot be stored: nothing is
+            // recorded, and the body runs again rather than replay a value in its place.
+            let deferred = with(|runtime| {
+                runtime.handles.put(RValue::Vector(
+                    vec![RValue::DeferredError(Box::new(RValue::Str("boom".into())))].into(),
+                ))
+            });
+            assert_eq!(rt_group_enter(5, std::ptr::null(), 0), 0);
+            rt_group_exit(5, std::ptr::null(), 0, deferred);
+            assert_eq!(rt_group_enter(5, std::ptr::null(), 0), 0);
 
             // A body that suspended has no outcome.
             assert_eq!(rt_group_enter(3, std::ptr::null(), 0), 0);

@@ -253,6 +253,12 @@ Futures, and a mapping form with `:parallelism`, are parallel bodies. They
 always give what running them in order gives. Whether their calls overlap is
 the embedder's choice: they do where effects have a `start` import.
 
+A future's failure is raised where `@` reads it, and a handler there may
+catch it. A future that nothing in its `let` reads is read once the `let`
+has its value: its failure fails the `let` there, after what the `let`
+did, and validation warns of it (`W098`). A future read only on a path the
+run does not take is not read, and its failure is not raised.
+
 - A **start import** has the call import's parameters without `out`, and
   returns a ticket: a 32-bit integer the host chooses.
 - The module then imports two more functions, from the module `runtara`:
@@ -279,7 +285,9 @@ the embedder's choice: they do where effects have a `start` import.
 ### Deadlines
 
 `^{:timeout-ms n}` on a `loop`, a `future`, or a mapping form over an effect is a
-deadline around it.
+deadline around it. `n` is a positive whole number of milliseconds: `0` or
+less is refused when the deadline is entered, before any call under it, and
+validation refuses a constant one (`E147`).
 
 - On entry the module calls the effect declared as the clock, as it calls
   any effect, and adds `n`: that is the expiry. Under a durable plug the

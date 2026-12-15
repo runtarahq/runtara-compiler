@@ -262,7 +262,8 @@ pub fn language_reference() -> String {
          deadline. Nothing limits how long \
          a loop runs. There is no recursion. Parallel work is \
          `(let [a ^{:id \"...\"} (future ...) b (future ...)] {:a @a :b @b})`: the futures of one `let` run \
-         together, each read with `@`. A future that is one step is that step, and takes one \
+         together, each read with `@`, where its failure is raised. A future never read fails \
+         its `let` when the `let` ends, if it failed. A future that is one step is that step, and takes one \
          `:id`: on the `future` or on the step, not both.\n\n\
          Literals include arbitrary-precision integers (`1N`) and regex literals (`#\"...\"`, \
          accepted only as the delimiter of `str/split`). Some expressions are refused: NaN, \

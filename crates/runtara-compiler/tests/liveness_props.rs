@@ -268,7 +268,7 @@ proptest! {
                 json!({"n": 12345, "extra": [1, 2]}),
             )
             .expect("decodes");
-            let alt_bytes = runtara_lisp_rt::value::encode_exact_to_string(&alt_rval);
+            let alt_bytes = runtara_lisp_rt::value::encode_exact_to_string(&alt_rval).expect("a value with an exact form");
             let alt_val = encode_value(&meta, alt_bytes.as_bytes());
             alt_host.store.insert(key, alt_val);
             let (alt_ended, alt_host) =
@@ -297,7 +297,7 @@ proptest! {
             let meta = group_meta(&s2.kind, s2.effect.as_deref());
             let err_rval =
                 runtara_lisp_rt::value::decode_owned(json!({"code": "FAIL_S2"})).expect("decodes");
-            let err_bytes = runtara_lisp_rt::value::encode_exact_to_string(&err_rval);
+            let err_bytes = runtara_lisp_rt::value::encode_exact_to_string(&err_rval).expect("an error with an exact form");
             err_host.store.insert(
                 b"s2".to_vec(),
                 runtara_plug_durable::encode_error(&meta, err_bytes.as_bytes()),

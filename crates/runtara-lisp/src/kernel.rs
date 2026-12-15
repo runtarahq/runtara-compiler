@@ -673,7 +673,18 @@ impl<'a> ExpandCtx<'a> {
                         }
                     }
                 } else {
-                    self.expand_do(args)
+                    // A helper this expansion was not given: the call has no meaning here, and
+                    // fails rather than stand for one of its arguments. A workflow is expanded
+                    // with its helpers, so this is reached only by an expansion without them.
+                    KExpr::Pure {
+                        op: PureOp::Fail,
+                        args: vec![Spanned::new(
+                            KExpr::Lit(Lit::Str(format!(
+                                "`{name}` is a `defn-` helper, and this expansion was not given it"
+                            ))),
+                            Span::default(),
+                        )],
+                    }
                 }
             }
             Expr::Coll {
@@ -1152,6 +1163,23 @@ fn all_derefs(e: &KExpr, group: &str, out: &mut std::collections::BTreeSet<Strin
     }
 }
 
+/// `@future`: the read of one future of the group bound to `group`.
+fn future_deref(group: &str, future: String, span: Span) -> KExpr {
+    KExpr::Pure {
+        op: PureOp::Deref,
+        args: vec![Spanned::new(
+            KExpr::Pure {
+                op: PureOp::Get,
+                args: vec![
+                    Spanned::new(KExpr::Ref(group.to_string()), span),
+                    Spanned::new(KExpr::Lit(Lit::Keyword(future)), span),
+                ],
+            },
+            span,
+        )],
+    }
+}
+
 fn derefs(e: &KExpr, group: &str) -> std::collections::BTreeSet<String> {
     let mut out = std::collections::BTreeSet::new();
     all_derefs(e, group, &mut out);
@@ -1269,8 +1297,45 @@ fn futures_let(mut bindings: Vec<LetBinding<KExpr>>, body: Spanned<KExpr>, span:
         after = segment;
     }
 
+    // The futures nothing reads: a failure of one would otherwise pass unseen, and the `let`
+    // succeed. Each is read once the `let` has its value, so its failure fails the `let`
+    // there, after what the `let` did; one that succeeded is read for nothing.
+    let mut read = std::collections::BTreeSet::new();
+    for b in &tail {
+        all_derefs(&b.value.node, &name, &mut read);
+        for d in b.pattern.default_exprs() {
+            all_derefs(&d.node, &name, &mut read);
+        }
+    }
+    all_derefs(&body.node, &name, &mut read);
+    let unread: Vec<String> = branches
+        .iter()
+        .map(|b| b.name.node.clone())
+        .filter(|n| n != MAIN_BRANCH && !read.contains(n))
+        .collect();
+
     // What follows the group, with later groups handled in turn.
-    let rest = Spanned::new(futures_let(tail, body, span), span);
+    let mut rest = Spanned::new(futures_let(tail, body, span), span);
+    if !unread.is_empty() {
+        let value = format!("{name}__value");
+        let mut reads = vec![LetBinding {
+            pattern: LetPattern::Ident(Spanned::new(value.clone(), span)),
+            value: rest,
+        }];
+        for future in unread {
+            reads.push(LetBinding {
+                pattern: LetPattern::Wildcard(span),
+                value: Spanned::new(future_deref(&name, future, span), span),
+            });
+        }
+        rest = Spanned::new(
+            KExpr::Let {
+                bindings: reads,
+                body: Box::new(Spanned::new(KExpr::Ref(value), span)),
+            },
+            span,
+        );
+    }
     bindings.push(group);
     bindings.extend(after);
     KExpr::Let {
