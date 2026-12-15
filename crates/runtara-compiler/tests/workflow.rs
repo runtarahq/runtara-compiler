@@ -10,7 +10,7 @@ use runtara_compiler::workflow::{
     CompileError, Compiled, compile, compile_kernel, compile_kernel_carrying, compile_with,
 };
 use runtara_lisp::EffectName;
-use runtara_lisp_forms::{EffectCall, GExpr, Handler, LowerError, Step};
+use runtara_lisp_forms::{EffectCall, GExpr, Handler, IdFrom, LowerError, Step};
 use runtara_test_host::forms::TestForms;
 use runtara_test_host::{Answer, Ended, Host, declarations, run};
 use serde_json::{Value, json};
@@ -93,10 +93,10 @@ fn the_description_names_steps_sites_and_imports() {
         json!({
             "steps": [
                 {"stepId": "order", "kind": "store/get-order", "effect": "store/get-order",
-                 "name": null, "path": [], "parent": null, "named": true,
+                 "name": null, "path": [], "parent": null, "idFrom": "name",
                  "continuationOf": null, "resultUsed": true, "caught": false},
                 {"stepId": "log", "kind": "Log", "effect": "runtara.core/log",
-                 "name": null, "path": [], "parent": null, "named": false,
+                 "name": null, "path": [], "parent": null, "idFrom": "derived",
                  "continuationOf": null, "resultUsed": false, "caught": false},
             ],
             "sites": [
@@ -380,7 +380,7 @@ fn what_does_not_compile_says_why() {
             kind: "Get".to_string(),
             effect: None,
             name: None,
-            named: true,
+            id_from: IdFrom::Name,
         }),
         handler: None,
         body: Box::new(call("store/get-order", "id", GExpr::string("x"))),
@@ -492,7 +492,7 @@ fn a_named_group_records_its_outcome_after_its_handler() {
             kind: "Guarded".to_string(),
             effect: None,
             name: None,
-            named: true,
+            id_from: IdFrom::Name,
         }),
         handler: Some(Handler {
             error: "e".to_string(),
@@ -551,7 +551,7 @@ fn a_named_group_whose_handler_fails_records_that_error() {
             kind: "Guarded".to_string(),
             effect: None,
             name: None,
-            named: true,
+            id_from: IdFrom::Name,
         }),
         handler: Some(Handler {
             error: "e".to_string(),
@@ -899,7 +899,7 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
             kind: "store/get-order".to_string(),
             effect: Some("store/get-order".to_string()),
             name: None,
-            named: true,
+            id_from: IdFrom::Name,
         })
     };
 

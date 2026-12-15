@@ -8,7 +8,7 @@ use runtara_lisp::{
     EffectDeclaration, EffectDeclarations, EffectImports, EffectName, EffectSignature, ImportName,
     parse_workflow,
 };
-use runtara_lisp_forms::{GExpr, LowerError, lower_workflow};
+use runtara_lisp_forms::{GExpr, IdFrom, LowerError, lower_workflow};
 
 /// Declarations as an embedder would write them: each effect's name, the inputs a call
 /// gives by position, and its kind of step.
@@ -222,14 +222,14 @@ fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
     };
     let step = step.unwrap();
     assert_eq!(
-        (step.id.as_str(), step.name.as_deref(), step.named),
-        ("nap", Some("A short nap"), true)
+        (step.id.as_str(), step.name.as_deref(), step.id_from),
+        ("nap", Some("A short nap"), IdFrom::Name)
     );
-    // A step with no name is named after its effect, and says it has no name.
+    // A step with no name is named after its effect, and says its ID was derived.
     let GExpr::Group { step, .. } = lower(&workflow("(wf/delay 5)")).unwrap() else {
         panic!("not a group");
     };
-    assert!(!step.unwrap().named);
+    assert_eq!(step.unwrap().id_from, IdFrom::Derived);
     // An `:id` that is no step ID is refused, with the nearest one that is.
     let error = lower(&workflow("(wf/delay 5 {:id \"Long Nap!\"})")).unwrap_err();
     assert!(

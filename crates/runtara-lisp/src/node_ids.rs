@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use runtara_durable_keys::{normalize_step_id, numbered_step_id};
+pub use runtara_lisp_rt::tables::IdFrom;
 
 use crate::ast::*;
 use crate::span::{Span, Spanned};
@@ -130,8 +131,8 @@ impl NodeIdMap {
         self.options
     }
 
-    /// Whether the construct with this id was given it from a name, not numbered after its
-    /// kind.
+    /// Whether the construct with this id was given it from a name (an `:id`, or the name it
+    /// is bound to), not made from what it is. It says nothing of a `:name`.
     pub fn is_named(&self, id: &str) -> bool {
         self.named.contains(id)
     }
@@ -681,12 +682,13 @@ impl NodeIdMap {
     }
 }
 
-/// A step's id, and whether it was made from a name.
+/// A step's id, and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepId {
     pub id: String,
-    /// Made from the step's `:id` or the name it is bound to, not from what it does.
-    pub named: bool,
+    /// [`IdFrom::Name`] where the id was made from the step's `:id` or the name it is bound
+    /// to, [`IdFrom::Derived`] where it was made from what the step does.
+    pub id_from: IdFrom,
     /// The id the step asks for, where another step has it ([`NodeIdMap::clash`]): `id` is
     /// then numbered, which no compiled program has.
     pub clash: Option<String>,
@@ -716,7 +718,11 @@ pub fn step_ids(wf: &LispWorkflow) -> std::collections::BTreeMap<(usize, usize),
             map.span(id).map(|span| {
                 let step = StepId {
                     id: id.clone(),
-                    named: map.is_named(id),
+                    id_from: if map.is_named(id) {
+                        IdFrom::Name
+                    } else {
+                        IdFrom::Derived
+                    },
                     clash: map.clash(id).map(str::to_string),
                 };
                 ((span.start, span.end), step)
@@ -846,20 +852,20 @@ mod tests {
     (store/reserve {:sku "a"})))"#,
         )
         .unwrap();
-        let mut steps: Vec<(String, bool)> = step_ids(&wf)
+        let mut steps: Vec<(String, IdFrom)> = step_ids(&wf)
             .into_values()
-            .map(|s| (s.id, s.named))
+            .map(|s| (s.id, s.id_from))
             .collect();
         steps.sort_unstable();
         let expected = [
-            ("order-total", true),
-            ("order-total-2", true),
-            ("reserve", false),
-            ("valid", true),
+            ("order-total", IdFrom::Name),
+            ("order-total-2", IdFrom::Name),
+            ("reserve", IdFrom::Derived),
+            ("valid", IdFrom::Name),
         ];
-        let expected: Vec<(String, bool)> = expected
+        let expected: Vec<(String, IdFrom)> = expected
             .iter()
-            .map(|(id, named)| (id.to_string(), *named))
+            .map(|(id, from)| (id.to_string(), *from))
             .collect();
         assert_eq!(steps, expected);
     }
@@ -1208,18 +1214,18 @@ mod tests {
     [@a @b]))"#,
         )
         .unwrap();
-        let mut steps: Vec<(String, bool, Option<String>)> = step_ids(&wf)
+        let mut steps: Vec<(String, IdFrom, Option<String>)> = step_ids(&wf)
             .into_values()
-            .map(|s| (s.id, s.named, s.clash))
+            .map(|s| (s.id, s.id_from, s.clash))
             .collect();
         steps.sort_unstable();
         assert_eq!(
             steps,
             [
-                ("a".to_string(), true, None),
-                ("b".to_string(), true, None),
-                ("send".to_string(), false, None),
-                ("x".to_string(), true, None),
+                ("a".to_string(), IdFrom::Name, None),
+                ("b".to_string(), IdFrom::Name, None),
+                ("send".to_string(), IdFrom::Derived, None),
+                ("x".to_string(), IdFrom::Name, None),
             ]
         );
     }

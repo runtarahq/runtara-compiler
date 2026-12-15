@@ -391,7 +391,7 @@ impl<'d> Module<'d> {
             name: step.name.clone(),
             path: path.to_vec(),
             parent,
-            named: step.named,
+            id_from: step.id_from,
             continuation_of: None,
             result_used: liveness.result_used,
             caught: liveness.caught,

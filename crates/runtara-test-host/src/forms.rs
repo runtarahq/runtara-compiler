@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use runtara_lisp::pure_expr::PureExprOp;
 use runtara_lisp::{EffectDeclarations, EffectName, parse_workflow};
 use runtara_lisp_forms::{
-    Arg, EffectCall, FormCall, Forms, GBinding, GExpr, GPattern, Handler, LowerError, Step,
+    Arg, EffectCall, FormCall, Forms, GBinding, GExpr, GPattern, Handler, IdFrom, LowerError, Step,
     lower_workflow_with,
 };
 use serde_json::json;
@@ -133,7 +133,7 @@ impl TestForms<'_> {
                     kind: call.step.kind.clone(),
                     effect: call.step.effect.clone(),
                     name: None,
-                    named: false,
+                    id_from: IdFrom::Derived,
                 }),
                 handler: Some(Handler {
                     error: "__failure".to_string(),
