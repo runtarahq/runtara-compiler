@@ -2,7 +2,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source spans and structured diagnostics for the Lisp-subset DSL PoC.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use serde::{Deserialize, Serialize};
+
+static NEXT_NODE_ID: AtomicU32 = AtomicU32::new(1);
+
+/// Unique, clone-preserving identity for an AST node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct NodeId(pub u32);
+
+impl NodeId {
+    pub fn fresh() -> Self {
+        Self(NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Byte-offset and 1-based line/column span in a Lisp source string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -37,22 +51,36 @@ impl Span {
     }
 }
 
-/// An AST or syntax node paired with its source span.
-#[derive(Debug, Clone, PartialEq)]
+/// An AST or syntax node paired with its source span and stable [`NodeId`].
+#[derive(Debug, Clone)]
 pub struct Spanned<T> {
     pub node: T,
     pub span: Span,
+    pub id: NodeId,
 }
 
+impl<T: PartialEq> PartialEq for Spanned<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.span == other.span
+    }
+}
+
+impl<T: Eq> Eq for Spanned<T> {}
+
 impl<T> Spanned<T> {
-    pub const fn new(node: T, span: Span) -> Self {
-        Self { node, span }
+    pub fn new(node: T, span: Span) -> Self {
+        Self {
+            node,
+            span,
+            id: NodeId::fresh(),
+        }
     }
 
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Spanned<U> {
         Spanned {
             node: f(self.node),
             span: self.span,
+            id: self.id,
         }
     }
 }

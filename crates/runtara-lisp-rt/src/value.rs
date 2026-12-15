@@ -33,6 +33,9 @@ pub enum RValue {
     Vector(RVector),
     Set(RSet),
     Map(RMap),
+    /// A failure captured from a `future` branch, to be raised when dereferenced (`@f`).
+    /// Cannot be constructed by user Lisp code or decoded from JSON.
+    DeferredError(Box<RValue>),
 }
 
 /// An error a value operation reports; the evaluator wraps it with the operation's name.
@@ -939,6 +942,7 @@ pub fn hasheq(v: &RValue) -> i32 {
             });
             mix_coll_hash(hash, n)
         }
+        RValue::DeferredError(err) => mix_coll_hash(hasheq(err), 1),
     }
 }
 
@@ -956,6 +960,7 @@ fn type_name(v: &RValue) -> &'static str {
         RValue::Vector(_) => "vector",
         RValue::Set(_) => "set",
         RValue::Map(_) => "map",
+        RValue::DeferredError(_) => "deferred-error",
     }
 }
 
@@ -977,7 +982,7 @@ impl RValue {
     }
 }
 
-/// Numeric comparison across longs, doubles and big integers (`Numbers.compare`).
+/// Numeric comparison across longs, doubles and big integers.
 pub fn compare_numbers(a: &RValue, b: &RValue) -> VResult<Ordering> {
     use RValue::*;
     Ok(match (a, b) {
@@ -985,10 +990,11 @@ pub fn compare_numbers(a: &RValue, b: &RValue) -> VResult<Ordering> {
         (Long(x), BigInt(y)) => num_bigint::BigInt::from(*x).cmp(y),
         (BigInt(x), Long(y)) => x.cmp(&num_bigint::BigInt::from(*y)),
         (BigInt(x), BigInt(y)) => x.cmp(y),
-        (x, y) if x.is_number() && y.is_number() => {
-            let (p, q) = (to_f64(x), to_f64(y));
-            p.partial_cmp(&q).unwrap_or(Ordering::Equal)
-        }
+        (Double(x), Double(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Long(x), Double(y)) => compare_bigint_double(&num_bigint::BigInt::from(*x), *y),
+        (Double(x), Long(y)) => compare_bigint_double(&num_bigint::BigInt::from(*y), *x).reverse(),
+        (BigInt(x), Double(y)) => compare_bigint_double(x, *y),
+        (Double(x), BigInt(y)) => compare_bigint_double(y, *x).reverse(),
         _ => {
             return err(format!(
                 "cannot compare {} with {}",
@@ -997,6 +1003,36 @@ pub fn compare_numbers(a: &RValue, b: &RValue) -> VResult<Ordering> {
             ));
         }
     })
+}
+
+/// Exact comparison between an arbitrary-precision integer and an `f64`, agreeing with
+/// [`equiv`] without precision loss or overflow to NaN.
+fn compare_bigint_double(i: &num_bigint::BigInt, f: f64) -> Ordering {
+    use num_traits::FromPrimitive;
+    if f.is_nan() {
+        return Ordering::Equal;
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let trunc = num_bigint::BigInt::from_f64(f.trunc()).expect("finite truncated f64 fits BigInt");
+    match i.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = f.fract();
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
 }
 
 pub fn to_f64(v: &RValue) -> f64 {
@@ -1118,6 +1154,7 @@ fn pr_into(out: &mut String, v: &RValue) {
             }
             out.push('}');
         }
+        RValue::DeferredError(_) => out.push_str("<deferred-error>"),
     }
 }
 
@@ -1419,6 +1456,9 @@ pub fn encode_into(out: &mut String, v: &RValue) -> VResult<()> {
             }
             out.push('}');
         }
+        RValue::DeferredError(_) => {
+            return err("a deferred error cannot be encoded as JSON");
+        }
     }
     Ok(())
 }
@@ -1461,6 +1501,9 @@ pub fn encode(v: &RValue) -> VResult<Value> {
                 }
             }
             Value::Object(obj)
+        }
+        RValue::DeferredError(_) => {
+            return err("a deferred error cannot be encoded as JSON");
         }
     })
 }
@@ -1704,6 +1747,7 @@ pub fn encode_exact(v: &RValue) -> Value {
             obj.insert("~m".to_string(), Value::Array(entries));
             Value::Object(obj)
         }
+        RValue::DeferredError(_) => Value::Null,
     }
 }
 
@@ -1787,6 +1831,7 @@ fn encode_exact_into(out: &mut String, v: &RValue) {
             });
             out.push_str("]}");
         }
+        RValue::DeferredError(_) => out.push_str("null"),
     }
 }
 
@@ -1823,7 +1868,9 @@ pub fn decode_exact_owned(v: Value) -> VResult<RValue> {
             {
                 return Ok(RValue::Double(f));
             }
-            if let Some(entries) = obj.remove("~m") {
+            if obj.len() == 1
+                && let Some(entries) = obj.remove("~m")
+            {
                 let Value::Array(entries) = entries else {
                     return err("a carried map must be an array");
                 };
@@ -1888,7 +1935,9 @@ pub fn decode_exact(v: &Value) -> VResult<RValue> {
             {
                 return Ok(RValue::Double(f));
             }
-            if let Some(entries) = obj.get("~m") {
+            if obj.len() == 1
+                && let Some(entries) = obj.get("~m")
+            {
                 let entries = entries
                     .as_array()
                     .ok_or_else(|| ValueError("a carried map must be an array".into()))?;
@@ -2150,5 +2199,54 @@ mod tests {
         assert!(matches!(decode(&z).unwrap(), RValue::Set(_)), "{z}");
         assert_eq!(carried_child(&carried, "a").unwrap(), serde_json::json!(2));
         assert!(carried_child(&carried, "missing").is_none());
+    }
+
+    #[test]
+    fn compare_numbers_is_exact_across_integers_bigints_and_doubles() {
+        let huge = RValue::BigInt(BigInt::from(10u64).pow(400));
+        let neg_huge = RValue::BigInt(-BigInt::from(10u64).pow(400));
+        assert_eq!(
+            compare_numbers(&huge, &RValue::Double(1.0)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Double(1.0), &huge).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numbers(&neg_huge, &RValue::Double(1.0)).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numbers(
+                &RValue::Long(9_007_199_254_740_993),
+                &RValue::Double(9_007_199_254_740_992.0)
+            )
+            .unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(0), &RValue::Double(-0.5)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(-1), &RValue::Double(-1.5)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(-2), &RValue::Double(-1.5)).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(0), &RValue::Double(-0.0)).unwrap(),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn decode_exact_rejects_carried_map_with_extra_keys() {
+        let bad = serde_json::json!({"~m": [], "extra": 1});
+        assert!(decode_exact(&bad).is_err());
+        assert!(decode_exact_owned(bad).is_err());
     }
 }

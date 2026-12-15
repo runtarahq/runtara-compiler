@@ -42,7 +42,6 @@ fn setup_tables(effect: &str, kind: &str) {
             path: Vec::new(),
             parent: None,
             id_from: tables::IdFrom::Name,
-            continuation_of: None,
             result_used: true,
             caught: false,
         }],

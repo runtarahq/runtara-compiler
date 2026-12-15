@@ -8,5 +8,5 @@ pub mod general;
 pub mod lower;
 
 pub use forms::{Arg, FormCall, Forms, NoForms};
-pub use general::{EffectCall, GBinding, GExpr, GPattern, Handler, IdFrom, Step};
+pub use general::{EffectCall, GBinding, GExpr, GPattern, Handler, IdFrom, ParallelBody, Step};
 pub use lower::{LowerError, lower_workflow, lower_workflow_with};

@@ -11,5 +11,5 @@
                            b (future (mail/send {:to "ops@example.test" :subject (str "Order " id)}))]
                        {:order (:total @a) :msg (:messageId @b)}))
                    (:ids data))
-        _    (wf/delay 60000 {:id "wait-batch"})]
+        _    ^{:id "wait-batch"} (wf/delay 60000)]
     {:version 1 :rows rows}))

@@ -55,17 +55,35 @@ fn walk_pattern_reverse(
                 live.remove(name);
             }
         }
-        GPattern::Keys { keys, defaults } => {
+        GPattern::Keys {
+            keys,
+            defaults,
+            as_name,
+        } => {
             for k in keys {
                 if k != "_" {
                     live.remove(k);
                 }
             }
+            if let Some(a) = as_name
+                && a != "_"
+            {
+                live.remove(a);
+            }
             for default in defaults.values() {
                 live.extend(walk(default, true, caught, out));
             }
         }
-        GPattern::Vector { items, rest } => {
+        GPattern::Vector {
+            items,
+            rest,
+            as_name,
+        } => {
+            if let Some(a) = as_name
+                && a != "_"
+            {
+                live.remove(a);
+            }
             if let Some(r) = rest {
                 walk_pattern_reverse(r, caught, out, live);
             }
@@ -102,15 +120,6 @@ fn walk(
             for (k, v) in entries {
                 live.extend(walk(k, true, caught, out));
                 live.extend(walk(v, true, caught, out));
-            }
-            live
-        }
-        GExpr::GetKey {
-            target, default, ..
-        } => {
-            let mut live = walk(target, true, caught, out);
-            if let Some(d) = default {
-                live.extend(walk(d, used, caught, out));
             }
             live
         }
@@ -154,7 +163,7 @@ fn walk(
             }
             live
         }
-        GExpr::Iterate { bindings, body } => {
+        GExpr::Loop { bindings, body, .. } => {
             let mut live = walk(body, used, caught, out);
             for binding in bindings.iter().rev() {
                 walk_pattern_reverse(&binding.pattern, caught, out, &mut live);
@@ -186,24 +195,6 @@ fn walk(
             live.extend(walk(body, used, caught, out));
             live
         }
-        GExpr::Loop {
-            prev,
-            index,
-            condition,
-            body,
-            ..
-        } => {
-            let mut cond_live = walk(condition, true, caught, out);
-            let mut body_live = walk(body, true, caught, out);
-            cond_live.remove(prev);
-            body_live.remove(prev);
-            if let Some(idx) = index {
-                cond_live.remove(idx);
-                body_live.remove(idx);
-            }
-            cond_live.extend(body_live);
-            cond_live
-        }
         GExpr::Each {
             item,
             index,
@@ -222,8 +213,11 @@ fn walk(
         }
         GExpr::Parallel { bodies } => {
             let mut live = HashSet::new();
-            for (_, body) in bodies {
-                live.extend(walk(body, used, caught, out));
+            for b in bodies {
+                // Branches with `defer_error: true` are caught internally by `emit.rs`
+                // (wrapping failures in `RValue::DeferredError`), so steps inside them
+                // are caught even without an enclosing `GExpr::Group { handler: Some(_) }`.
+                live.extend(walk(&b.body, used, caught || b.defer_error, out));
             }
             live
         }

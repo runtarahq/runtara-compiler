@@ -159,7 +159,7 @@ fn compile_workflow(path: &Path, runtime: &[u8]) -> Result<Vec<u8>, String> {
 fn compile_expression(text: &str, runtime: &[u8]) -> Result<Vec<u8>, String> {
     let parsed =
         parse_expr(text).map_err(|d| format!("{}:{}: {}", d.span.line, d.span.col, d.message))?;
-    let context = EvalContext::workflow(json!({}), json!({}), json!({}));
+    let context = EvalContext::workflow();
     let ir = lower_pure_expr(&parsed.node, &context).map_err(|e| e.to_string())?;
     let runtime = Runtime::parse(runtime).map_err(|e| e.to_string())?;
     let linked = pure::compile(&runtime, &[("run", &ir)]).map_err(|e| e.to_string())?;

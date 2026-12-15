@@ -293,7 +293,7 @@ fn positional_arguments_are_checked_against_the_declaration() {
         validate_workflow(&parse_workflow(&src).unwrap(), Some(&effects))
     };
     assert!(check("(clock/sleep 100)").is_empty());
-    assert!(check("(clock/sleep 100 {:id \"nap\"})").is_empty());
+    assert!(check("^{:id \"nap\"} (clock/sleep 100)").is_empty());
     // The required input is positional, and is not given.
     assert_eq!(codes(&check("(clock/sleep)")), ["E022"]);
     // More arguments than the declaration names.
@@ -321,7 +321,7 @@ fn a_function_given_to_a_call_is_an_embedder_s_form_or_an_error() {
     let src = workflow(
         "[store :as store]",
         "{:name \"x\"}",
-        "(let [o (store/get-order {:id (:id data)} {:on-error (fn [err] (:code err))})] o)",
+        "(let [o ^{:on-error (fn [err] (:code err))} (store/get-order {:id (:id data)})] o)",
     );
     let wf = parse_workflow(&src).unwrap();
     // An effect takes values: with no form to take it, the function is refused.
@@ -329,10 +329,16 @@ fn a_function_given_to_a_call_is_an_embedder_s_form_or_an_error() {
     assert_eq!(codes(&found), ["E024"], "{found:#?}");
     assert!(src[found[0].span.start..found[0].span.end].starts_with("(fn [err]"));
 
-    // The embedder says which calls its forms take. Those are not checked against a
-    // declaration, and what is inside them still is.
+    // The embedder says how its forms handle a call: a wrapping form still validates the
+    // underlying effect, its arity, and its required inputs while allowing functions in
+    // consumed options.
     let takes = |call: &runtara_lisp::ast::EffectCallExpr| {
-        call.options.iter().any(|(key, _)| key == "on-error")
+        call.options
+            .iter()
+            .any(|(key, _)| key == "on-error" || key == "max-retries")
+            .then_some(runtara_lisp_analysis::FormKind::Wraps {
+                consumed_options: &["on-error", "max-retries", "retry-delay-ms"],
+            })
     };
     let options = ValidationOptions {
         effects: Some(&effects()),
@@ -341,10 +347,37 @@ fn a_function_given_to_a_call_is_an_embedder_s_form_or_an_error() {
     };
     assert!(validate_workflow_with(&wf, &options).is_empty());
 
+    // Wrapping a call with `:max-retries` still catches undeclared effects and missing
+    // required inputs!
+    let bad_retried = workflow(
+        "[store :as store]",
+        "{:name \"x\"}",
+        "(let [o ^{:max-retries 2} (store/get-order {:wrong 1})] o)",
+    );
+    let found = validate_workflow_with(&parse_workflow(&bad_retried).unwrap(), &options);
+    assert_eq!(codes(&found), ["E022"], "{found:#?}");
+
+    let undeclared_retried = workflow(
+        "[store :as store]",
+        "{:name \"x\"}",
+        "(let [o ^{:max-retries 2} (store/no-such-op {:id 1})] o)",
+    );
+    let found = validate_workflow_with(&parse_workflow(&undeclared_retried).unwrap(), &options);
+    assert_eq!(codes(&found), ["E021"], "{found:#?}");
+
+    // Non-consumed option with a function is still rejected with E024.
+    let bad_fn_opt = workflow(
+        "[store :as store]",
+        "{:name \"x\"}",
+        "(let [o ^{:max-retries 2 :other (fn [x] x)} (store/get-order {:id 1})] o)",
+    );
+    let found = validate_workflow_with(&parse_workflow(&bad_fn_opt).unwrap(), &options);
+    assert_eq!(codes(&found), ["E024"], "{found:#?}");
+
     let unbound = workflow(
         "[store :as store]",
         "{:name \"x\"}",
-        "(let [o (store/get-order {:id 1} {:on-error (fn [err] (:code nobody))})] o)",
+        "(let [o ^{:on-error (fn [err] (:code nobody))} (store/get-order {:id 1})] o)",
     );
     let found = validate_workflow_with(&parse_workflow(&unbound).unwrap(), &options);
     assert_eq!(codes(&found), ["L031"], "{found:#?}");
@@ -355,12 +388,14 @@ fn a_function_given_to_a_call_formats_as_written_and_its_reads_are_the_step_s() 
     let src = workflow(
         "[store :as store] [mail :as mail]",
         "{:name \"x\"}",
-        "(let [who (:owner data)\n        o (store/get-order {:id 1} {:on-error (fn [err] (mail/send {:to who :why (:code err)} {:id \"tell\"}))})]\n    o)",
+        "(let [who (:owner data)\n        o ^{:on-error (fn [err] ^{:id \"tell\"} (mail/send {:to who :why (:code err)}))} (store/get-order {:id 1})]\n    o)",
     );
     let wf = parse_workflow(&src).unwrap();
     let formatted = runtara_lisp_analysis::format_workflow(&wf);
     assert!(
-        formatted.contains("{:on-error (fn [err] (mail/send {:to who :why (:code err)}"),
+        formatted.contains(
+            "^{:on-error (fn [err] ^{:id \"tell\"} (mail/send {:to who :why (:code err)}))}"
+        ),
         "{formatted}"
     );
     let reparsed = parse_workflow(&formatted).unwrap();
@@ -378,4 +413,45 @@ fn a_function_given_to_a_call_formats_as_written_and_its_reads_are_the_step_s() 
     };
     assert_eq!(producer("err"), Some("o"));
     assert!(producer("who").is_some(), "{reads:#?}");
+}
+
+#[test]
+fn run_destructured_defaults_can_read_ctx_variables_in_validation_and_dataflow() {
+    let src = r#"(ns t)
+(def config {:name "T" :variables {:default_limit {:type :integer :value 20}}})
+(defn run [{:keys [limit] :or {limit (:default_limit variables)}} {:keys [variables]}]
+  limit)"#;
+    let wf = parse_workflow(src).unwrap();
+    let diags = validate_workflow(&wf, None);
+    assert!(diags.is_empty(), "{diags:#?}");
+
+    let flow = runtara_lisp_analysis::dataflow::analyze_dataflow(&wf);
+    let start_reads = &flow.reads_by_node["start"];
+    assert!(
+        start_reads
+            .iter()
+            .any(|r| r.binding == "variables" && r.path == ["default_limit"]),
+        "{start_reads:#?}"
+    );
+}
+
+#[test]
+fn form_only_required_namespace_does_not_fail_e020() {
+    let src = workflow(
+        "[flow :as flow] [store :as store]",
+        "{:name \"x\"}",
+        "^{:id \"both\"} (flow/twice (fn [n] (store/get-order {:id n})))",
+    );
+    let wf = parse_workflow(&src).unwrap();
+    let form_kind = |call: &runtara_lisp::ast::EffectCallExpr| {
+        (call.namespace == "flow").then_some(runtara_lisp_analysis::FormKind::Replaces)
+    };
+    let effects = effects();
+    let options = ValidationOptions {
+        effects: Some(&effects),
+        forms: Some(&form_kind),
+        ..ValidationOptions::default()
+    };
+    let diags = validate_workflow_with(&wf, &options);
+    assert!(diags.is_empty(), "{diags:#?}");
 }

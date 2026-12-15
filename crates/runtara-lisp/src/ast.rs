@@ -68,7 +68,7 @@ pub enum Parallelism {
 /// Pure predicate on a schema field (`:visible-when (fn [form] ...)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaCondition {
-    pub param: Spanned<String>,
+    pub param: LetPattern,
     pub body: Box<Spanned<Expr>>,
 }
 
@@ -79,6 +79,11 @@ impl SchemaCondition {
     /// `(not= (:sibling r) value)` (either argument order), or `(:sibling r)`
     /// (the sibling is `true`). `None` for any other condition.
     pub fn to_field_condition(&self) -> Option<Value> {
+        let form_name = match &self.param {
+            LetPattern::Ident(s) => Some(s.node.as_str()),
+            LetPattern::Keys { as_name, .. } => as_name.as_ref().map(|s| s.node.as_str()),
+            _ => None,
+        };
         let sibling = |expr: &Expr| -> Option<String> {
             match expr {
                 Expr::KeywordLookup {
@@ -86,9 +91,7 @@ impl SchemaCondition {
                     target,
                     default: None,
                 } => match &target.node {
-                    Expr::Path(p) if p.root == self.param.node && p.segments.is_empty() => {
-                        Some(key.clone())
-                    }
+                    Expr::Var(name) if form_name.is_some_and(|n| name == n) => Some(key.clone()),
                     _ => None,
                 },
                 _ => None,
@@ -264,30 +267,6 @@ impl MapKey {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Keyword(s) | Self::Str(s) => s.as_str(),
-        }
-    }
-}
-
-/// Dot-separated lexical path (e.g. `data.orderId`, `order.customer.name`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathExpr {
-    pub root: String,
-    pub segments: Vec<String>,
-}
-
-impl PathExpr {
-    pub fn from_symbol(sym: &str) -> Self {
-        let mut parts = sym.split('.');
-        let root = parts.next().unwrap_or("").to_string();
-        let segments = parts.map(str::to_string).collect();
-        Self { root, segments }
-    }
-
-    pub fn to_dotted(&self) -> String {
-        if self.segments.is_empty() {
-            self.root.clone()
-        } else {
-            format!("{}.{}", self.root, self.segments.join("."))
         }
     }
 }
@@ -779,6 +758,8 @@ impl PureOp {
             "keys" => Self::Keys,
             "vals" => Self::Vals,
             "last" => Self::Last,
+            "first" => Self::First,
+            "second" => Self::Second,
             "rest" => Self::Rest,
             "nth" => Self::Nth,
             "take" => Self::Take,
@@ -796,6 +777,10 @@ impl PureOp {
             "integer?" => Self::IntegerPred,
             "int?" => Self::IntPred,
             "double?" => Self::DoublePred,
+            "name" => Self::Name,
+            "keyword" => Self::KeywordFn,
+            "set" => Self::SetFn,
+            "vec" => Self::VecFn,
             "==" => Self::NumEq,
             "+" => Self::Add,
             "-" => Self::Sub,
@@ -1087,34 +1072,53 @@ impl CaseLiteral {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LetPattern<E = Expr> {
     /// `_` wildcard (discards value).
-    Wildcard,
+    Wildcard(Span),
     /// Single lexical identifier (`order`, `req-id`).
     Ident(Spanned<String>),
-    /// Map destructuring `{:keys [shipping tax] :or {tax 0}}`.
+    /// Map destructuring `{:keys [shipping tax] :or {tax 0} :as whole}`.
     Keys {
         keys: Vec<Spanned<String>>,
         defaults: BTreeMap<String, Spanned<E>>,
+        as_name: Option<Spanned<String>>,
+        span: Span,
     },
-    /// Vector destructuring `[first-item second-item & more]`.
+    /// Vector destructuring `[first-item second-item & more :as all]`.
     Vector {
         items: Vec<LetPattern<E>>,
         rest: Option<Box<LetPattern<E>>>,
+        as_name: Option<Spanned<String>>,
+        span: Span,
     },
 }
 
 impl<E> LetPattern<E> {
-    pub fn single_name(&self) -> Option<&str> {
+    pub fn span(&self) -> Span {
         match self {
-            Self::Ident(s) => Some(s.node.as_str()),
-            Self::Wildcard | Self::Keys { .. } | Self::Vector { .. } => None,
+            Self::Wildcard(s) => *s,
+            Self::Ident(s) => s.span,
+            Self::Keys { span, .. } | Self::Vector { span, .. } => *span,
         }
     }
 
-    /// The name a step bound by this pattern takes: its single name, unless that name is one
-    /// an expansion made (it starts with `__`, as `__and` or `__recur_0` do), which names
-    /// nothing a user wrote.
+    pub fn single_name(&self) -> Option<&str> {
+        match self {
+            Self::Ident(s) => Some(s.node.as_str()),
+            Self::Wildcard(_) | Self::Keys { .. } | Self::Vector { .. } => None,
+        }
+    }
+
+    /// The name a step bound by this pattern takes: its single name (or outer `:as` name),
+    /// unless that name is one an expansion made (it starts with `__`, as `__and` or `__recur_0`
+    /// do), which names nothing a user wrote.
     pub fn step_name(&self) -> Option<&str> {
-        self.single_name().filter(|n| !n.starts_with("__"))
+        let name = match self {
+            Self::Ident(s) => Some(s.node.as_str()),
+            Self::Keys { as_name, .. } | Self::Vector { as_name, .. } => {
+                as_name.as_ref().map(|s| s.node.as_str())
+            }
+            Self::Wildcard(_) => None,
+        };
+        name.filter(|n| !n.starts_with("__"))
     }
 
     pub fn bound_names(&self) -> Vec<&str> {
@@ -1125,14 +1129,25 @@ impl<E> LetPattern<E> {
 
     fn collect_bound_names<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
-            Self::Wildcard => {}
+            Self::Wildcard(_) => {}
             Self::Ident(s) => out.push(s.node.as_str()),
-            Self::Keys { keys, .. } => {
+            Self::Keys { keys, as_name, .. } => {
+                if let Some(a) = as_name {
+                    out.push(a.node.as_str());
+                }
                 for k in keys {
                     out.push(k.node.as_str());
                 }
             }
-            Self::Vector { items, rest } => {
+            Self::Vector {
+                items,
+                rest,
+                as_name,
+                ..
+            } => {
+                if let Some(a) = as_name {
+                    out.push(a.node.as_str());
+                }
                 for item in items {
                     item.collect_bound_names(out);
                 }
@@ -1151,13 +1166,13 @@ impl<E> LetPattern<E> {
 
     fn collect_default_exprs<'a>(&'a self, out: &mut Vec<&'a Spanned<E>>) {
         match self {
-            Self::Wildcard | Self::Ident(_) => {}
+            Self::Wildcard(_) | Self::Ident(_) => {}
             Self::Keys { defaults, .. } => {
                 for def in defaults.values() {
                     out.push(def);
                 }
             }
-            Self::Vector { items, rest } => {
+            Self::Vector { items, rest, .. } => {
                 for item in items {
                     item.collect_default_exprs(out);
                 }
@@ -1177,25 +1192,16 @@ pub struct LetBinding<E = Expr> {
 }
 
 impl<E> LetBinding<E> {
-    /// Where the binding starts for its note: the bound name (or first destructured key) when
-    /// the pattern carries a span, else the value.
+    /// Where the binding starts for its note: the pattern's outer span when present, else the
+    /// value.
     pub fn span(&self) -> Span {
-        let pat_span = match &self.pattern {
-            LetPattern::Ident(s) => Some(s.span),
-            LetPattern::Keys { keys, defaults } => keys
-                .iter()
-                .map(|k| k.span)
-                .chain(defaults.values().map(|d| d.span))
-                .filter(|s| s.start < s.end)
-                .min_by_key(|s| s.start),
-            LetPattern::Wildcard | LetPattern::Vector { .. } => None,
-        };
-        match pat_span {
-            Some(ps) if ps.start < ps.end && self.value.span.start < self.value.span.end => {
-                ps.merge(self.value.span)
-            }
-            Some(ps) if ps.start < ps.end => ps,
-            _ => self.value.span,
+        let ps = self.pattern.span();
+        if ps.start < ps.end && self.value.span.start < self.value.span.end {
+            ps.merge(self.value.span)
+        } else if ps.start < ps.end {
+            ps
+        } else {
+            self.value.span
         }
     }
 
@@ -1205,11 +1211,19 @@ impl<E> LetBinding<E> {
     }
 }
 
-/// One future of a futures group: `name (future expr)` in a `let`.
+/// One future of a futures group: `name ^{opts}? (future expr)` in a `let`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParallelBinding<E = Expr> {
     pub name: Spanned<String>,
     pub value: Spanned<E>,
+    /// Span of the `(future ...)` (or `^{...} (future ...)`) form in source (`Span::default()` when constructed synthetically).
+    pub form_span: Span,
+    /// Optional explicit step ID (`^{:id "..."} (future ...)`).
+    pub id: Option<String>,
+    /// Optional human-readable step name (`^{:name "..."} (future ...)`).
+    pub step_name: Option<String>,
+    /// Optional deadline in milliseconds (`^{:timeout-ms ...} (future ...)`).
+    pub timeout_ms: Option<Box<Spanned<E>>>,
 }
 
 /// Kind of module imported via `(ns ... (:require ...))`.
@@ -1232,10 +1246,11 @@ pub enum DataParam {
     Wildcard,
     /// `(defn run [data] ...)` (input map bound to `data` or chosen identifier).
     Ident(String),
-    /// `(defn run [{:keys [orderId limit] :or {limit 20}}] ...)` (direct input map destructuring).
+    /// `(defn run [{:keys [orderId limit] :or {limit 20} :as data}] ...)` (direct input map destructuring).
     Destructured {
         keys: Vec<String>,
         defaults: BTreeMap<String, Spanned<Expr>>,
+        as_name: Option<String>,
     },
 }
 
@@ -1270,7 +1285,7 @@ impl Default for RunParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LispHelper {
     pub name: Spanned<String>,
-    pub params: Vec<Spanned<String>>,
+    pub params: Vec<LetPattern>,
     pub body: Spanned<Expr>,
     pub span: Span,
 }
@@ -1280,6 +1295,12 @@ impl LispHelper {
     /// through another `defn-` helper it calls).
     pub fn can_fail(&self) -> bool {
         self.body.node.can_fail()
+    }
+
+    /// Returns true if calling this helper can raise an uncaught `(fail ...)`, resolving calls
+    /// to other helpers in `helpers`.
+    pub fn can_fail_with(&self, helpers: &[LispHelper]) -> bool {
+        self.body.node.can_fail_with(helpers)
     }
 }
 
@@ -1475,18 +1496,18 @@ pub enum SplitSyntax {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct SplitExpr<E = Expr> {
+pub struct SplitExpr {
     pub id: Option<String>,
     pub name: Option<String>,
     pub syntax: SplitSyntax,
-    pub item_var: Spanned<String>,
-    pub index_var: Option<Spanned<String>>,
-    pub collection: Box<Spanned<E>>,
+    pub item_pattern: LetPattern,
+    pub index_pattern: Option<LetPattern>,
+    pub collection: Box<Spanned<Expr>>,
     /// How many items' bodies may overlap.
     pub parallelism: Option<Parallelism>,
     /// How long the whole form has, in milliseconds.
-    pub timeout_ms: Option<Box<Spanned<E>>>,
-    pub body: Box<Spanned<E>>,
+    pub timeout_ms: Option<Box<Spanned<Expr>>>,
+    pub body: Box<Spanned<Expr>>,
 }
 
 /// `(loop [binding init ...] body)`. Each `recur` in tail position starts the next iteration
@@ -1518,23 +1539,8 @@ impl LoopExpr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WhileExpr<E = Expr> {
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub prev_var: Spanned<String>,
-    pub index_var: Option<Spanned<String>>,
-    pub condition: Box<Spanned<E>>,
-    pub max_iterations: Option<NonZeroU32>,
-    pub timeout_ms: Option<Box<Spanned<E>>>,
-    pub body: Box<Spanned<E>>,
-}
-
-/// A call of an effect, `(ns/member args... {options})`. Which effect it is, and what its
+/// A call of an effect, `^{options}? (ns/member args...)`. Which effect it is, and what its
 /// arguments mean, is the embedder's declaration to say; the language knows only the call.
-///
-/// The options are found by how the call is written: with two or more arguments of which the
-/// last is a map literal, that map is the options. Otherwise every argument is the effect's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectCallExpr<E = Expr> {
     /// The effect's namespace, in full.
@@ -1544,14 +1550,12 @@ pub struct EffectCallExpr<E = Expr> {
     pub invoke_alias: String,
     /// The effect's arguments, in order.
     pub args: Vec<Spanned<E>>,
-    /// `:id` of the options: the step's id.
+    /// `:id` of the metadata options: the step's id.
     pub id: Option<String>,
-    /// `:name` of the options: the step's name.
+    /// `:name` of the metadata options: the step's name.
     pub name: Option<String>,
-    /// The other options, in the order written.
+    /// The other metadata options, in the order written.
     pub options: Vec<(String, Spanned<E>)>,
-    /// Whether an options map was written, if only an empty one.
-    pub has_options: bool,
 }
 
 /// Unified expression AST covering pure values/ops, structured control flow, and effects.
@@ -1566,7 +1570,7 @@ pub enum Expr {
     Float(f64),
     Str(String),
     Keyword(String),
-    Path(PathExpr),
+    Var(String),
     Vector(Vec<Spanned<Expr>>),
     Set(Vec<Spanned<Expr>>),
     Map(Vec<(Spanned<MapKey>, Spanned<Expr>)>),
@@ -1583,12 +1587,10 @@ pub enum Expr {
         args: Vec<Spanned<Expr>>,
     },
     /// Non-destructive call to a file-local `(defn- name ...)` helper.
-    /// `args` preserves call-site AST for formatting, validation, and data-flow;
-    /// `inlined` preserves capture-avoiding expansion for `eval` and `lisp_lower`.
+    /// Inlined capture-avoidingly during kernel expansion (`crate::kernel::expand_with_helpers`).
     HelperCall {
         name: String,
         args: Vec<Spanned<Expr>>,
-        inlined: Box<Spanned<Expr>>,
     },
     /// A strictly pure higher-order op `(op (fn [params] body) init? collection)`: `filter`,
     /// `group-by`, `mapv`/`map`, `map-indexed`, `mapcat`, `some`, `every?`, `sort-by`,
@@ -1597,10 +1599,13 @@ pub enum Expr {
     /// lowers to `Expr::Split` instead.
     Coll {
         op: CollOp,
-        params: Vec<Spanned<String>>,
+        params: Vec<LetPattern>,
         body: Box<Spanned<Expr>>,
         collection: Box<Spanned<Expr>>,
         init: Option<Box<Spanned<Expr>>>,
+        /// Span of `^{...}` metadata written on a pure `mapv`/`pmap`/`map-indexed`,
+        /// kept so validation can emit a warning.
+        unused_meta: Option<Span>,
     },
 
     // Structured control flow
@@ -1619,6 +1624,30 @@ pub enum Expr {
         then_branch: Box<Spanned<Expr>>,
         else_branch: Option<Box<Spanned<Expr>>>,
     },
+    When {
+        cond: Box<Spanned<Expr>>,
+        body: Box<Spanned<Expr>>,
+    },
+    WhenNot {
+        cond: Box<Spanned<Expr>>,
+        body: Box<Spanned<Expr>>,
+    },
+    IfNot {
+        cond: Box<Spanned<Expr>>,
+        then_branch: Box<Spanned<Expr>>,
+        else_branch: Option<Box<Spanned<Expr>>>,
+    },
+    IfLet {
+        binding: Box<LetBinding>,
+        then_branch: Box<Spanned<Expr>>,
+        else_branch: Option<Box<Spanned<Expr>>>,
+    },
+    WhenLet {
+        binding: Box<LetBinding>,
+        body: Box<Spanned<Expr>>,
+    },
+    And(Vec<Spanned<Expr>>),
+    Or(Vec<Spanned<Expr>>),
     Case {
         scrutinee: Box<Spanned<Expr>>,
         arms: Vec<(Spanned<CaseLiteral>, Spanned<Expr>)>,
@@ -1630,7 +1659,7 @@ pub enum Expr {
     },
     Try {
         body: Box<Spanned<Expr>>,
-        error_var: Spanned<String>,
+        error_pattern: LetPattern,
         catch_arms: Vec<(Spanned<Expr>, Spanned<Expr>)>,
         else_branch: Option<Box<Spanned<Expr>>>,
     },
@@ -1641,7 +1670,7 @@ pub enum Expr {
     /// `(fn [params] body)` as an argument or an option of a call. The language gives it no
     /// meaning there: a form of the embedder's takes it, or the call is refused.
     Fn {
-        params: Vec<Spanned<String>>,
+        params: Vec<LetPattern>,
         body: Box<Spanned<Expr>>,
     },
     Split(SplitExpr),
@@ -1660,7 +1689,7 @@ impl Expr {
             | Expr::Float(_)
             | Expr::Str(_)
             | Expr::Keyword(_)
-            | Expr::Path(_) => false,
+            | Expr::Var(_) => false,
             Expr::Vector(items) | Expr::Set(items) => items.iter().any(|i| i.node.is_effectful()),
             Expr::Map(entries) => entries.iter().any(|(_, v)| v.node.is_effectful()),
             Expr::KeywordLookup {
@@ -1670,9 +1699,7 @@ impl Expr {
                     || default.as_ref().is_some_and(|d| d.node.is_effectful())
             }
             Expr::PureCall { args, .. } => args.iter().any(|a| a.node.is_effectful()),
-            Expr::HelperCall { args, inlined, .. } => {
-                args.iter().any(|a| a.node.is_effectful()) || inlined.node.is_effectful()
-            }
+            Expr::HelperCall { args, .. } => args.iter().any(|a| a.node.is_effectful()),
             Expr::Coll {
                 body,
                 collection,
@@ -1697,11 +1724,43 @@ impl Expr {
                 cond,
                 then_branch,
                 else_branch,
+            }
+            | Expr::IfNot {
+                cond,
+                then_branch,
+                else_branch,
             } => {
                 cond.node.is_effectful()
                     || then_branch.node.is_effectful()
                     || else_branch.as_ref().is_some_and(|e| e.node.is_effectful())
             }
+            Expr::When { cond, body } | Expr::WhenNot { cond, body } => {
+                cond.node.is_effectful() || body.node.is_effectful()
+            }
+            Expr::IfLet {
+                binding,
+                then_branch,
+                else_branch,
+            } => {
+                binding.value.node.is_effectful()
+                    || binding
+                        .pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| d.node.is_effectful())
+                    || then_branch.node.is_effectful()
+                    || else_branch.as_ref().is_some_and(|e| e.node.is_effectful())
+            }
+            Expr::WhenLet { binding, body } => {
+                binding.value.node.is_effectful()
+                    || binding
+                        .pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| d.node.is_effectful())
+                    || body.node.is_effectful()
+            }
+            Expr::And(items) | Expr::Or(items) => items.iter().any(|i| i.node.is_effectful()),
             Expr::Case {
                 scrutinee,
                 arms,
@@ -1758,7 +1817,7 @@ impl Expr {
             | Expr::Float(_)
             | Expr::Str(_)
             | Expr::Keyword(_)
-            | Expr::Path(_)
+            | Expr::Var(_)
             | Expr::Fn { .. } => false,
             Expr::PureCall {
                 op: PureOp::Fail, ..
@@ -1780,6 +1839,7 @@ impl Expr {
             }
             Expr::Coll {
                 op,
+                params,
                 body,
                 collection,
                 init,
@@ -1787,6 +1847,11 @@ impl Expr {
             } => {
                 init.as_ref().is_some_and(|i| i.node.contains_direct_fail())
                     || collection.node.contains_direct_fail()
+                    || params.iter().any(|p| {
+                        p.default_exprs()
+                            .iter()
+                            .any(|d| d.node.contains_direct_fail())
+                    })
                     || (matches!(op, CollOp::Mapv { .. } | CollOp::MapIndexed { .. })
                         && body.node.contains_direct_fail())
             }
@@ -1806,12 +1871,48 @@ impl Expr {
                 cond,
                 then_branch,
                 else_branch,
+            }
+            | Expr::IfNot {
+                cond,
+                then_branch,
+                else_branch,
             } => {
                 cond.node.contains_direct_fail()
                     || then_branch.node.contains_direct_fail()
                     || else_branch
                         .as_ref()
                         .is_some_and(|e| e.node.contains_direct_fail())
+            }
+            Expr::When { cond, body } | Expr::WhenNot { cond, body } => {
+                cond.node.contains_direct_fail() || body.node.contains_direct_fail()
+            }
+            Expr::IfLet {
+                binding,
+                then_branch,
+                else_branch,
+            } => {
+                binding.value.node.contains_direct_fail()
+                    || binding
+                        .pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| d.node.contains_direct_fail())
+                    || then_branch.node.contains_direct_fail()
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| e.node.contains_direct_fail())
+            }
+            Expr::WhenLet { binding, body } => {
+                binding.value.node.contains_direct_fail()
+                    || binding
+                        .pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| d.node.contains_direct_fail())
+                    || body.node.contains_direct_fail()
+            }
+            Expr::And(items) | Expr::Or(items) => {
+                items.iter().any(|i| i.node.contains_direct_fail())
             }
             Expr::Case {
                 scrutinee,
@@ -1833,11 +1934,15 @@ impl Expr {
             }
             Expr::Try {
                 body,
+                error_pattern,
                 catch_arms,
                 else_branch,
-                ..
             } => {
                 body.node.contains_direct_fail()
+                    || error_pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| d.node.contains_direct_fail())
                     || catch_arms.iter().any(|(c, b)| {
                         c.node.contains_direct_fail() || b.node.contains_direct_fail()
                     })
@@ -1854,6 +1959,15 @@ impl Expr {
             }
             Expr::Split(s) => {
                 s.collection.node.contains_direct_fail()
+                    || s.item_pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| d.node.contains_direct_fail())
+                    || s.index_pattern.as_ref().is_some_and(|p| {
+                        p.default_exprs()
+                            .iter()
+                            .any(|d| d.node.contains_direct_fail())
+                    })
                     || s.timeout_ms
                         .as_ref()
                         .is_some_and(|t| t.node.contains_direct_fail())
@@ -1883,9 +1997,26 @@ impl Expr {
         self.is_effectful() || self.contains_direct_fail()
     }
 
-    /// Returns true if evaluating this expression can raise an uncaught `(fail ...)` (directly or
-    /// transitively through a `defn-` helper call).
+    /// Returns true if evaluating this expression can raise an uncaught `(fail ...)` directly
+    /// (without resolving `defn-` helper bodies).
     pub fn can_fail(&self) -> bool {
+        self.can_fail_with(&[])
+    }
+
+    /// Returns true if evaluating this expression can raise an uncaught `(fail ...)` (directly or
+    /// transitively through a `defn-` helper call in `helpers`).
+    pub fn can_fail_with(&self, helpers: &[LispHelper]) -> bool {
+        let mut visiting = std::collections::HashSet::new();
+        self.can_fail_inner(helpers, &mut visiting)
+    }
+
+    fn can_fail_inner<'a>(
+        &'a self,
+        helpers: &'a [LispHelper],
+        visiting: &mut std::collections::HashSet<&'a str>,
+    ) -> bool {
+        let cf =
+            |e: &'a Expr, v: &mut std::collections::HashSet<&'a str>| e.can_fail_inner(helpers, v);
         match self {
             Expr::Nil
             | Expr::Bool(_)
@@ -1894,7 +2025,7 @@ impl Expr {
             | Expr::Float(_)
             | Expr::Str(_)
             | Expr::Keyword(_)
-            | Expr::Path(_)
+            | Expr::Var(_)
             | Expr::Fn { .. } => false,
             Expr::PureCall {
                 op: PureOp::Fail | PureOp::NoMatchingClause,
@@ -1904,96 +2035,171 @@ impl Expr {
             | Expr::Vector(args)
             | Expr::Set(args)
             | Expr::Do(args)
-            | Expr::Recur(args) => args.iter().any(|a| a.node.can_fail()),
-            Expr::HelperCall { args, inlined, .. } => {
-                args.iter().any(|a| a.node.can_fail()) || inlined.node.can_fail()
+            | Expr::Recur(args) => args.iter().any(|a| cf(&a.node, visiting)),
+            Expr::HelperCall { name, args } => {
+                if args.iter().any(|a| cf(&a.node, visiting)) {
+                    return true;
+                }
+                if let Some(h) = helpers.iter().find(|h| h.name.node == *name)
+                    && visiting.insert(h.name.node.as_str())
+                {
+                    let res = h
+                        .params
+                        .iter()
+                        .any(|p| p.default_exprs().iter().any(|d| cf(&d.node, visiting)))
+                        || cf(&h.body.node, visiting);
+                    visiting.remove(h.name.node.as_str());
+                    return res;
+                }
+                false
             }
-            Expr::Map(entries) => entries.iter().any(|(_, v)| v.node.can_fail()),
+            Expr::Map(entries) => entries.iter().any(|(_, v)| cf(&v.node, visiting)),
             Expr::KeywordLookup {
                 target, default, ..
-            } => target.node.can_fail() || default.as_ref().is_some_and(|d| d.node.can_fail()),
+            } => {
+                cf(&target.node, visiting)
+                    || default.as_ref().is_some_and(|d| cf(&d.node, visiting))
+            }
             Expr::Coll {
+                params,
                 body,
                 collection,
                 init,
                 ..
             } => {
-                init.as_ref().is_some_and(|i| i.node.can_fail())
-                    || collection.node.can_fail()
-                    || body.node.can_fail()
+                init.as_ref().is_some_and(|i| cf(&i.node, visiting))
+                    || cf(&collection.node, visiting)
+                    || params
+                        .iter()
+                        .any(|p| p.default_exprs().iter().any(|d| cf(&d.node, visiting)))
+                    || cf(&body.node, visiting)
             }
             Expr::Let { bindings, body } => {
                 bindings.iter().any(|b| {
-                    b.value.node.can_fail()
-                        || b.pattern.default_exprs().iter().any(|d| d.node.can_fail())
-                }) || body.node.can_fail()
+                    cf(&b.value.node, visiting)
+                        || b.pattern
+                            .default_exprs()
+                            .iter()
+                            .any(|d| cf(&d.node, visiting))
+                }) || cf(&body.node, visiting)
             }
-            Expr::Parallel { branches } => branches.iter().any(|b| b.value.node.can_fail()),
+            Expr::Parallel { branches } => branches.iter().any(|b| cf(&b.value.node, visiting)),
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => {
-                cond.node.can_fail()
-                    || then_branch.node.can_fail()
-                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail())
             }
+            | Expr::IfNot {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cf(&cond.node, visiting)
+                    || cf(&then_branch.node, visiting)
+                    || else_branch.as_ref().is_some_and(|e| cf(&e.node, visiting))
+            }
+            Expr::When { cond, body } | Expr::WhenNot { cond, body } => {
+                cf(&cond.node, visiting) || cf(&body.node, visiting)
+            }
+            Expr::IfLet {
+                binding,
+                then_branch,
+                else_branch,
+            } => {
+                cf(&binding.value.node, visiting)
+                    || binding
+                        .pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| cf(&d.node, visiting))
+                    || cf(&then_branch.node, visiting)
+                    || else_branch.as_ref().is_some_and(|e| cf(&e.node, visiting))
+            }
+            Expr::WhenLet { binding, body } => {
+                cf(&binding.value.node, visiting)
+                    || binding
+                        .pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| cf(&d.node, visiting))
+                    || cf(&body.node, visiting)
+            }
+            Expr::And(items) | Expr::Or(items) => items.iter().any(|i| cf(&i.node, visiting)),
             Expr::Case {
                 scrutinee,
                 arms,
                 else_branch,
             } => {
-                scrutinee.node.can_fail()
-                    || arms.iter().any(|(_, b)| b.node.can_fail())
-                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail())
+                cf(&scrutinee.node, visiting)
+                    || arms.iter().any(|(_, b)| cf(&b.node, visiting))
+                    || else_branch.as_ref().is_some_and(|e| cf(&e.node, visiting))
             }
             Expr::Cond { arms, else_branch } => {
                 arms.iter()
-                    .any(|(c, b)| c.node.can_fail() || b.node.can_fail())
-                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail())
+                    .any(|(c, b)| cf(&c.node, visiting) || cf(&b.node, visiting))
+                    || else_branch.as_ref().is_some_and(|e| cf(&e.node, visiting))
             }
             Expr::Try {
-                body,
+                error_pattern,
                 catch_arms,
                 else_branch,
                 ..
             } => {
-                let handlers_can_fail = catch_arms
+                // `try` always catches errors from `body` (a `cond` handler without `:else`
+                // evaluates to `nil` when unmatched), so only a failing handler can propagate.
+                error_pattern
+                    .default_exprs()
                     .iter()
-                    .any(|(c, b)| c.node.can_fail() || b.node.can_fail())
-                    || else_branch.as_ref().is_some_and(|e| e.node.can_fail());
-                if else_branch.is_some() {
-                    handlers_can_fail
-                } else {
-                    body.node.can_fail() || handlers_can_fail
-                }
+                    .any(|d| cf(&d.node, visiting))
+                    || catch_arms
+                        .iter()
+                        .any(|(c, b)| cf(&c.node, visiting) || cf(&b.node, visiting))
+                    || else_branch.as_ref().is_some_and(|e| cf(&e.node, visiting))
             }
             Expr::Call(call) => {
-                call.args.iter().any(|a| a.node.can_fail())
-                    || call.options.iter().any(|(_, v)| v.node.can_fail())
+                call.args.iter().any(|a| cf(&a.node, visiting))
+                    || call.options.iter().any(|(_, v)| cf(&v.node, visiting))
             }
             Expr::Split(s) => {
-                s.collection.node.can_fail()
-                    || s.timeout_ms.as_ref().is_some_and(|t| t.node.can_fail())
-                    || s.body.node.can_fail()
+                cf(&s.collection.node, visiting)
+                    || s.item_pattern
+                        .default_exprs()
+                        .iter()
+                        .any(|d| cf(&d.node, visiting))
+                    || s.index_pattern
+                        .as_ref()
+                        .is_some_and(|p| p.default_exprs().iter().any(|d| cf(&d.node, visiting)))
+                    || s.timeout_ms.as_ref().is_some_and(|t| cf(&t.node, visiting))
+                    || cf(&s.body.node, visiting)
             }
             Expr::Loop(l) => {
                 l.bindings.iter().any(|b| {
-                    b.value.node.can_fail()
-                        || b.pattern.default_exprs().iter().any(|d| d.node.can_fail())
-                }) || l.timeout_ms.as_ref().is_some_and(|t| t.node.can_fail())
-                    || l.body.node.can_fail()
+                    cf(&b.value.node, visiting)
+                        || b.pattern
+                            .default_exprs()
+                            .iter()
+                            .any(|d| cf(&d.node, visiting))
+                }) || l.timeout_ms.as_ref().is_some_and(|t| cf(&t.node, visiting))
+                    || cf(&l.body.node, visiting)
             }
         }
     }
 
     /// Returns true if this expression contains pure error-handling / mapping control flow over
+    /// calls that can fail (without resolving `defn-` helper bodies).
+    pub fn has_expandable_control_flow(&self) -> bool {
+        self.has_expandable_control_flow_with(&[])
+    }
+
+    /// Returns true if this expression contains pure error-handling / mapping control flow over
     /// calls that can fail (such as `(try ...)` or `(mapv (fn [x] (try ...)) xs)` over a `defn-`
     /// helper that calls `(fail ...)`), used when `expand_pure_control_flow` is enabled.
-    pub fn has_expandable_control_flow(&self) -> bool {
+    pub fn has_expandable_control_flow_with(&self, helpers: &[LispHelper]) -> bool {
         if self.has_flow_nodes() {
             return true;
         }
+        let hcf = |e: &Expr| e.has_expandable_control_flow_with(helpers);
+        let cf = |e: &Expr| e.can_fail_with(helpers);
         match self {
             Expr::Try {
                 body,
@@ -2001,16 +2207,14 @@ impl Expr {
                 else_branch,
                 ..
             } => {
-                body.node.can_fail()
-                    || body.node.has_expandable_control_flow()
-                    || catch_arms.iter().any(|(c, b)| {
-                        c.node.can_fail()
-                            || b.node.can_fail()
-                            || b.node.has_expandable_control_flow()
-                    })
+                cf(&body.node)
+                    || hcf(&body.node)
+                    || catch_arms
+                        .iter()
+                        .any(|(c, b)| cf(&c.node) || cf(&b.node) || hcf(&b.node))
                     || else_branch
                         .as_ref()
-                        .is_some_and(|e| e.node.can_fail() || e.node.has_expandable_control_flow())
+                        .is_some_and(|e| cf(&e.node) || hcf(&e.node))
             }
             Expr::Coll {
                 op: CollOp::Mapv { .. } | CollOp::MapIndexed { .. },
@@ -2019,60 +2223,71 @@ impl Expr {
                 init,
                 ..
             } => {
-                init.as_ref()
-                    .is_some_and(|i| i.node.has_expandable_control_flow())
-                    || collection.node.has_expandable_control_flow()
-                    || body.node.has_expandable_control_flow()
-                    || body.node.can_fail()
+                init.as_ref().is_some_and(|i| hcf(&i.node))
+                    || hcf(&collection.node)
+                    || hcf(&body.node)
+                    || cf(&body.node)
             }
             Expr::Let { bindings, body } => {
-                bindings
-                    .iter()
-                    .any(|b| b.value.node.has_expandable_control_flow())
-                    || body.node.has_expandable_control_flow()
+                bindings.iter().any(|b| {
+                    hcf(&b.value.node) || b.pattern.default_exprs().iter().any(|d| hcf(&d.node))
+                }) || hcf(&body.node)
             }
             Expr::Do(items) | Expr::Vector(items) | Expr::Set(items) | Expr::Recur(items) => {
-                items.iter().any(|e| e.node.has_expandable_control_flow())
+                items.iter().any(|e| hcf(&e.node))
             }
-            Expr::Map(entries) => entries
-                .iter()
-                .any(|(_, v)| v.node.has_expandable_control_flow()),
+            Expr::Map(entries) => entries.iter().any(|(_, v)| hcf(&v.node)),
             Expr::PureCall { args, .. } | Expr::HelperCall { args, .. } => {
-                args.iter().any(|a| a.node.has_expandable_control_flow())
+                args.iter().any(|a| hcf(&a.node))
             }
             Expr::KeywordLookup {
                 target, default, ..
-            } => {
-                target.node.has_expandable_control_flow()
-                    || default
-                        .as_ref()
-                        .is_some_and(|d| d.node.has_expandable_control_flow())
-            }
+            } => hcf(&target.node) || default.as_ref().is_some_and(|d| hcf(&d.node)),
             Expr::If {
+                cond,
                 then_branch,
                 else_branch,
-                ..
-            } => {
-                then_branch.node.has_expandable_control_flow()
-                    || else_branch
-                        .as_ref()
-                        .is_some_and(|e| e.node.has_expandable_control_flow())
             }
-            Expr::Case {
-                arms, else_branch, ..
+            | Expr::IfNot {
+                cond,
+                then_branch,
+                else_branch,
             } => {
-                arms.iter()
-                    .any(|(_, b)| b.node.has_expandable_control_flow())
-                    || else_branch
-                        .as_ref()
-                        .is_some_and(|e| e.node.has_expandable_control_flow())
+                hcf(&cond.node)
+                    || hcf(&then_branch.node)
+                    || else_branch.as_ref().is_some_and(|e| hcf(&e.node))
+            }
+            Expr::When { cond, body } | Expr::WhenNot { cond, body } => {
+                hcf(&cond.node) || hcf(&body.node)
+            }
+            Expr::IfLet {
+                binding,
+                then_branch,
+                else_branch,
+            } => {
+                hcf(&binding.value.node)
+                    || binding.pattern.default_exprs().iter().any(|d| hcf(&d.node))
+                    || hcf(&then_branch.node)
+                    || else_branch.as_ref().is_some_and(|e| hcf(&e.node))
+            }
+            Expr::WhenLet { binding, body } => {
+                hcf(&binding.value.node)
+                    || binding.pattern.default_exprs().iter().any(|d| hcf(&d.node))
+                    || hcf(&body.node)
+            }
+            Expr::And(items) | Expr::Or(items) => items.iter().any(|i| hcf(&i.node)),
+            Expr::Case {
+                scrutinee,
+                arms,
+                else_branch,
+            } => {
+                hcf(&scrutinee.node)
+                    || arms.iter().any(|(_, b)| hcf(&b.node))
+                    || else_branch.as_ref().is_some_and(|e| hcf(&e.node))
             }
             Expr::Cond { arms, else_branch } => {
-                arms.iter()
-                    .any(|(_, b)| b.node.has_expandable_control_flow())
-                    || else_branch
-                        .as_ref()
-                        .is_some_and(|e| e.node.has_expandable_control_flow())
+                arms.iter().any(|(c, b)| hcf(&c.node) || hcf(&b.node))
+                    || else_branch.as_ref().is_some_and(|e| hcf(&e.node))
             }
             _ => false,
         }

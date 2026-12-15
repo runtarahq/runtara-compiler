@@ -421,7 +421,6 @@ mod tests {
             path,
             parent,
             id_from: tables::IdFrom::Name,
-            continuation_of: None,
             result_used: true,
             caught: false,
         };

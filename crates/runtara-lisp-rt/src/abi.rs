@@ -332,16 +332,20 @@ export! {
     /// Why the last call refused, as a string value, and forget it. [`NO_HANDLE`] when
     /// nothing refused since the last call of this.
     fn rt_error() -> Handle {
-        with(|runtime| match (runtime.error.take(), runtime.raised.take()) {
-            (Some(reason), _) => runtime.handles.put(RValue::Str(reason.into())),
+        with(|runtime| match (runtime.raised.take(), runtime.error.take()) {
             // An error the program raised with `fail`, where nothing caught it.
-            (None, Some(Raised::Error(error))) => {
+            (Some(Raised::Error(error)), _) => {
                 let text = String::from_utf8_lossy(&bytes_of_error(&error)).into_owned();
                 runtime.handles.put(RValue::Str(text.into()))
             }
-            (None, raised) => {
+            (None, Some(reason)) => runtime.handles.put(RValue::Str(reason.into())),
+            (raised, None) => {
                 runtime.raised = raised;
                 NO_HANDLE
+            }
+            (raised, Some(reason)) => {
+                runtime.raised = raised;
+                runtime.handles.put(RValue::Str(reason.into()))
             }
         })
     }
@@ -1191,15 +1195,12 @@ export! {
 export! {
     /// Enter a deadline: `now` is what the clock gave and `millis` how long the body has.
     /// Its expiry is their sum, or the expiry of the deadline around it if that is sooner.
-    /// Gives 1, or 0 with the reason kept when either is not a whole number.
+    /// Gives 1, or 0 with the reason kept when either is not a whole number or `millis <= 0`.
     fn rt_deadline_enter(now: Handle, millis: Handle) -> i32 {
         with(|runtime| {
-            let whole = |handle: Handle| match runtime.handles.get(handle) {
-                Some(RValue::Long(n)) => Some(*n),
-                _ => None,
-            };
+            let whole = |handle: Handle| runtime.handles.get(handle).and_then(value::whole_i64);
             match (whole(now), whole(millis)) {
-                (Some(now), Some(millis)) if millis >= 0 => {
+                (Some(now), Some(millis)) if millis > 0 => {
                     let expiry = now.saturating_add(millis);
                     let expiry = runtime.deadlines.last().map_or(expiry, |outer| expiry.min(*outer));
                     runtime.deadlines.push(expiry);
@@ -1208,7 +1209,7 @@ export! {
                 _ => {
                     runtime.error = Some(
                         "a deadline needs the clock's time as a whole number and its own length \
-                         as a non-negative whole number of milliseconds"
+                         as a positive whole number of milliseconds (> 0)"
                             .to_string(),
                     );
                     0
@@ -1389,6 +1390,30 @@ export! {
             }
             None => match runtime.error.take() {
                 Some(reason) => runtime.handles.put(refusal_error(&reason)),
+                None => NO_HANDLE,
+            },
+        })
+    }
+}
+
+export! {
+    /// Catch a failure unwinding from a `future` branch and wrap it in an unconstructible
+    /// [`RValue::DeferredError`], to be raised when `@future` is dereferenced.
+    /// Gives [`NO_HANDLE`] for a suspension or abort, which must not be deferred.
+    fn rt_defer_error() -> Handle {
+        with(|runtime| match runtime.raised.take() {
+            Some(Raised::Error(error)) => {
+                runtime.error = None;
+                runtime.handles.put(RValue::DeferredError(Box::new(error)))
+            }
+            Some(other) => {
+                runtime.raised = Some(other);
+                NO_HANDLE
+            }
+            None => match runtime.error.take() {
+                Some(reason) => runtime
+                    .handles
+                    .put(RValue::DeferredError(Box::new(refusal_error(&reason)))),
                 None => NO_HANDLE,
             },
         })
@@ -2155,6 +2180,33 @@ macro_rules! export_operator {
             apply(ops::second, handles)
         }
     };
+    (deref, $name:literal) => {
+        #[doc = concat!("`", $name, "`.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_deref"))]
+        pub unsafe extern "C" fn deref(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() != 1 {
+                return give(Err(OpError::Invalid {
+                    op: $name,
+                    message: format!("expected 1 argument, got {}", handles.len()),
+                }
+                .to_string()));
+            }
+            let h = handles[0];
+            with(|runtime| match runtime.handles.get(h).cloned() {
+                Some(RValue::DeferredError(err)) => {
+                    runtime.raised = Some(Raised::Error(*err));
+                    NO_HANDLE
+                }
+                Some(v) => runtime.handles.put(v),
+                None => {
+                    runtime.error = Some(format!("handle {h} is not live"));
+                    NO_HANDLE
+                }
+            })
+        }
+    };
     (fail, $name:literal) => {
         #[doc = concat!("`", $name, "`.")]
         #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_fail"))]
@@ -2303,6 +2355,7 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_ticket_next",
     "rt_ticket_settle",
     "rt_catch",
+    "rt_defer_error",
     "rt_failure_status",
     "rt_failure_text",
     "rt_suspension_hold",
@@ -2859,6 +2912,14 @@ mod tests {
             rt_deadline_leave();
             assert_eq!(rt_effect_expiry(), -1);
             assert_eq!(rt_deadline_enter(rt_long(1), str_handle("soon")), 0);
+            // Whole doubles and bigints are accepted via `value::whole_i64`; `<= 0` is refused.
+            let dbl_now = give(Ok(RValue::Double(1_000.0)));
+            let dbl_len = give(Ok(RValue::Double(250.0)));
+            assert_eq!(rt_deadline_enter(dbl_now, dbl_len), 1);
+            assert_eq!(rt_effect_expiry(), 1_250);
+            rt_deadline_leave();
+            assert_eq!(rt_deadline_enter(rt_long(1_000), rt_long(0)), 0);
+            assert_eq!(rt_deadline_enter(rt_long(1_000), rt_long(-5)), 0);
         }
         assert!(error().unwrap().contains("deadline"));
     }

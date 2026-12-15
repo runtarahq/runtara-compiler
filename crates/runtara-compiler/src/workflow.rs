@@ -20,8 +20,9 @@
 //! | Status | The text |
 //! |---|---|
 //! | 1, a value | The workflow's result as JSON |
-//! | 0, an error | The error as JSON: what an effect returned, or `code`, `message`, `category` and `severity` for one the program raised itself |
+//! | 0, an error | The error as JSON: what an effect returned, what `fail` raised, or `code`, `message`, `category` and `severity` for an operator refusal |
 //! | 2, suspended | A JSON array of what would wake the program, as the effects' imports gave it |
+//! | 3, aborted | The uncatchable abort payload from a plug or corrupt-record decode failure as JSON |
 //!
 //! It imports one function for each effect the workflow calls, under the name the effect's
 //! declaration gives, with the shape `crate::emit` documents; and whatever the runtime
@@ -34,7 +35,7 @@
 use std::fmt;
 
 use runtara_lisp::pure_expr::PureExprOp;
-use runtara_lisp::span::Diagnostic;
+use runtara_lisp::span::{Diagnostic, Span};
 use runtara_lisp::{EffectDeclarations, EffectName, parse_workflow};
 use runtara_lisp_forms::{Forms, GExpr, LowerError, NoForms, lower_workflow_with};
 use runtara_lisp_rt::tables::{Group, Site};
@@ -108,8 +109,8 @@ impl From<LinkError> for CompileError {
 pub struct Import {
     pub module: String,
     pub name: String,
-    /// The effect the import calls or starts.
-    pub effect: Option<EffectName>,
+    /// Every effect that uses this import (empty for plug, `wait`, and `take` imports).
+    pub effects: Vec<EffectName>,
     /// What the import is for.
     pub role: Role,
 }
@@ -119,8 +120,15 @@ pub struct Import {
 pub struct Description {
     /// The step table: every group, by its id. A step is a group.
     pub steps: Vec<Group>,
+    /// Source span of each step in `steps`, when lowered from source (kept off-Wasm).
+    pub step_spans: Vec<Option<Span>>,
     /// Every effect site, by its id, with the step it belongs to.
     pub sites: Vec<Site>,
+    /// Source span of each site in `sites`, when lowered from source (kept off-Wasm).
+    pub site_spans: Vec<Option<Span>>,
+    /// Whether each site in `sites` was synthesized by the compiler (e.g. a deadline clock
+    /// read), kept off-Wasm.
+    pub synthetic_sites: Vec<bool>,
     /// The functions the module imports, in the module's order: the runtime module's own,
     /// then one for each effect called that the runtime module does not answer itself.
     pub imports: Vec<Import>,
@@ -134,22 +142,48 @@ pub struct Description {
     pub fingerprint: String,
 }
 
+fn span_json(span: Option<Span>) -> Value {
+    match span {
+        Some(s) => json!({"start": s.start, "end": s.end, "line": s.line, "col": s.col}),
+        None => Value::Null,
+    }
+}
+
 impl Description {
     pub fn to_json(&self) -> Value {
-        let tables = runtara_lisp_rt::tables::Tables {
+        let mut tables = runtara_lisp_rt::tables::Tables {
             sites: self.sites.clone(),
             groups: self.steps.clone(),
             carried: None,
         }
         .to_json();
+        if let Some(groups) = tables.get_mut("groups").and_then(Value::as_array_mut) {
+            for (i, group) in groups.iter_mut().enumerate() {
+                if let Some(obj) = group.as_object_mut() {
+                    let span = self.step_spans.get(i).copied().flatten();
+                    obj.insert("span".to_string(), span_json(span));
+                }
+            }
+        }
+        if let Some(sites) = tables.get_mut("sites").and_then(Value::as_array_mut) {
+            for (i, site) in sites.iter_mut().enumerate() {
+                if let Some(obj) = site.as_object_mut() {
+                    let span = self.site_spans.get(i).copied().flatten();
+                    let synthetic = self.synthetic_sites.get(i).copied().unwrap_or(false);
+                    obj.insert("span".to_string(), span_json(span));
+                    obj.insert("synthetic".to_string(), Value::Bool(synthetic));
+                }
+            }
+        }
         let imports: Vec<Value> = self
             .imports
             .iter()
             .map(|i| {
+                let effects: Vec<String> = i.effects.iter().map(ToString::to_string).collect();
                 json!({
                     "module": i.module,
                     "name": i.name,
-                    "effect": i.effect.as_ref().map(ToString::to_string),
+                    "effects": effects,
                     "role": match i.role {
                         Role::Plug => "plug",
                         Role::Call => "call",
@@ -303,13 +337,15 @@ pub fn compile_kernel_selecting(
     time_runtime: &[u8],
     keep: &[&str],
 ) -> Result<Compiled, CompileError> {
+    check_tree(body)?;
     let optimized = crate::opt::optimize(body);
     let runtime = if uses_time(&optimized) {
         time_runtime
     } else {
         core_runtime
     };
-    compile_kernel_keeping(body, source, effects, runtime, keep)
+    let rt = Runtime::parse(runtime)?;
+    compile_prepared(&optimized, source, effects, &rt, keep, None)
 }
 
 /// Compile a program already in the general kernel. `source` is what the program was made
@@ -406,6 +442,17 @@ fn compile_kernel_impl(
     } else {
         body.clone()
     };
+    compile_prepared(&optimized, source, effects, rt, keep, carried)
+}
+
+fn compile_prepared(
+    optimized: &GExpr,
+    source: &str,
+    effects: &EffectDeclarations,
+    rt: &Runtime<'_>,
+    keep: &[&str],
+    carried: Option<&str>,
+) -> Result<Compiled, CompileError> {
     let has_plug = rt.exports_function("rt_plug_install");
 
     let mut program = Program::new(rt);
@@ -415,7 +462,7 @@ fn compile_kernel_impl(
     emit_alloc(&mut program);
     let record = program.scratch(12);
     let mut module = Module::new(&mut program, Some(effects), has_plug);
-    let (function, stack, path) = emit_body(&mut program, &mut module, &optimized);
+    let (function, stack, path) = emit_body(&mut program, &mut module, optimized);
     if !module.undeclared.is_empty() {
         let mut names = std::mem::take(&mut module.undeclared);
         names.sort();
@@ -463,21 +510,24 @@ fn compile_kernel_impl(
         .map(|(module, name)| Import {
             module,
             name,
-            effect: None,
+            effects: Vec::new(),
             role: Role::Plug,
         })
         .collect();
     imports.extend(module.imported.iter().map(|imported| Import {
         module: imported.module.clone(),
         name: imported.name.clone(),
-        effect: imported.effect.clone(),
+        effects: imported.effects.clone(),
         role: imported.role,
     }));
     Ok(Compiled {
         module: linked.bytes,
         description: Description {
             steps: module.tables.groups,
+            step_spans: module.step_spans,
             sites: module.tables.sites,
+            site_spans: module.site_spans,
+            synthetic_sites: module.synthetic_sites,
             imports,
             has_plug,
             carried: module.tables.carried,
@@ -580,22 +630,39 @@ fn check_tree(body: &GExpr) -> Result<(), CompileError> {
         if let GExpr::Group {
             step: Some(_),
             body,
-            ..
+            handler,
         } = e
         {
-            body.walk(&mut |inner| {
-                if matches!(inner, GExpr::Loop { .. } | GExpr::Each { .. }) {
+            let mut mark = |inner: &GExpr| {
+                if matches!(
+                    inner,
+                    GExpr::Loop {
+                        track_path: true,
+                        ..
+                    } | GExpr::Each { .. }
+                ) {
                     stepped.insert(inner as *const GExpr);
                 }
-            });
+            };
+            body.walk(&mut mark);
+            if let Some(h) = handler {
+                h.body.walk(&mut mark);
+            }
         }
     });
     let mut problem: Option<&str> = None;
     body.walk(&mut |e| match e {
-        GExpr::Loop { .. } | GExpr::Each { .. } if !stepped.contains(&(e as *const GExpr)) => {
+        GExpr::Loop {
+            track_path: true, ..
+        }
+        | GExpr::Each { .. }
+            if !stepped.contains(&(e as *const GExpr)) =>
+        {
             problem.get_or_insert("a loop or mapping form with no step around it");
         }
-        GExpr::Iterate { .. } => {
+        GExpr::Loop {
+            track_path: false, ..
+        } => {
             let mut effectful = false;
             e.walk(&mut |inner| {
                 effectful |= matches!(
@@ -607,7 +674,7 @@ fn check_tree(body: &GExpr) -> Result<(), CompileError> {
                 problem.get_or_insert("an effect or a step inside a pure loop");
             }
         }
-        GExpr::Parallel { bodies } if bodies.iter().any(|(_, body)| !body.is_step()) => {
+        GExpr::Parallel { bodies } if bodies.iter().any(|b| !b.body.is_step()) => {
             problem.get_or_insert("a parallel body that is not a step of its own");
         }
         _ => {}

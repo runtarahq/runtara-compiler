@@ -144,14 +144,20 @@ fn validator_catches_scope_purity_step_ids_and_run_starts() {
             .any(|d| d.code == "L031")
     );
 
-    // Effectful predicate (L030)
+    // Effectful pure collection callback (L030), while expression-oriented `if` condition is valid.
     let wf = parse_workflow(
         r#"(ns t (:require [http :as http]))
-           (defn run [_] (if (http/http-request {:url "x"} {:id "a"}) 1 2))"#,
+           (defn run [_] (if ^{:id "a"} (http/http-request {:url "x"}) 1 2))"#,
+    )
+    .unwrap();
+    assert!(validate_workflow(&wf, None).is_empty());
+    let wf_bad_cb = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+           (defn run [data] (filter (fn [x] ^{:id "a"} (http/http-request {:url x})) (:xs data)))"#,
     )
     .unwrap();
     assert!(
-        validate_workflow(&wf, None)
+        validate_workflow(&wf_bad_cb, None)
             .iter()
             .any(|d| d.code == "L030")
     );
@@ -169,7 +175,7 @@ fn validator_catches_scope_purity_step_ids_and_run_starts() {
         r#"(ns t (:require [http :as http]))
            (defn run [_]
              (let [notify (http/http-request {:url "https://a"})
-                   again  (http/http-request {:url "https://b"} {:id "notify"})]
+                   again  ^{:id "notify"} (http/http-request {:url "https://b"})]
                [notify again]))"#,
     )
     .unwrap();
@@ -185,7 +191,7 @@ fn validator_catches_scope_purity_step_ids_and_run_starts() {
         r#"(ns t (:require [http :as http]))
            (defn run [_]
              (let [order_total (http/http-request {:url "https://a"})
-                   again  (http/http-request {:url "https://b"} {:id "Notify_Me"})]
+                   again  ^{:id "Notify_Me"} (http/http-request {:url "https://b"})]
                [order_total again]))"#,
     )
     .unwrap();
@@ -207,9 +213,8 @@ fn validator_catches_scope_purity_step_ids_and_run_starts() {
     let wf = parse_workflow(
         r#"(ns t (:require [runtara.core :as wf] [control :as control]))
            (defn run [data]
-             (let [s (mapv (fn [x] (control/start
-                           {:workflowId (:target data) :runLabel "fixed"}
-                           {:id "spawn"})) (:items data))]
+             (let [s (mapv (fn [x] ^{:id "spawn"} (control/start
+                           {:workflowId (:target data) :runLabel "fixed"})) (:items data))]
                s))"#,
     )
     .unwrap();
@@ -239,7 +244,7 @@ fn require_namespaces_aliases_workflow_imports_and_round_trip() {
 
 (defn run [data]
   (let [req-id (utils/uuid)
-        order  (storefront/get-order {:orderId (:orderId data)} {:timeout-ms 5000})
+        order  ^{:timeout-ms 5000} (storefront/get-order {:orderId (:orderId data)})
         synced (sync/run {:orderId (:orderId data) :reqId req-id} {:version 2})]
     {:reqId req-id :order order :synced synced}))"#;
 
@@ -303,18 +308,18 @@ fn full_effectful_workflow_parses_validates_and_formats() {
               :state {:stage {:type :string}}})
 
            (defn run [data]
-             (let [_      (wf/log :info "starting" {:id "log-1"})
-                   _      (wf/set-state {:stage "running"} {:id "st-1"})
+             (let [_      ^{:id "log-1"} (wf/log :info "starting")
+                   _      ^{:id "st-1"} (wf/set-state {:stage "running"})
                    st     (wf/get-state)
                    flaky  (try
-                            (fn [] (utils/flaky {:x 1} {:id "flaky-call" :max-retries 1 :retry-delay-ms 10}))
+                            (fn [] ^{:id "flaky-call" :max-retries 1 :retry-delay-ms 10} (utils/flaky {:x 1}))
                             (fn [err]
                               (cond
                                 (= (:category err) "transient") {:recovered (:code err)}
                                 :else (fail {:category :permanent :code "FATAL" :message (:message err) :id "fatal"}))))
-                   mapped (map-indexed (fn [idx item] (dbl/run {:n item} {:id "call-child"})) (:items data))
-                   polled (loop [prev nil i 0] (if (and (< i 5) (< i 2)) (recur (do (wf/delay 5 {:id "tick"}) {:iter i :prev prev}) (inc i)) prev))
-                   sig    (wf/wait-for-signal {} {:id "gate"})]
+                   mapped (map-indexed (fn [idx item] ^{:id "call-child"} (dbl/run {:n item})) (:items data))
+                   polled (loop [prev nil i 0] (if (and (< i 5) (< i 2)) (recur (do ^{:id "tick"} (wf/delay 5) {:iter i :prev prev}) (inc i)) prev))
+                   sig    ^{:id "gate"} (wf/wait-for-signal)]
                {:stage (:stage st)
                 :flaky flaky
                 :mapped mapped
@@ -394,7 +399,7 @@ fn mapv_and_map_indexed_round_trip_and_promote_to_split() {
 
 (defn run [data]
   (let [plain   (mapv (fn [item]
-                        (utils/echo {:value item} {:id "echo-item"}))
+                        ^{:id "echo-item"} (utils/echo {:value item}))
                       (:items data))
         indexed (vec (map-indexed (fn [idx item]
                                     {:idx idx :val item})
@@ -452,8 +457,8 @@ fn lisp_native_keyword_fns_threading_if_let_first_second_defn_private_and_anon_f
                     (str "Hi " name)
                     "Hi Guest")
         hook-sent (when-let [url (:webhookUrl data)]
-                    (utils/echo {:url url} {:id "notify-hook"}))
-        par (let [a (future (utils/echo {:v "A"} {:id "par-a"})) b (future (utils/echo {:v "B"} {:id "par-b"}))] {:a @a :b @b})]
+                    ^{:id "notify-hook"} (utils/echo {:url url}))
+        par (let [a (future ^{:id "par-a"} (utils/echo {:v "A"})) b (future ^{:id "par-b"} (utils/echo {:v "B"}))] {:a @a :b @b})]
     {:custName cust-name
      :byStatus by-status
      :ids ids
@@ -515,7 +520,7 @@ fn if_let_shadowing_defn_private_hygiene_and_error_diagnostics() {
     // 6. Effectful `defn-` rejected with L030
     let err_eff = parse_workflow(
         r#"(ns t (:require [runtara.core :as wf]))
-           (defn- bad-helper [x] (wf/delay x {:id "d"}))
+           (defn- bad-helper [x] ^{:id "d"} (wf/delay x))
            (defn run [data] (bad-helper 10))"#,
     )
     .unwrap_err();
@@ -639,7 +644,7 @@ fn pure_core_completion_ops_threading_destructuring_and_pure_mapv() {
     let bad_reduce = parse_workflow(
         r#"(ns t (:require [runtara.core :as wf]))
            (defn run [data]
-             (reduce (fn [acc x] (wf/log :info "no" {:id "l"}) (+ acc x)) 0 (:nums data)))"#,
+             (reduce (fn [acc x] ^{:id "l"} (wf/log :info "no") (+ acc x)) 0 (:nums data)))"#,
     )
     .unwrap();
     assert!(
@@ -724,15 +729,15 @@ fn dataflow_analyzer_covers_scopes_shadowing_parallel_containers_state_and_bridg
         x "shadowed"
         left (future (crm/fetch {:id customerId}))
         right (future (erp/stock {:env x}))
-        _ (wf/set-state {:cursor (:id @left)} {:id "save-cursor"})
-        cur (wf/get-state {} {:id "read-cursor"})
+        _ ^{:id "save-cursor"} (wf/set-state {:cursor (:id @left)})
+        cur ^{:id "read-cursor"} (wf/get-state)
         batches ^{:id "split-items"} (map-indexed (fn [idx item] (let [tagged {:item item :idx idx :cur cur}]
-                      (crm/process {:payload tagged} {:id "proc-item"}))) items)
-        polled ^{:id "poll-job"} (loop [prev nil loop-i 0] (if (and (< loop-i 3) (< loop-i 2)) (recur (crm/poll {:prev prev :i loop-i} {:id "poll-step"}) (inc loop-i)) prev))
+                      ^{:id "proc-item"} (crm/process {:payload tagged}))) items)
+        polled ^{:id "poll-job"} (loop [prev nil loop-i 0] (if (and (< loop-i 3) (< loop-i 2)) (recur ^{:id "poll-step"} (crm/poll {:prev prev :i loop-i}) (inc loop-i)) prev))
         guarded (try
-                  (fn [] (crm/risky {:b batches} {:id "risky-step"}))
+                  (fn [] ^{:id "risky-step"} (crm/risky {:b batches}))
                   (fn [err]
-                    (wf/log :warning (str (:code err)) {:id "log-err"})))]
+                    ^{:id "log-err"} (wf/log :warning (str (:code err)))))]
     {:y y
      :left @left
      :rightVal @right
@@ -763,25 +768,25 @@ fn dataflow_analyzer_covers_scopes_shadowing_parallel_containers_state_and_bridg
     );
     assert!(!right_reads.iter().any(|r| r.producer_node_id == "x"));
 
-    // Future attribution: `(:id @left)` -> "left", `@right` -> "right"
+    // Future attribution: `(:id @left)` -> binding "left", path ["id"]; `@right` -> binding "right"
     let save_reads = &analysis.reads_by_node["save-cursor"];
     assert!(
         save_reads
             .iter()
-            .any(|r| r.path == vec!["left", "id"] && r.producer_node_id == "left"),
+            .any(|r| r.binding == "left" && r.path == vec!["id"] && r.producer_node_id == "left"),
         "{save_reads:?}"
     );
     let finish_reads = &analysis.reads_by_node["finish"];
     assert!(
         finish_reads
             .iter()
-            .any(|r| r.path == vec!["left"] && r.producer_node_id == "left"),
+            .any(|r| r.binding == "left" && r.path.is_empty() && r.producer_node_id == "left"),
         "{finish_reads:?}"
     );
     assert!(
         finish_reads
             .iter()
-            .any(|r| r.path == vec!["right"] && r.producer_node_id == "right"),
+            .any(|r| r.binding == "right" && r.path.is_empty() && r.producer_node_id == "right"),
         "{finish_reads:?}"
     );
 
@@ -1025,10 +1030,18 @@ fn formatting_keeps_sugar_forms_as_written() {
         m (update {:n 1} :n inc)
         {:keys [x] :as opts} (:opts data)
         ids (mapv (fn [{:keys [id]}] id) items)]
-    (when-not (nil? x) 1)
+    (when-not (nil? x)
+      1)
     (if-let [y (:y data)]
-      {:y y :first first-sku :names names :total total :m m}
-      {:counts counts :ids ids :opts opts :second (second items)})))
+      {:y y
+       :first first-sku
+       :names names
+       :total total
+       :m m}
+      {:counts counts
+       :ids ids
+       :opts opts
+       :second (second items)})))
 "#;
     let wf = parse_workflow(src).expect("parses");
     let formatted = format_workflow(&wf);
@@ -1047,17 +1060,17 @@ fn an_edited_sugar_form_prints_its_expansion() {
   (:require [runtara.core :as wf]))
 
 (defn run [data]
-  (when (:ok data) 1))
+  (-> data :ok))
 "#;
     let mut wf = parse_workflow(src).expect("parses");
-    // Change the `when`'s condition: the written form no longer says what the tree says.
-    let Expr::If { cond, .. } = &mut wf.body.node else {
-        panic!("`when` expands to `if`");
+    // Change the threading form's target: the written form no longer says what the tree says.
+    let Expr::KeywordLookup { key, .. } = &mut wf.body.node else {
+        panic!("`->` expands to keyword lookup");
     };
-    cond.node = Expr::Bool(true);
+    *key = "other".to_string();
     let formatted = format_workflow(&wf);
-    assert!(formatted.contains("(if true"), "{formatted}");
-    assert!(!formatted.contains("(when"), "{formatted}");
+    assert!(formatted.contains("(:other data)"), "{formatted}");
+    assert!(!formatted.contains("(->"), "{formatted}");
 }
 
 #[test]
@@ -1089,11 +1102,6 @@ fn destructured_callback_parameters_print_as_written() {
 const SUGAR_EXAMPLES: &[(&str, &str)] = &[
     ("and", "(and (:a data) (:b data))"),
     ("or", "(or (:a data) (:b data) 1)"),
-    ("when", "(when (:a data) 1)"),
-    ("when-not", "(when-not (:a data) 1)"),
-    ("if-not", "(if-not (:a data) 1 2)"),
-    ("if-let", "(if-let [x (:a data)] x 0)"),
-    ("when-let", "(when-let [x (:a data)] (inc x))"),
     ("first", "(first (:items data))"),
     ("second", "(second (:items data))"),
     ("update", "(update {:n 1} :n inc)"),
@@ -1160,45 +1168,54 @@ fn and_or_expand_to_let_and_if_so_an_effect_runs_only_when_reached() {
 
 (defn run [data]
   (and (:enabled data)
-       (http/http-request {:url "x"} {:id "call"})))"#,
+       ^{:id "call"} (http/http-request {:url "x"})))"#,
     )
     .expect("parses");
-    // `(and a b)` with `a` pure is `(if a b a)`: the call is only in the then-branch.
-    let Expr::If {
-        cond,
-        then_branch,
-        else_branch,
-    } = &wf.body.node
-    else {
-        panic!("expected an `if`, got {:?}", wf.body.node);
+    // `(and a b)` stays `Expr::And` in the surface tree and expands in the kernel so the
+    // second operand only runs when the first is truthy.
+    let Expr::And(items) = &wf.body.node else {
+        panic!("expected `And`, got {:?}", wf.body.node);
     };
-    assert!(matches!(cond.node, Expr::KeywordLookup { .. }));
-    assert!(matches!(then_branch.node, Expr::Call(_)));
-    assert!(matches!(
-        else_branch.as_deref().map(|e| &e.node),
-        Some(Expr::KeywordLookup { .. })
-    ));
+    assert_eq!(items.len(), 2);
+    assert!(matches!(items[0].node, Expr::KeywordLookup { .. }));
+    assert!(matches!(items[1].node, Expr::Call(_)));
+    let expanded = runtara_lisp::kernel::expand(&wf.body);
+    let runtara_lisp::kernel::KExpr::Let { bindings, body } = &expanded.node else {
+        panic!("expected kernel `let`, got {:?}", expanded.node);
+    };
+    assert_eq!(bindings.len(), 1);
+    assert!(matches!(body.node, runtara_lisp::kernel::KExpr::If { .. }));
 
-    // A call as the tested value is bound once, then tested.
+    // A call as the tested value is bound once in the kernel, then tested.
     let wf = parse_workflow(
         r#"(ns workflow.and-or
   (:require [runtara.core :as wf]
             [http :as http]))
 
 (defn run [data]
-  (or (http/http-request {:url "x"} {:id "call"}) (:fallback data)))"#,
+  (or ^{:id "call"} (http/http-request {:url "x"}) (:fallback data)))"#,
     )
     .expect("parses");
-    let Expr::Let { bindings, body } = &wf.body.node else {
-        panic!("expected a `let`, got {:?}", wf.body.node);
+    assert!(matches!(wf.body.node, Expr::Or(_)));
+    let expanded = runtara_lisp::kernel::expand(&wf.body);
+    let runtara_lisp::kernel::KExpr::Let { bindings, body } = &expanded.node else {
+        panic!("expected kernel `let`, got {:?}", expanded.node);
     };
     assert_eq!(bindings.len(), 1);
-    assert!(matches!(bindings[0].value.node, Expr::Call(_)));
-    assert!(matches!(body.node, Expr::If { .. }));
-    assert_eq!(
-        format_workflow(&wf).lines().last(),
-        Some(r#"  (or (http/http-request {:url "x"} {:id "call"}) (:fallback data)))"#),
-        "prints as written"
+    assert!(matches!(
+        bindings[0].value.node,
+        runtara_lisp::kernel::KExpr::Effect(_)
+    ));
+    assert!(matches!(body.node, runtara_lisp::kernel::KExpr::If { .. }));
+    let formatted = format_workflow(&wf);
+    assert!(
+        formatted.contains("(or ^{:id \"call\"} (http/http-request")
+            && formatted.contains("(:fallback data))"),
+        "prints as `or`, got:\n{formatted}"
+    );
+    assert!(
+        !formatted.contains("__or"),
+        "no synthetic `__or` in formatted output:\n{formatted}"
     );
 }
 
@@ -1269,8 +1286,12 @@ fn pmap_and_metadata_make_a_split_and_format_stably() {
     .unwrap_err();
     assert_eq!(err.code, "L021", "{err}");
 
-    // Metadata anywhere else is refused.
-    let err = parse_workflow(&wrap("^{:parallelism 2} (mapv inc [1 2])")).unwrap_err();
+    // Metadata on a pure `mapv` parses and emits a validation warning `W008`, while
+    // metadata on non-step expressions like `(+ 1 2)` is refused at parse time.
+    let pure_mapv = parse_workflow(&wrap("^{:parallelism 2} (mapv inc [1 2])")).unwrap();
+    let diags = validate_workflow(&pure_mapv, None);
+    assert!(diags.iter().any(|d| d.code == "W008"), "{diags:#?}");
+    let err = parse_workflow(&wrap("^{:id \"x\"} (+ 1 2)")).unwrap_err();
     assert_eq!(err.code, "L010", "{err}");
 }
 
@@ -1315,13 +1336,13 @@ fn loop_and_recur_parse_format_project_and_refuse_a_misplaced_recur() {
         formatted
     );
 
-    // In the kernel it is the durable while, unbounded in iterations.
+    // In the kernel it is an effectful loop keeping its bindings and `recur` directly.
     let k = runtara_lisp::kernel::expand(&bindings[0].value);
-    let runtara_lisp::kernel::KExpr::Control(runtara_lisp::kernel::Control::While(w)) = k.node
+    let runtara_lisp::kernel::KExpr::Control(runtara_lisp::kernel::Control::Loop(kl)) = k.node
     else {
         panic!()
     };
-    assert_eq!(w.max_iterations, Some(std::num::NonZeroU32::MAX));
+    assert_eq!(kl.bindings.len(), 2);
 
     let refused = |body: &str| parse_workflow(&wrap(body)).unwrap_err();
     // A loop with no effect in it is a pure expression, not a step: in the kernel it keeps
@@ -1337,8 +1358,12 @@ fn loop_and_recur_parse_format_project_and_refuse_a_misplaced_recur() {
         runtara_lisp::kernel::expand(&bindings[0].value).node,
         runtara_lisp::kernel::KExpr::Loop { .. }
     ));
-    let err = refused("^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))");
-    assert_eq!(err.code, "L021", "{err}");
+    let pure_with_meta = parse_workflow(&wrap(
+        "^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
+    ))
+    .unwrap();
+    let diags = validate_workflow(&pure_with_meta, None);
+    assert!(diags.iter().any(|d| d.code == "W008"), "{diags:#?}");
     // `recur` only in tail position, with one value per binding.
     let err = refused("(loop [i 0] (let [r (http/http-request {:url \"x\"})] (inc (recur i))))");
     assert_eq!(err.code, "L010", "{err}");
@@ -1438,7 +1463,7 @@ fn group_d_formatter_and_splice_round_trip_fixes() {
     let wf = parse_workflow(src).expect("parses");
     let mut edited = wf.clone();
     if let Expr::Let { bindings, .. } = &mut edited.body.node
-        && let Some(b) = bindings.get_mut(1)
+        && let Some(b) = bindings.get_mut(0)
         && let LetPattern::Keys { defaults, .. } = &mut b.pattern
     {
         defaults.insert(
@@ -1462,7 +1487,7 @@ fn group_d_formatter_and_splice_round_trip_fixes() {
 
 (defn run [data]
   (try
-    (fn [] (store/get {:id 1} {:on-error (fn [{:keys [code]}] code)}))
+    (fn [] ^{:on-error (fn [{:keys [code]}] code)} (store/get {:id 1}))
     (fn [{:keys [code]}] code)))
 "#;
     let wf = parse_workflow(src).expect("parses");
@@ -1493,6 +1518,10 @@ fn group_d_formatter_and_splice_round_trip_fixes() {
             branches: vec![ParallelBinding {
                 name: Spanned::new("a".to_string(), Span::default()),
                 value: Spanned::new(Expr::Int(1), Span::default()),
+                form_span: Span::default(),
+                id: None,
+                step_name: None,
+                timeout_ms: None,
             }],
         },
         Span::default(),
@@ -1556,14 +1585,30 @@ fn group_e_validation_dataflow_and_diagnostic_fixes() {
         validate_workflow(&wf_nested_items, None)
     );
 
-    // 3. Mutually exclusive branches bound to a `let` name do NOT produce false E152, while
-    // sequential duplicates (including across a branch into a later step) still do.
-    let wf_branch_ok = parse_workflow(
+    // 3. Step IDs are globally unique (matching `NodeIdMap` and `lower_workflow`): two unnamed
+    // calls to the same effect across `if` branches clash (`E152`), while distinct `:id`s pass.
+    let wf_branch_clash = parse_workflow(
         r#"(ns t (:require [http :as http]))
 (defn run [data]
   (let [res (if (:flag data)
               (http/http-request {:url "a"})
               (http/http-request {:url "b"}))]
+    res))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&wf_branch_clash, None)
+            .iter()
+            .any(|d| d.code == "E152"),
+        "{:?}",
+        validate_workflow(&wf_branch_clash, None)
+    );
+    let wf_branch_ok = parse_workflow(
+        r#"(ns t (:require [http :as http]))
+(defn run [data]
+  (let [res (if (:flag data)
+              ^{:id "req-a"} (http/http-request {:url "a"})
+              ^{:id "req-b"} (http/http-request {:url "b"}))]
     res))"#,
     )
     .unwrap();
@@ -1576,9 +1621,9 @@ fn group_e_validation_dataflow_and_diagnostic_fixes() {
         r#"(ns t (:require [http :as http]))
 (defn run [data]
   (let [_ (if (:flag data)
-            (http/http-request {:url "a"} {:id "dup"})
+            ^{:id "dup"} (http/http-request {:url "a"})
             nil)
-        _ (http/http-request {:url "b"} {:id "dup"})]
+        _ ^{:id "dup"} (http/http-request {:url "b"})]
     nil))"#,
     )
     .unwrap();
@@ -1594,8 +1639,8 @@ fn group_e_validation_dataflow_and_diagnostic_fixes() {
     let wf_eff_loop_and_map = parse_workflow(
         r#"(ns t (:require [http :as http]))
 (defn run [data]
-  (let [m {(:k data) (http/http-request {:url "a"})}
-        r (loop [x (http/http-request {:url "b"})
+  (let [m {(:k data) ^{:id "req-a"} (http/http-request {:url "a"})}
+        r (loop [x ^{:id "req-b"} (http/http-request {:url "b"})
                  i 0]
             (if (< i 1) (recur x (inc i)) x))]
     [m r]))"#,
@@ -1660,7 +1705,7 @@ fn group_e_validation_dataflow_and_diagnostic_fixes() {
         r#"(ns t (:require [http :as http]))
 (def config {:name "v"})
 (defn run [data {:keys [variables]}]
-  {:a (http/http-request {:url (:missingInMap variables)} {:id "in-map"})})"#,
+  {:a ^{:id "in-map"} (http/http-request {:url (:missingInMap variables)})})"#,
     )
     .unwrap();
     assert!(
@@ -1712,19 +1757,17 @@ fn a_branch_added_to_a_futures_group_splices_after_the_last_future() {
     branches.push(ParallelBinding {
         name: Spanned::new("c".to_string(), Span::default()),
         value: Spanned::new(Expr::Int(3), Span::default()),
+        form_span: Span::default(),
+        id: None,
+        step_name: None,
+        timeout_ms: None,
     });
     let Expr::Map(entries) = &mut body.node else {
         panic!("the group's result map")
     };
     let read = Expr::KeywordLookup {
         key: "c".to_string(),
-        target: Box::new(Spanned::new(
-            Expr::Path(PathExpr {
-                root: group,
-                segments: vec![],
-            }),
-            Span::default(),
-        )),
+        target: Box::new(Spanned::new(Expr::Var(group), Span::default())),
         default: None,
     };
     entries.push((
@@ -1797,32 +1840,32 @@ fn a_read_of_the_state_depends_on_the_writes_that_may_come_before() {
     // In order: the last write of a key is the one read.
     assert_eq!(
         state_edges(
-            r#"(do (memo/put {:a 1} {:id "a1"})
-                   (memo/put {:a 2 :b 2} {:id "a2"})
-                   (memo/all {} {:id "read"}))"#
+            r#"(do ^{:id "a1"} (memo/put {:a 1})
+                   ^{:id "a2"} (memo/put {:a 2 :b 2})
+                   ^{:id "read"} (memo/all))"#
         ),
         [edge("a2", "read", "a"), edge("a2", "read", "b")]
     );
     // A write that comes after is no source.
     assert_eq!(
-        state_edges(r#"(do (memo/all {} {:id "read"}) (memo/put {:a 1} {:id "a1"}))"#),
+        state_edges(r#"(do ^{:id "read"} (memo/all) ^{:id "a1"} (memo/put {:a 1}))"#),
         []
     );
     // A conditional's write may or may not have been made.
     assert_eq!(
         state_edges(
-            r#"(do (memo/put {:a 1} {:id "a1"})
-                   (if (:x data) (memo/put {:a 2} {:id "a2"}))
-                   (memo/all {} {:id "read"}))"#
+            r#"(do ^{:id "a1"} (memo/put {:a 1})
+                   (if (:x data) ^{:id "a2"} (memo/put {:a 2}))
+                   ^{:id "read"} (memo/all))"#
         ),
         [edge("a1", "read", "a"), edge("a2", "read", "a")]
     );
     // Each arm's, when every arm writes.
     assert_eq!(
         state_edges(
-            r#"(do (memo/put {:a 1} {:id "a1"})
-                   (if (:x data) (memo/put {:a 2} {:id "a2"}) (memo/put {:a 3} {:id "a3"}))
-                   (memo/all {} {:id "read"}))"#
+            r#"(do ^{:id "a1"} (memo/put {:a 1})
+                   (if (:x data) ^{:id "a2"} (memo/put {:a 2}) ^{:id "a3"} (memo/put {:a 3}))
+                   ^{:id "read"} (memo/all))"#
         ),
         [edge("a2", "read", "a"), edge("a3", "read", "a")]
     );
@@ -1831,8 +1874,8 @@ fn a_read_of_the_state_depends_on_the_writes_that_may_come_before() {
         state_edges(
             r#"(loop [i 0]
                  (if (< i 3)
-                   (do (memo/all {} {:id "read"})
-                       (memo/put {:n i} {:id "count"})
+                   (do ^{:id "read"} (memo/all)
+                       ^{:id "count"} (memo/put {:n i})
                        (recur (inc i)))
                    i))"#
         ),
@@ -1841,19 +1884,19 @@ fn a_read_of_the_state_depends_on_the_writes_that_may_come_before() {
     // A handler runs after any part of the body.
     assert_eq!(
         state_edges(
-            r#"(do (memo/put {:a 1} {:id "a1"})
+            r#"(do ^{:id "a1"} (memo/put {:a 1})
                    (try
-                     (fn [] (memo/put {:a 2} {:id "a2"}))
-                     (fn [e] (memo/all {} {:id "read"}))))"#
+                     (fn [] ^{:id "a2"} (memo/put {:a 2}))
+                     (fn [e] ^{:id "read"} (memo/all))))"#
         ),
         [edge("a1", "read", "a"), edge("a2", "read", "a")]
     );
     // Parallel branches each write; after them both writes may be the last.
     assert_eq!(
         state_edges(
-            r#"(let [x (future (memo/put {:a 1} {:id "left"}))
-                     y (future (memo/put {:a 2} {:id "right"}))
-                     r (memo/all {} {:id "read"})]
+            r#"(let [x (future ^{:id "left"} (memo/put {:a 1}))
+                     y (future ^{:id "right"} (memo/put {:a 2}))
+                     r ^{:id "read"} (memo/all)]
                  [@x @y r])"#
         ),
         [edge("left", "read", "a"), edge("right", "read", "a")]
@@ -1870,7 +1913,7 @@ fn try_inside_split_does_not_leak_scope_reads_or_invert_edges() {
   (let [failures (:failures data)
         fail-notices (mapv (fn [f]
                              (try
-                               (fn [] (assoc (conv/reply {:text (:orderId f)} {:id "erp-alert"})
+                               (fn [] (assoc ^{:id "erp-alert"} (conv/reply {:text (:orderId f)})
                                              :notified true))
                                (fn [err] {:orderId (:orderId f)
                                           :notified false
@@ -1943,18 +1986,25 @@ fn pure_wrappers_around_effects_validate_in_effect_positions_and_fail_in_pure_po
     let ok_src = r#"(ns workflow.wrap
   (:require [conversation :as conv]))
 (defn run [data]
-  (let [a (merge (conv/reply {:text "a"} {:id "r1"}) {:ok true})
-        b (get (conv/reply {:text "b"} {:id "r2"}) :id)
-        c (:id (conv/reply {:text "c"} {:id "r3"}))]
+  (let [a (merge ^{:id "r1"} (conv/reply {:text "a"}) {:ok true})
+        b (get ^{:id "r2"} (conv/reply {:text "b"}) :id)
+        c (:id ^{:id "r3"} (conv/reply {:text "c"}))]
     [a b c]))"#;
     let ok_wf = parse_workflow(ok_src).expect("parses");
     let diags = validate_workflow(&ok_wf, None);
     assert!(diags.is_empty(), "expected no errors, got: {diags:?}");
 
+    let cond_src = r#"(ns workflow.wrap-cond
+  (:require [conversation :as conv]))
+(defn run [data]
+  (if (get ^{:id "r1"} (conv/reply {:text "a"}) :ok) 1 2))"#;
+    let cond_wf = parse_workflow(cond_src).expect("parses");
+    assert!(validate_workflow(&cond_wf, None).is_empty());
+
     let bad_src = r#"(ns workflow.wrap-bad
   (:require [conversation :as conv]))
 (defn run [data]
-  (if (get (conv/reply {:text "a"} {:id "r1"}) :ok) 1 2))"#;
+  (filter (fn [x] (get ^{:id "r1"} (conv/reply {:text x}) :ok)) (:xs data)))"#;
     let bad_wf = parse_workflow(bad_src).expect("parses");
     assert!(
         validate_workflow(&bad_wf, None)
@@ -1968,8 +2018,8 @@ fn e152_rejects_duplicate_step_ids_after_normalization() {
     let src = r#"(ns orders.dup-step-id
   (:require [store :as store]))
 (defn run [data]
-  (let [a (store/get-order {:id 1} {:id "order_total"})
-        b (store/get-order {:id 2} {:id "order-total"})]
+  (let [a ^{:id "order_total"} (store/get-order {:id 1})
+        b ^{:id "order-total"} (store/get-order {:id 2})]
     [a b]))"#;
     let wf = parse_workflow(src).expect("parses");
     let diags = validate_workflow(&wf, None);
@@ -1980,6 +2030,105 @@ fn e152_rejects_duplicate_step_ids_after_normalization() {
 }
 
 #[test]
+fn milestone1_unified_validation_node_ids_dataflow_and_splice() {
+    // 1. Reserved step ID `"start"` and duplicate ID across loop/outer fail E152 in validate.
+    let reserved = parse_workflow(
+        r#"(ns t (:require [store :as store]))
+(defn run [data] ^{:id "start"} (store/get-order {:id 1}))"#,
+    )
+    .unwrap();
+    assert!(
+        validate_workflow(&reserved, None)
+            .iter()
+            .any(|d| d.code == "E152" && d.message.contains("start"))
+    );
+
+    // 2. NodeIdMap survives cloning the workflow (keyed by NodeId, not raw pointers).
+    let wf = parse_workflow(
+        r#"(ns t (:require [store :as store] [mail :as mail]))
+(defn run [data]
+  (let [a (store/get-order {:id (:id data)})
+        b (:customer a)
+        c (:email b)
+        cond-res (if (:ok (store/check {:id (:id data)}))
+                   (mail/send {:to c})
+                   nil)
+        pair {:first ^{:id "o1"} (store/get-order {:id 1})
+              :second ^{:id "o2"} (store/get-order {:id 2})
+              :extra (:extra data)}
+        nested (let [raw ^{:id "o3"} (store/get-order {:id 3})]
+                 {:v (:v raw) :idx (get-in data [:items 0 :name])})]
+    [cond-res pair nested]))"#,
+    )
+    .unwrap();
+    let cloned = wf.clone();
+    let ids = runtara_lisp::node_ids::NodeIdMap::build(&wf);
+    let analysis = crate::dataflow::analyze_dataflow_with_ids(&cloned, &ids);
+    // Effectful `if` condition step `check` has its read from `start`.
+    assert!(
+        analysis.reads_by_node["check"]
+            .iter()
+            .any(|r| r.binding == "data" && r.path == ["id"]),
+        "{:?}",
+        analysis.reads_by_node
+    );
+    // Multi-producer container `pair` keeps BOTH `o1` and `o2` as producers for `finish`.
+    assert!(
+        analysis.reads_by_node["finish"]
+            .iter()
+            .any(|r| r.binding == "pair" && r.producer_node_id == "o1"),
+        "{:?}",
+        analysis.reads_by_node["finish"]
+    );
+    assert!(
+        analysis.reads_by_node["finish"]
+            .iter()
+            .any(|r| r.binding == "pair" && r.producer_node_id == "o2"),
+        "{:?}",
+        analysis.reads_by_node["finish"]
+    );
+    // Pure tail of expanded `let` binding `nested` keeps `(get-in data [:items 0 :name])`.
+    assert!(
+        analysis.reads_by_node["o3"]
+            .iter()
+            .any(|r| r.binding == "data" && r.path == ["items", "0", "name"]),
+        "{:?}",
+        analysis.reads_by_node["o3"]
+    );
+    // Collapsed pure bindings preserve intermediate paths (`a -> send` has `["customer", "email"]`).
+    let bridged = project_dataflow_edges(&analysis, false);
+    assert!(
+        bridged.iter().any(|e| {
+            e.from_node_id == "a"
+                && e.to_node_id == "send"
+                && e.transitive
+                && e.paths
+                    .contains(&vec!["customer".to_string(), "email".to_string()])
+        }),
+        "{bridged:#?}"
+    );
+
+    // 3. Splice keeps notes on wildcard `_` and vector `[x y]` bindings when their values change.
+    let src = "(ns t (:require [store :as store]))\n\n(defn run [data]\n  (let [;; side effect\n        _ (store/get-order {:id 1})\n        ;; pair\n        [x y] [1 2]]\n    [x y]))\n";
+    let (old, runs) = crate::parse_workflow_with_notes(src).unwrap();
+    let mut new = old.clone();
+    if let Expr::Let { bindings, .. } = &mut new.body.node {
+        bindings[0].value = Spanned::new(Expr::Int(99), Span::default());
+        bindings[1].value = Spanned::new(
+            Expr::Vector(vec![
+                Spanned::new(Expr::Int(3), Span::default()),
+                Spanned::new(Expr::Int(4), Span::default()),
+            ]),
+            Span::default(),
+        );
+    }
+    let (spliced, outcome) = crate::splice::splice(src, &runs, &old, &new);
+    assert_eq!(outcome, crate::splice::SpliceOutcome::Spliced, "{spliced}");
+    assert!(spliced.contains(";; side effect"), "{spliced}");
+    assert!(spliced.contains(";; pair"), "{spliced}");
+}
+
+#[test]
 fn dataflow_records_tail_position_and_inline_effect_step_edges() {
     // 1. Tail-position effect step inside `if` branch and `let` body feeds the parent/output.
     let tail_src = r#"(ns orders.tail-flow
@@ -1987,7 +2136,7 @@ fn dataflow_records_tail_position_and_inline_effect_step_edges() {
             [mail :as mail]))
 (defn run [data]
   (let [order (store/get-order {:id (:id data)})]
-    (mail/send {:to (:email order)} {:id "notify"})))"#;
+    ^{:id "notify"} (mail/send {:to (:email order)})))"#;
     let tail_wf = parse_workflow(tail_src).expect("parses");
     let tail_df = analyze_dataflow(&tail_wf);
     assert!(
@@ -2013,7 +2162,7 @@ fn dataflow_records_tail_position_and_inline_effect_step_edges() {
             [mail :as mail]))
 (defn run [data]
   (let [order (store/get-order {:id (:id data)})]
-    {:sent (mail/send {:to (:email order)} {:id "send-inline"})}))"#;
+    {:sent ^{:id "send-inline"} (mail/send {:to (:email order)})}))"#;
     let inline_wf = parse_workflow(inline_src).expect("parses");
     let inline_df = analyze_dataflow(&inline_wf);
     assert!(
@@ -2031,5 +2180,274 @@ fn dataflow_records_tail_position_and_inline_effect_step_edges() {
             .any(|e| e.from_node_id == "send-inline" && e.to_node_id == "finish"),
         "expected send-inline -> finish edge: {:?}",
         inline_df.edges
+    );
+}
+
+#[test]
+fn milestone_2_ast_hygiene_and_first_class_forms() {
+    // 1. Native `:as` in `let`, nested vector destructuring, `loop`, and `defn run`.
+    let as_src = r#"(ns m2.as-test)
+
+(defn run [{:keys [id] :as all}]
+  (let [[{:keys [x] :as inner} & rest :as pair] [{:x 1} {:x 2}]]
+    (loop [{:keys [n] :as state} {:n 0}]
+      (if (< n 2)
+        (recur {:n (+ n 1)})
+        {:id id :all all :x x :inner inner :rest rest :pair pair :state state}))))"#;
+    let as_wf = parse_workflow(as_src).expect("nested :as parses");
+    assert!(matches!(
+        as_wf.run_params.data,
+        DataParam::Destructured {
+            as_name: Some(ref n),
+            ..
+        } if n == "all"
+    ));
+    let Expr::Let { bindings, .. } = &as_wf.body.node else {
+        panic!("expected Let, got {:?}", as_wf.body.node);
+    };
+    assert_eq!(bindings.len(), 1, "no synthetic split_as binding");
+    let formatted_as = format_workflow(&as_wf);
+    assert!(formatted_as.contains(":as all"), "{formatted_as}");
+    assert!(formatted_as.contains(":as inner"), "{formatted_as}");
+    assert!(formatted_as.contains(":as pair"), "{formatted_as}");
+    assert!(formatted_as.contains(":as state"), "{formatted_as}");
+
+    // 2. Destructured params in `defn-`, `try` (keeping `catch_arms`), and effectful `mapv`.
+    let destr_src = r#"(ns m2.destructure
+  (:require [store :as store]))
+
+(defn- label [{:keys [code]}]
+  (str "err:" code))
+
+(defn run [data]
+  (try
+    (fn []
+      (mapv (fn [{:keys [id]}] (store/get-order {:id id})) (:items data)))
+    (fn [{:keys [code]}]
+      (cond
+        (= code "NOT_FOUND") :missing
+        :else (label {:code code})))))"#;
+    let destr_wf = parse_workflow(destr_src).expect("destructured params parse");
+    assert!(matches!(
+        destr_wf.helpers[0].params[0],
+        LetPattern::Keys { .. }
+    ));
+    let Expr::Try {
+        error_pattern,
+        catch_arms,
+        ..
+    } = &destr_wf.body.node
+    else {
+        panic!("expected Try");
+    };
+    assert!(matches!(error_pattern, LetPattern::Keys { .. }));
+    assert!(
+        !catch_arms.is_empty(),
+        "catch_arms must populate even when error param is destructured"
+    );
+    let formatted_destr = format_workflow(&destr_wf);
+    assert!(
+        !formatted_destr.contains("__arg"),
+        "no synthetic __arg wrapper in formatted output:\n{formatted_destr}"
+    );
+    assert_eq!(
+        format_workflow(&parse_workflow(&formatted_destr).expect("reparses")),
+        formatted_destr
+    );
+
+    // 3. `if-let` step-ID stability regardless of `else` shadowing, plus comments/splicing in first-class forms.
+    let if_let_a = r#"(ns m2.if-let
+  (:require [store :as store]))
+
+(defn run [data]
+  (let [x 1]
+    (if-let [x (:id data)]
+      (store/get-order {:id x})
+      (store/get-order {:id 0}))))"#;
+    let if_let_b = r#"(ns m2.if-let
+  (:require [store :as store]))
+
+(defn run [data]
+  (let [x 1]
+    (if-let [x (:id data)]
+      (store/get-order {:id x})
+      (store/get-order {:id x}))))"#;
+    let wf_a = parse_workflow(if_let_a).expect("if_let_a");
+    let wf_b = parse_workflow(if_let_b).expect("if_let_b");
+    let ids_a: Vec<_> = runtara_lisp::node_ids::step_ids(&wf_a)
+        .into_values()
+        .map(|s| s.id)
+        .collect();
+    let ids_b: Vec<_> = runtara_lisp::node_ids::step_ids(&wf_b)
+        .into_values()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(
+        ids_a, ids_b,
+        "if-let step IDs must not shift when else mentions the bound symbol"
+    );
+
+    let noted_src = "(ns m2.forms\n  (:require [store :as store]))\n\n(defn run [data]\n  (when (:ok data)\n    ;; inside when\n    (and (:a data) (or (:b data) (when-let [id (:id data)]\n                                   (store/get-order {:id id}))))))\n";
+    let (noted_wf, runs) = crate::parse_workflow_with_notes(noted_src).expect("noted parses");
+    let mut edited = noted_wf.clone();
+    if let Expr::When { cond, .. } = &mut edited.body.node {
+        **cond = Spanned::new(Expr::Bool(true), Span::default());
+    }
+    let (spliced, outcome) = crate::splice::splice(noted_src, &runs, &noted_wf, &edited);
+    assert_eq!(outcome, crate::splice::SpliceOutcome::Spliced, "{spliced}");
+    assert!(spliced.contains(";; inside when"), "{spliced}");
+    assert!(spliced.contains("(when true"), "{spliced}");
+    assert!(spliced.contains("(when-let [id (:id data)]"), "{spliced}");
+
+    // 4. Embedded-colon keywords and `_` as helper name / require alias are rejected.
+    assert!(parse_expr(":a:b").is_err());
+    assert!(parse_workflow("(ns m2.bad)\n(defn- _ [x] x)\n(defn run [d] d)").is_err());
+    assert!(parse_workflow("(ns m2.bad (:require [store :as _]))\n(defn run [d] d)").is_err());
+}
+
+#[test]
+fn milestone_4_prefix_metadata_and_formatting_fixes() {
+    // 1. Prefix `^{...}` on 0-arg effect calls, positional+map calls, and `future` bindings.
+    let src = r#"(ns m4.prefix
+  (:require [clock :as clock]
+            [http :as http]
+            [store :as store]))
+
+(defn run [data]
+  (let [t ^{:id "now-step"} (clock/now)
+        posted ^{:id "post" :timeout-ms 5000} (http/post (:url data) {:a 1})
+        fetched ^{:id "fetch-order" :name "Fetch Order" :timeout-ms 3000} (future (store/get-order {:id (:id data)}))]
+    {:t t :posted posted :fetched @fetched}))"#;
+    let wf = parse_workflow(src).expect("prefix metadata parses");
+    assert!(
+        validate_workflow(&wf, None).is_empty(),
+        "{:?}",
+        validate_workflow(&wf, None)
+    );
+    let formatted = format_workflow(&wf);
+    assert!(
+        formatted.contains("^{:id \"now-step\"} (clock/now)"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains("^{:id \"post\"\n")
+            && formatted.contains("(http/post (:url data) {:a 1})"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains(
+            "fetched ^{:id \"fetch-order\" :name \"Fetch Order\" :timeout-ms 3000} (future"
+        ),
+        "{formatted}"
+    );
+    assert_eq!(
+        format_workflow(&parse_workflow(&formatted).expect("reparses")),
+        formatted
+    );
+
+    // 2. Trailing map is a normal argument, NOT options; stacked duplicate `:parallelism` is rejected.
+    let trailing = parse_workflow(
+        "(ns m4.trail (:require [http :as http]))\n(defn run [d] (http/post (:url d) {:a 1}))",
+    )
+    .expect("parses");
+    let Expr::Call(call) = &trailing.body.node else {
+        panic!("expected Call");
+    };
+    assert_eq!(call.args.len(), 2);
+    assert!(call.id.is_none() && call.options.is_empty());
+
+    let dup_par = parse_workflow(
+        "(ns m4.dup (:require [http :as http]))\n(defn run [d] ^{:parallelism 2} ^{:parallelism 4} (pmap (fn [x] (http/get {:x x})) (:xs d)))",
+    );
+    assert!(
+        dup_par.is_err(),
+        "duplicate stacked :parallelism must be rejected"
+    );
+
+    // 3. Alias rename updates formatted effect call prefixes dynamically.
+    let mut renamed =
+        parse_workflow("(ns m4.alias (:require [store :as s]))\n(defn run [d] (s/get {:id 1}))")
+            .unwrap();
+    renamed.requires[0].alias = Some("db".to_string());
+    let fmt_renamed = format_workflow(&renamed);
+    assert!(fmt_renamed.contains("(db/get {:id 1})"), "{fmt_renamed}");
+    assert!(parse_workflow(&fmt_renamed).is_ok(), "{fmt_renamed}");
+
+    // 4. Empty `(def config {})` is preserved across formatting.
+    let empty_cfg =
+        parse_workflow("(ns m4.cfg)\n\n;; keep cfg\n(def config {})\n\n(defn run [d] d)").unwrap();
+    let fmt_cfg = format_workflow(&empty_cfg);
+    assert!(fmt_cfg.contains("(def config {})"), "{fmt_cfg}");
+    assert!(fmt_cfg.contains(";; keep cfg"), "{fmt_cfg}");
+    assert_eq!(format_workflow(&parse_workflow(&fmt_cfg).unwrap()), fmt_cfg);
+
+    // 5. `SplitSyntax::Pmap` with `parallelism: None` formats as `mapv` (never reparsing as Unlimited).
+    let mut pmap_wf = parse_workflow(
+        "(ns m4.pmap (:require [http :as http]))\n(defn run [d] (pmap (fn [x] (http/get {:x x})) (:xs d)))",
+    )
+    .unwrap();
+    if let Expr::Split(s) = &mut pmap_wf.body.node {
+        s.parallelism = None;
+    }
+    let fmt_pmap = format_workflow(&pmap_wf);
+    assert!(fmt_pmap.contains("(mapv "), "{fmt_pmap}");
+    let reparsed_pmap = parse_workflow(&fmt_pmap).unwrap();
+    let Expr::Split(s) = &reparsed_pmap.body.node else {
+        panic!("expected Split");
+    };
+    assert_eq!(s.parallelism, None);
+
+    // 6. Collision-free `__` -> `_s_` renaming (including `"__"` and existing `_s_tmp`).
+    let mut coll_wf = parse_workflow("(ns m4.ren)\n(defn run [_s_x] _s_x)").unwrap();
+    coll_wf.body = Spanned::new(
+        Expr::Let {
+            bindings: vec![
+                LetBinding {
+                    pattern: LetPattern::Ident(Spanned::new("__x".to_string(), Span::default())),
+                    value: Spanned::new(Expr::Int(1), Span::default()),
+                },
+                LetBinding {
+                    pattern: LetPattern::Ident(Spanned::new("__".to_string(), Span::default())),
+                    value: Spanned::new(Expr::Int(2), Span::default()),
+                },
+            ],
+            body: Box::new(Spanned::new(
+                Expr::Vector(vec![
+                    Spanned::new(Expr::Var("_s_x".to_string()), Span::default()),
+                    Spanned::new(Expr::Var("__x".to_string()), Span::default()),
+                    Spanned::new(Expr::Var("__".to_string()), Span::default()),
+                ]),
+                Span::default(),
+            )),
+        },
+        Span::default(),
+    );
+    let fmt_coll = format_workflow(&coll_wf);
+    assert!(
+        fmt_coll.contains("_s_x_1"),
+        "must avoid colliding with _s_x:\n{fmt_coll}"
+    );
+    assert!(
+        fmt_coll.contains("_s_tmp"),
+        "must turn `__` into valid ident:\n{fmt_coll}"
+    );
+    assert!(parse_workflow(&fmt_coll).is_ok(), "{fmt_coll}");
+
+    // 7. Inline trailing comment attaches to its own line's binding (not the next line),
+    //    and comment above `cond :else` stays above `:else`.
+    let inline_src = "(ns m4.notes)\n\n(defn run [data]\n  (let [a 1 ; about a\n        b 2]\n    (cond\n      (= a 1) :one\n      ;; default arm\n      :else :other)))\n";
+    let inline_wf = parse_workflow(inline_src).unwrap();
+    let fmt_inline = format_workflow(&inline_wf);
+    assert!(
+        fmt_inline.contains(";; about a\n        a 1"),
+        "inline comment must attach to `a 1`, got:\n{fmt_inline}"
+    );
+    assert!(
+        fmt_inline.contains(";; default arm\n      :else"),
+        "comment above :else must stay above :else, got:\n{fmt_inline}"
+    );
+    assert_eq!(
+        format_workflow(&parse_workflow(&fmt_inline).unwrap()),
+        fmt_inline
     );
 }

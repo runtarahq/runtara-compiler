@@ -12,8 +12,7 @@
   ;;    `before_effect` replays `order_e0` BEFORE `required::check`, so the in-progress step
   ;;    replays cleanly and finishes with v2's post-wait calculation.
   (let [_     (if (:audit data)
-                (mail/send {:to "audit@example.test" :subject "Audit"} {:id "audit-mail"})
+                ^{:id "audit-mail"} (mail/send {:to "audit@example.test" :subject "Audit"})
                 nil)
-        order (store/get-order {:id (:id data) :region (:region data)}
-                               {:id "order" :confirm-delay-ms 5000})]
+        order ^{:id "order" :confirm-delay-ms 5000} (store/get-order {:id (:id data) :region (:region data)})]
     {:version 2 :total (* 2 (:total order))}))

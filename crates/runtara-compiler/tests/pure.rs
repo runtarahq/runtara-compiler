@@ -5,8 +5,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-
 use common::{Ran, run_expression, runtime_bytes};
 use runtara_compiler::link::Runtime;
 use runtara_compiler::pure::{CompileError, compile};
@@ -21,7 +19,7 @@ fn runtime() -> Runtime<'static> {
 
 fn ir(source: &str) -> PureExprIr {
     let parsed = parse_expr(source).unwrap_or_else(|e| panic!("`{source}` does not parse: {e:?}"));
-    let ctx = EvalContext::workflow(json!({}), json!({}), json!({}));
+    let ctx = EvalContext::workflow();
     lower_pure_expr(&parsed.node, &ctx).unwrap_or_else(|e| panic!("`{source}` is not pure: {e}"))
 }
 
@@ -75,19 +73,34 @@ fn a_reference_reads_a_path_into_the_input() {
 
 #[test]
 fn a_refusal_gives_its_reason_and_no_result() {
+    let refusal_message = |raw: String| -> String {
+        let v: Value = serde_json::from_str(&raw).expect("status 0 error is JSON");
+        assert_eq!(v["code"], Value::Null, "{v}");
+        assert_eq!(v["category"], "unknown", "{v}");
+        assert_eq!(v["severity"], "error", "{v}");
+        v["message"].as_str().expect("message string").to_string()
+    };
     assert_eq!(
-        compiled("(/ 1 0)", json!({})).unwrap_err(),
+        refusal_message(compiled("(/ 1 0)", json!({})).unwrap_err()),
         "division by zero"
     );
-    let reason = compiled("(inc (:s data))", json!({"s": "x"})).unwrap_err();
+    let reason = refusal_message(compiled("(inc (:s data))", json!({"s": "x"})).unwrap_err());
     assert!(reason.contains("inc"), "{reason}");
     // Inside a loop, inside a call's arguments.
-    let reason = compiled("(str \"a\" (mapv (fn [x] (/ 10 x)) [1 2 0 5]))", json!({})).unwrap_err();
+    let reason = refusal_message(
+        compiled("(str \"a\" (mapv (fn [x] (/ 10 x)) [1 2 0 5]))", json!({})).unwrap_err(),
+    );
     assert_eq!(reason, "division by zero");
-    let reason = compiled("(reduce (fn [a b] (str a b)) [])", json!({})).unwrap_err();
+    let reason =
+        refusal_message(compiled("(reduce (fn [a b] (str a b)) [])", json!({})).unwrap_err());
     assert!(reason.contains("reduce"), "{reason}");
-    let reason = compiled("(let [[a b] 5] a)", json!({})).unwrap_err();
+    let reason = refusal_message(compiled("(let [[a b] 5] a)", json!({})).unwrap_err());
     assert!(reason.contains("let"), "{reason}");
+    // `fail` raises its exact JSON payload, matching `workflow::compile`.
+    let failed: Value =
+        serde_json::from_str(&compiled("(fail {:code \"CUSTOM\" :n 7})", json!({})).unwrap_err())
+            .expect("fail error is JSON");
+    assert_eq!(failed, json!({"code": "CUSTOM", "n": 7}));
     // A branch not taken refuses nothing.
     assert_eq!(
         compiled("(if true 1 (/ 1 0))", json!({})).unwrap(),
@@ -100,10 +113,19 @@ fn input_that_is_not_json_is_refused() {
     let linked = compile(&runtime(), &[("main", &ir("1"))]).unwrap();
     let engine = Engine::default();
     let module = Module::new(&engine, &linked.bytes).unwrap();
-    let reason = run_expression(&engine, &module, "main", "{")
+    let raw = run_expression(&engine, &module, "main", "{")
         .outcome
         .unwrap_err();
-    assert!(reason.starts_with("invalid JSON"), "{reason}");
+    let err: Value = serde_json::from_str(&raw).expect("refusal is JSON");
+    assert_eq!(err["code"], Value::Null, "{err}");
+    assert_eq!(err["severity"], "error", "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("invalid JSON"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -119,11 +141,11 @@ fn ir_the_parser_does_not_write_compiles_too() {
     let run = |expr: &PureExprIr| run_ir(expr, &input).outcome.unwrap();
 
     // A map with string keys, a literal that is a collection, an integer past a long.
-    let map = PureExprIr::Map {
-        entries: BTreeMap::from([
-            ("b".to_string(), lit(json!([1, 2.0, {"k": null}]))),
-            ("a".to_string(), lit(json!(18_446_744_073_709_551_615_u64))),
-        ]),
+    let map = PureExprIr::Entries {
+        entries: vec![
+            (lit(json!("a")), lit(json!(18_446_744_073_709_551_615_u64))),
+            (lit(json!("b")), lit(json!([1, 2.0, {"k": null}]))),
+        ],
     };
     assert_eq!(
         run(&map),
@@ -134,15 +156,19 @@ fn ir_the_parser_does_not_write_compiles_too() {
         name: "nobody".to_string(),
     };
     assert_eq!(run(&unbound), "null");
-    // A key lookup's default is used only when the key is not there: `nil` under the key
-    // is found.
-    let lookup = |target: Value| PureExprIr::GetKey {
-        key: "k".to_string(),
-        target: Box::new(lit(target)),
-        default: Some(Box::new(PureExprIr::Call {
-            op: PureExprOp::Add,
-            args: vec![lit(json!(1)), lit(json!(2))],
-        })),
+    // 3-arg `get` uses the default only when the key is absent: `nil` under the key is found.
+    let lookup = |target: Value| PureExprIr::Call {
+        op: PureExprOp::Get,
+        args: vec![
+            lit(target),
+            PureExprIr::Kw {
+                name: "k".to_string(),
+            },
+            PureExprIr::Call {
+                op: PureExprOp::Add,
+                args: vec![lit(json!(1)), lit(json!(2))],
+            },
+        ],
     };
     assert_eq!(run(&lookup(json!({"k": null}))), "null");
     assert_eq!(run(&lookup(json!({"j": 1}))), "3");
@@ -284,23 +310,6 @@ fn inlined_ops_direct_get_key_root_caching_and_leave_replace_preserve_semantics(
         eager.outcome.is_err(),
         "3-arg get must evaluate default eagerly"
     );
-
-    // `PureExprIr::GetKey` evaluates its default lazily: when the key exists, the failing
-    // default is skipped.
-    let lazy_get_key = PureExprIr::GetKey {
-        key: "a".to_string(),
-        target: Box::new(PureExprIr::Lit {
-            value: json!({"a": 1}),
-        }),
-        default: Some(Box::new(PureExprIr::Call {
-            op: PureExprOp::Div,
-            args: vec![
-                PureExprIr::Lit { value: json!(1) },
-                PureExprIr::Lit { value: json!(0) },
-            ],
-        })),
-    };
-    assert_eq!(run_ir(&lazy_get_key, &json!({})).outcome.unwrap(), "1");
 
     // Repeated `data` root references cached across loop iterations.
     assert_eq!(

@@ -115,7 +115,7 @@ fn cases(file: File) -> Vec<Case> {
 /// compiled: it does not parse, or it is not pure.
 fn lowered(expr: &str) -> Option<PureExprIr> {
     let parsed = parse_expr(expr).ok()?;
-    let ctx = EvalContext::workflow(json!({}), json!({}), json!({}));
+    let ctx = EvalContext::workflow();
     lower_pure_expr(&parsed.node, &ctx).ok()
 }
 

@@ -7,11 +7,11 @@
 (def config {:name "Order follow-up v2"})
 
 (defn run [data]
-  (let [order   (store/get-order {:id (:id data)} {:id "get-order"})
-        welcome (mail/send {:to (:email order) :subject "Welcome"} {:id "send-welcome"})
-        _       (wf/delay 86400000 {:id "wait-followup"})
-        remind  (mail/send {:to (:email order) :subject "Reminder v2 (improved)"} {:id "send-reminder"})
-        logged  (crm/record-followup {:order (:id data) :message (:messageId remind)} {:id "record-followup"})]
+  (let [order   ^{:id "get-order"} (store/get-order {:id (:id data)})
+        welcome ^{:id "send-welcome"} (mail/send {:to (:email order) :subject "Welcome"})
+        _       ^{:id "wait-followup"} (wf/delay 86400000)
+        remind  ^{:id "send-reminder"} (mail/send {:to (:email order) :subject "Reminder v2 (improved)"})
+        logged  ^{:id "record-followup"} (crm/record-followup {:order (:id data) :message (:messageId remind)})]
     {:version 2
      :welcome (:messageId welcome)
      :reminder (:messageId remind)

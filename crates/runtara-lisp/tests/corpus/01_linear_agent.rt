@@ -9,8 +9,7 @@
             :crm {:type :connection :integration "crm" :required true}}})
 
 (defn run [data]
-  (let [customer (crm/get-order
-                   {:id (:customerId data)}
-                   {:connection (:crm data) :timeout-ms 5000})]
+  (let [customer ^{:connection (:crm data) :timeout-ms 5000}
+                 (crm/get-order {:id (:customerId data)})]
     {:id (:customerId data)
      :name (:name customer)}))

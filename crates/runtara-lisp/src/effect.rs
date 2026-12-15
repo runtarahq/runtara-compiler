@@ -3,9 +3,9 @@
 //! Effect declarations: what the embedder tells the language about the calls
 //! that touch the outside world.
 //!
-//! An effect is declared by name, with the imports that reach it, its
-//! signature, and whether it may suspend. Validation reads the names and
-//! signatures; the compiler reads the imports and whether the effect suspends.
+//! An effect is declared by name, with the imports that reach it and its
+//! signature. Validation reads the names and signatures; the compiler reads the
+//! imports and clock marker.
 //!
 //! Not yet stable: the type is fixed when the compiler's interface is.
 
@@ -155,15 +155,12 @@ pub struct EffectInput {
     pub required: bool,
 }
 
-/// What an effect takes and gives.
+/// What an effect takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectSignature {
     #[serde(default)]
     pub inputs: Vec<EffectInput>,
-    /// The type of the value the effect gives, where the embedder states one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<DataType>,
 }
 
 impl EffectSignature {
@@ -175,6 +172,22 @@ impl EffectSignature {
     pub fn required_inputs(&self) -> impl Iterator<Item = &EffectInput> {
         self.inputs.iter().filter(|input| input.required)
     }
+}
+
+/// How an embedder's form relates to a call, for validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    /// The form replaces the call completely (for example a form-only namespace or an
+    /// embedded child workflow's `run`). Validation does not require a declaration for the
+    /// effect and permits function arguments and options.
+    Replaces,
+    /// The form wraps a call to a declared effect, consuming the named metadata options
+    /// (for example `&["on-error", "max-retries", "retry-delay-ms"]`). Validation still checks
+    /// the underlying effect declaration, arity, required inputs, and non-consumed options,
+    /// while permitting functions inside `consumed_options`.
+    Wraps {
+        consumed_options: &'static [&'static str],
+    },
 }
 
 /// The inputs of an effect that starts another run, which validation looks at.
@@ -210,14 +223,6 @@ pub struct EffectDeclaration {
     /// A deadline reads it once, on entry, to know when it expires. At most one effect is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clock: bool,
-    /// Whether the effect's import may answer "not yet" with a wake condition.
-    #[serde(default)]
-    pub may_suspend: bool,
-    /// Whether the host acts on the call under an identity taken from the call site, so that
-    /// a replay does not act twice. Such a call needs a place in the program that names it
-    /// the same on every run. An effect that may suspend is one of these whatever this says.
-    #[serde(default)]
-    pub operation_scoped: bool,
     /// Set for an effect that starts another run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts_run: Option<StartsRun>,
@@ -346,8 +351,6 @@ mod tests {
             positional: Vec::new(),
             kind: None,
             clock: false,
-            may_suspend: false,
-            operation_scoped: false,
             starts_run: None,
         }
     }
@@ -433,7 +436,6 @@ mod tests {
                     required: false,
                 },
             ],
-            output: Some(DataType::Object),
         };
         let required: Vec<&str> = signature
             .required_inputs()
@@ -454,15 +456,12 @@ mod tests {
                     "start": {"module": "effects", "name": "store.reserve.start"}
                 },
                 "signature": {
-                    "inputs": [{"name": "sku", "dataType": "string", "required": true}],
-                    "output": "object"
-                },
-                "maySuspend": true
+                    "inputs": [{"name": "sku", "dataType": "string", "required": true}]
+                }
             },
             {
                 "name": "runs/start",
                 "imports": {"call": {"module": "effects", "name": "runs.start"}},
-                "operationScoped": true,
                 "startsRun": {"targetInput": "workflowId", "labelInput": "runLabel"}
             },
             {
@@ -472,19 +471,15 @@ mod tests {
         ]))
         .unwrap();
         let reserve = effects.get("store", "reserve").unwrap();
-        assert!(reserve.may_suspend);
         assert_eq!(
             reserve.imports.start,
             Some(ImportName::new("effects", "store.reserve.start"))
         );
         let now = effects.get("clock", "now").unwrap();
-        assert!(!now.may_suspend);
         assert_eq!(now.imports.start, None);
         assert!(now.signature.inputs.is_empty());
-        assert!(!now.operation_scoped);
         assert_eq!(now.starts_run, None);
         let start = effects.get("runs", "start").unwrap();
-        assert!(start.operation_scoped);
         assert_eq!(start.starts_run.as_ref().unwrap().label_input, "runLabel");
 
         let written = serde_json::to_value(&effects).unwrap();

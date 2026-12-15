@@ -43,15 +43,6 @@ fn opt_expr(expr: &GExpr) -> GExpr {
                 .map(|(k, v)| (opt_expr(k), opt_expr(v)))
                 .collect(),
         },
-        GExpr::GetKey {
-            key,
-            target,
-            default,
-        } => GExpr::GetKey {
-            key: key.clone(),
-            target: Box::new(opt_expr(target)),
-            default: default.as_deref().map(|d| Box::new(opt_expr(d))),
-        },
         GExpr::Call { op, args } => {
             let args: Vec<GExpr> = args.iter().map(opt_expr).collect();
             if let Some(folded) = fold_call(*op, &args) {
@@ -122,6 +113,7 @@ fn opt_expr(expr: &GExpr) -> GExpr {
             effect: call.effect.clone(),
             input: Box::new(opt_expr(&call.input)),
             options: call.options.as_deref().map(|o| Box::new(opt_expr(o))),
+            span: call.span,
         }),
         GExpr::Group {
             step,
@@ -136,21 +128,13 @@ fn opt_expr(expr: &GExpr) -> GExpr {
             body: Box::new(opt_expr(body)),
         },
         GExpr::Loop {
-            prev,
-            index,
-            condition,
-            limit,
+            bindings,
             body,
+            track_path,
         } => GExpr::Loop {
-            prev: prev.clone(),
-            index: index.clone(),
-            condition: Box::new(opt_expr(condition)),
-            limit: *limit,
-            body: Box::new(opt_expr(body)),
-        },
-        GExpr::Iterate { bindings, body } => GExpr::Iterate {
             bindings: bindings.iter().map(opt_binding).collect(),
             body: Box::new(opt_expr(body)),
+            track_path: *track_path,
         },
         GExpr::Recur { args } => GExpr::Recur {
             args: args.iter().map(opt_expr).collect(),
@@ -173,7 +157,11 @@ fn opt_expr(expr: &GExpr) -> GExpr {
         GExpr::Parallel { bodies } => GExpr::Parallel {
             bodies: bodies
                 .iter()
-                .map(|(n, b)| (n.clone(), opt_expr(b)))
+                .map(|b| runtara_lisp_forms::ParallelBody {
+                    name: b.name.clone(),
+                    body: opt_expr(&b.body),
+                    defer_error: b.defer_error,
+                })
                 .collect(),
         },
         GExpr::Deadline { millis, body } => GExpr::Deadline {
@@ -193,16 +181,26 @@ fn opt_binding(binding: &GBinding) -> GBinding {
 fn opt_pattern(pattern: &GPattern) -> GPattern {
     match pattern {
         GPattern::Wildcard | GPattern::Ident { .. } => pattern.clone(),
-        GPattern::Keys { keys, defaults } => GPattern::Keys {
+        GPattern::Keys {
+            keys,
+            defaults,
+            as_name,
+        } => GPattern::Keys {
             keys: keys.clone(),
             defaults: defaults
                 .iter()
                 .map(|(k, v)| (k.clone(), opt_expr(v)))
                 .collect(),
+            as_name: as_name.clone(),
         },
-        GPattern::Vector { items, rest } => GPattern::Vector {
+        GPattern::Vector {
+            items,
+            rest,
+            as_name,
+        } => GPattern::Vector {
             items: items.iter().map(opt_pattern).collect(),
             rest: rest.as_deref().map(|r| Box::new(opt_pattern(r))),
+            as_name: as_name.clone(),
         },
     }
 }
@@ -248,7 +246,6 @@ fn const_str(expr: &GExpr) -> Option<&str> {
 
 fn fold_call(op: PureExprOp, args: &[GExpr]) -> Option<GExpr> {
     match (op, args) {
-        (PureExprOp::Deref, [inner]) => Some(inner.clone()),
         (PureExprOp::Not, [a]) => Some(lit_bool(!const_truthiness(a)?)),
         (PureExprOp::Boolean, [a]) => Some(lit_bool(const_truthiness(a)?)),
         (PureExprOp::NilPred, [GExpr::Lit { value }]) => Some(lit_bool(value.is_null())),
@@ -374,16 +371,9 @@ fn is_total_pure(expr: &GExpr) -> bool {
         GExpr::Entries { entries } => entries
             .iter()
             .all(|(k, v)| is_total_pure(k) && is_total_pure(v)),
-        GExpr::GetKey {
-            target, default, ..
-        } => is_total_pure(target) && default.as_deref().is_none_or(is_total_pure),
         GExpr::Call { op, args } => {
             let safe_op = match op {
-                PureExprOp::Not
-                | PureExprOp::Eq
-                | PureExprOp::Ne
-                | PureExprOp::PrStr
-                | PureExprOp::Deref => true,
+                PureExprOp::Not | PureExprOp::Eq | PureExprOp::Ne | PureExprOp::PrStr => true,
                 PureExprOp::Some
                 | PureExprOp::NilPred
                 | PureExprOp::Boolean
@@ -430,7 +420,6 @@ fn is_total_pure(expr: &GExpr) -> bool {
         | GExpr::Effect(_)
         | GExpr::Group { .. }
         | GExpr::Loop { .. }
-        | GExpr::Iterate { .. }
         | GExpr::Recur { .. }
         | GExpr::Each { .. }
         | GExpr::Parallel { .. }
@@ -479,7 +468,11 @@ fn prune_let(bindings: Vec<GBinding>, body: GExpr) -> GExpr {
                     });
                 }
             }
-            GPattern::Keys { keys, defaults } => {
+            GPattern::Keys {
+                keys,
+                defaults,
+                as_name,
+            } => {
                 let mut kept_keys = Vec::with_capacity(keys.len());
                 let mut kept_defaults = BTreeMap::new();
                 for key in &keys {
@@ -498,14 +491,18 @@ fn prune_let(bindings: Vec<GBinding>, body: GExpr) -> GExpr {
                         }
                     }
                 }
-                // All originally bound keys shadow any outer bindings of the same name.
+                let kept_as = as_name.as_ref().filter(|a| used.contains(*a)).cloned();
+                // All originally bound keys and `:as` shadow any outer bindings of the same name.
                 for key in &keys {
                     used.remove(key);
+                }
+                if let Some(a) = &as_name {
+                    used.remove(a);
                 }
                 for default_expr in kept_defaults.values() {
                     collect_free_locals(default_expr, &HashSet::new(), &mut used);
                 }
-                if kept_keys.is_empty() {
+                if kept_keys.is_empty() && kept_as.is_none() {
                     if !is_total_pure(&value) {
                         collect_free_locals(&value, &HashSet::new(), &mut used);
                         kept_rev.push(GBinding {
@@ -519,17 +516,29 @@ fn prune_let(bindings: Vec<GBinding>, body: GExpr) -> GExpr {
                         pattern: GPattern::Keys {
                             keys: kept_keys,
                             defaults: kept_defaults,
+                            as_name: kept_as,
                         },
                         value,
                     });
                 }
             }
-            GPattern::Vector { items, rest } => {
+            GPattern::Vector {
+                items,
+                rest,
+                as_name,
+            } => {
                 // Keep `GPattern::Vector` itself so `rt_positional` validation still runs,
                 // while turning unused bound items/rest into wildcards (skipping `rt_item`/`rt_tail`).
                 // Vector patterns bind left-to-right, so prune right-to-left so a later element's
                 // `:or` default keeps earlier elements live.
-                let pruned = prune_vector_pattern(GPattern::Vector { items, rest }, &mut used);
+                let pruned = prune_vector_pattern(
+                    GPattern::Vector {
+                        items,
+                        rest,
+                        as_name,
+                    },
+                    &mut used,
+                );
                 collect_free_locals(&value, &HashSet::new(), &mut used);
                 kept_rev.push(GBinding {
                     pattern: pruned,
@@ -560,7 +569,11 @@ fn prune_vector_pattern(pattern: GPattern, used: &mut HashSet<String>) -> GPatte
                 GPattern::Wildcard
             }
         }
-        GPattern::Keys { keys, defaults } => {
+        GPattern::Keys {
+            keys,
+            defaults,
+            as_name,
+        } => {
             let mut kept_keys = Vec::with_capacity(keys.len());
             let mut kept_defaults = BTreeMap::new();
             for key in &keys {
@@ -576,22 +589,32 @@ fn prune_vector_pattern(pattern: GPattern, used: &mut HashSet<String>) -> GPatte
                     None => {}
                 }
             }
+            let kept_as = as_name.as_ref().filter(|a| used.contains(*a)).cloned();
             for key in &keys {
                 used.remove(key);
+            }
+            if let Some(a) = &as_name {
+                used.remove(a);
             }
             for d in kept_defaults.values() {
                 collect_free_locals(d, &HashSet::new(), used);
             }
-            if kept_keys.is_empty() {
+            if kept_keys.is_empty() && kept_as.is_none() {
                 GPattern::Wildcard
             } else {
                 GPattern::Keys {
                     keys: kept_keys,
                     defaults: kept_defaults,
+                    as_name: kept_as,
                 }
             }
         }
-        GPattern::Vector { items, rest } => {
+        GPattern::Vector {
+            items,
+            rest,
+            as_name,
+        } => {
+            let kept_as = as_name.filter(|a| used.remove(a));
             let rest = rest.map(|r| Box::new(prune_vector_pattern(*r, used)));
             let mut pruned_rev = Vec::with_capacity(items.len());
             for item in items.into_iter().rev() {
@@ -601,6 +624,7 @@ fn prune_vector_pattern(pattern: GPattern, used: &mut HashSet<String>) -> GPatte
             GPattern::Vector {
                 items: pruned_rev,
                 rest,
+                as_name: kept_as,
             }
         }
     }
@@ -621,9 +645,18 @@ fn collect_pattern_free_locals_and_bind(
                 shadowed.insert(name.clone());
             }
         }
-        GPattern::Keys { keys, defaults } => {
+        GPattern::Keys {
+            keys,
+            defaults,
+            as_name,
+        } => {
             for d in defaults.values() {
                 collect_free_locals(d, shadowed, out);
+            }
+            if let Some(a) = as_name
+                && a != "_"
+            {
+                shadowed.insert(a.clone());
             }
             for key in keys {
                 if key != "_" {
@@ -631,12 +664,21 @@ fn collect_pattern_free_locals_and_bind(
                 }
             }
         }
-        GPattern::Vector { items, rest } => {
+        GPattern::Vector {
+            items,
+            rest,
+            as_name,
+        } => {
             for item in items {
                 collect_pattern_free_locals_and_bind(item, shadowed, out);
             }
             if let Some(rest) = rest {
                 collect_pattern_free_locals_and_bind(rest, shadowed, out);
+            }
+            if let Some(a) = as_name
+                && a != "_"
+            {
+                shadowed.insert(a.clone());
             }
         }
     }
@@ -659,14 +701,6 @@ fn collect_free_locals(expr: &GExpr, shadowed: &HashSet<String>, out: &mut HashS
             for (k, v) in entries {
                 collect_free_locals(k, shadowed, out);
                 collect_free_locals(v, shadowed, out);
-            }
-        }
-        GExpr::GetKey {
-            target, default, ..
-        } => {
-            collect_free_locals(target, shadowed, out);
-            if let Some(default) = default {
-                collect_free_locals(default, shadowed, out);
             }
         }
         GExpr::Call { args, .. } => {
@@ -693,7 +727,7 @@ fn collect_free_locals(expr: &GExpr, shadowed: &HashSet<String>, out: &mut HashS
             }
             collect_free_locals(body, &inner, out);
         }
-        GExpr::Let { bindings, body } | GExpr::Iterate { bindings, body } => {
+        GExpr::Let { bindings, body } | GExpr::Loop { bindings, body, .. } => {
             let mut inner = shadowed.clone();
             for binding in bindings {
                 collect_free_locals(&binding.value, &inner, out);
@@ -728,25 +762,6 @@ fn collect_free_locals(expr: &GExpr, shadowed: &HashSet<String>, out: &mut HashS
                 collect_free_locals(&handler.body, &inner, out);
             }
         }
-        GExpr::Loop {
-            prev,
-            index,
-            condition,
-            body,
-            ..
-        } => {
-            let mut inner = shadowed.clone();
-            if prev != "_" {
-                inner.insert(prev.clone());
-            }
-            if let Some(index) = index
-                && index != "_"
-            {
-                inner.insert(index.clone());
-            }
-            collect_free_locals(condition, &inner, out);
-            collect_free_locals(body, &inner, out);
-        }
         GExpr::Each {
             item,
             index,
@@ -767,8 +782,8 @@ fn collect_free_locals(expr: &GExpr, shadowed: &HashSet<String>, out: &mut HashS
             collect_free_locals(body, &inner, out);
         }
         GExpr::Parallel { bodies } => {
-            for (_, body) in bodies {
-                collect_free_locals(body, shadowed, out);
+            for b in bodies {
+                collect_free_locals(&b.body, shadowed, out);
             }
         }
         GExpr::Deadline { millis, body } => {
@@ -836,12 +851,14 @@ mod tests {
                     effect: Some("pay/charge".to_string()),
                     name: None,
                     id_from: IdFrom::Name,
+                    span: None,
                 }),
                 handler: None,
                 body: Box::new(GExpr::Effect(EffectCall {
                     effect: EffectName::new("pay", "charge"),
                     input: Box::new(GExpr::map([])),
                     options: None,
+                    span: None,
                 })),
             }),
             else_branch: Some(Box::new(lit_i64(2))),
@@ -872,6 +889,7 @@ mod tests {
                     pattern: GPattern::Keys {
                         keys: vec!["a".to_string(), "b".to_string()],
                         defaults: BTreeMap::from([("b".to_string(), lit_i64(0))]),
+                        as_name: None,
                     },
                     value: GExpr::Ref {
                         path: "data".to_string(),
@@ -894,6 +912,7 @@ mod tests {
             GPattern::Keys {
                 keys: vec!["a".to_string()],
                 defaults: BTreeMap::new(),
+                as_name: None,
             }
         );
     }
@@ -924,9 +943,11 @@ mod tests {
                                         name: "a".to_string(),
                                     },
                                 )]),
+                                as_name: None,
                             },
                         ],
                         rest: None,
+                        as_name: None,
                     },
                     value: GExpr::Vector {
                         items: vec![lit_i64(10), GExpr::Entries { entries: vec![] }],

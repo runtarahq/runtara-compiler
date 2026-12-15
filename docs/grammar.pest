@@ -62,9 +62,9 @@ schema_type = @{
 variable_map  = { "{" ~ (map_key ~ variable_spec)* ~ "}" }
 variable_spec = { "{" ~ (keyword ~ sexpr)* ~ "}" }
 
-helper_form = { "(" ~ kw_defn_priv ~ ident ~ "[" ~ let_pattern* ~ "]" ~ expr+ ~ ")" }
+helper_form = { "(" ~ kw_defn_priv ~ ident ~ string? ~ "[" ~ let_pattern* ~ "]" ~ expr+ ~ ")" }
 
-run_form       = { "(" ~ kw_defn ~ kw_run ~ "[" ~ run_data_param ~ run_ctx_param? ~ "]" ~ expr+ ~ ")" }
+run_form       = { "(" ~ kw_defn ~ kw_run ~ string? ~ "[" ~ run_data_param ~ run_ctx_param? ~ "]" ~ expr+ ~ ")" }
 run_data_param = { keys_pattern | wildcard | ident }
 run_ctx_param  = { keys_pattern | wildcard | ident }
 
@@ -104,7 +104,7 @@ expr = {
   | var_ref
 }
 
-/// Reader metadata on effectful `mapv`/`pmap`/`map-indexed`/`loop`.
+/// Reader metadata on effect calls, `mapv`/`pmap`/`map-indexed`, `loop`, and `future`.
 meta_expr = { "^" ~ map_literal ~ expr }
 
 /// Future dereference shorthand `@name`.
@@ -147,7 +147,7 @@ list_expr = {
 
 let_form    = { "(" ~ kw_let ~ "[" ~ let_binding* ~ "]" ~ expr+ ~ ")" }
 let_binding = { ident ~ future_form | let_pattern ~ expr }
-future_form = { "(" ~ kw_future ~ expr+ ~ ")" }
+future_form = { ("^" ~ map_literal)* ~ "(" ~ kw_future ~ expr+ ~ ")" }
 
 do_form       = { "(" ~ kw_do ~ expr+ ~ ")" }
 if_form       = { "(" ~ kw_if ~ expr ~ expr ~ expr? ~ ")" }
@@ -165,7 +165,7 @@ case_literal = { nil_lit | bool_lit | float_lit | bigint_lit | int_lit | string 
 
 cond_form = { "(" ~ kw_cond ~ (!kw_colon_else ~ expr ~ expr)* ~ (kw_colon_else ~ expr)? ~ ")" }
 
-try_form = { "(" ~ kw_try ~ fn_form ~ fn_form ~ ")" }
+try_form = { "(" ~ kw_try ~ (fn_form | anon_fn) ~ (fn_form | anon_fn) ~ ")" }
 
 loop_form  = { "(" ~ kw_loop ~ "[" ~ (let_pattern ~ expr)* ~ "]" ~ expr+ ~ ")" }
 recur_form = { "(" ~ kw_recur ~ expr* ~ ")" }
@@ -189,25 +189,19 @@ coll_head = @{
     | "group-by"
     | "identity"
     | "sort-by"
-    | "keyword"
     | "mapcat"
     | "filter"
     | "remove"
     | "every?"
     | "reduce"
     | "zipmap"
-    | "second"
-    | "first"
     | "mapv"
     | "pmap"
     | "keep"
     | "some"
     | "sort"
     | "into"
-    | "name"
     | "map"
-    | "vec"
-    | "set"
     ) ~ !sym_char
 }
 
@@ -260,6 +254,7 @@ core_op_name = @{
     | "number?"
     | "vector?"
     | "double?"
+    | "keyword"
     | "distinct"
     | "assoc-in"
     | "boolean"
@@ -272,9 +267,11 @@ core_op_name = @{
     | "double"
     | "get-in"
     | "pr-str"
+    | "second"
     | "assoc"
     | "count"
     | "even?"
+    | "first"
     | "merge"
     | "range"
     | "some?"
@@ -286,6 +283,7 @@ core_op_name = @{
     | "keys"
     | "last"
     | "map?"
+    | "name"
     | "neg?"
     | "nil?"
     | "not="
@@ -309,7 +307,9 @@ core_op_name = @{
     | "not"
     | "nth"
     | "rem"
+    | "set"
     | "str"
+    | "vec"
     | "<="
     | ">="
     | "=="
@@ -446,10 +446,10 @@ string_char = _{
 }
 
 /// Regex literal accepted as the delimiter of `str/split`.
-regex = @{ "#\"" ~ ("\\\"" | !"\"" ~ ANY)* ~ "\"" }
+regex = @{ "#\"" ~ ("\\" ~ ANY | !"\"" ~ ANY)* ~ "\"" }
 
-/// Single-colon keyword (`:status`, `:order-id`). Double-colon `::k` is rejected.
-keyword = @{ ":" ~ !":" ~ sym_char+ }
+/// Single-colon keyword (`:status`, `:order-id`). Double-colon `::k` and embedded `:` are rejected.
+keyword = @{ ":" ~ (!":" ~ sym_char)+ }
 
 /// A variable or point-free function reference in value position.
 /// Excludes dotted paths and namespaced symbols except when used as callbacks;

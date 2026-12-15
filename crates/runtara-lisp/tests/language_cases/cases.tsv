@@ -569,7 +569,7 @@ refuse	(loop [i 0] (recur i 1))	a `recur` gives one value for each binding
 refuse	(recur 1)	`recur` is only allowed in a `loop`
 refuse	(mapv (fn [x] (recur x)) [1])	`recur` is only allowed in a `loop`
 refuse	(loop [i 0] (mapv (fn [x] (recur x)) [1]))	`recur` must be in tail position of its `loop`
-refuse	^{:id "x"} (loop [i 0] i)	a `loop` with no effect in it is not a step, and takes no options
+=	^{:id "x"} (loop [i 0] i)	0
 refuse	(letfn [(f [n] (if (= n 0) 0 (f (dec n))))] (f 3))	no local named functions or recursion
 # A local may shadow a form name.
 =	(let [cond 1] cond)	1
@@ -706,7 +706,11 @@ refuse	(let [& 1] 1)	reserved syntax token
 =	(case 10N 10N :ten :other)	"ten"
 =	(case (+ 9007199254740993N 1N) 9007199254740994N :big :other)	"big"
 =	(try (fn [] (fail {:code "X" :n 3})) (fn [{:keys [code n]}] [code n]))	["X",3]
-refuse	(loop [{:as m} {:a 1}] m)	loop does not accept :as
+=	(try (fn [] (fail {:code "X" :n 3})) (fn [{:keys [code n]}] (cond (= code "X") (+ n 10) :else 0)))	13
+=	(loop [{:as m} {:a 1}] m)	{"a":1}
+=	(loop [[x & more :as all] [1 2 3] acc []] (if (nil? x) acc (recur more (conj acc (count all)))))	[3,2,1]
+=	(let [[[a b :as inner] c :as outer] [[1 2] 3]] [a b inner c outer])	[1,2,[1,2],3,[[1,2],3]]
+=	(let [[{:keys [x] :as m} & rest :as all] [{:x 1 :y 2} 3]] [x (:y m) rest all])	[1,2,[3],[{"x":1,"y":2},3]]
 refuse	(let [{:keys [a] :as _} {:a 1}] a)	_ is not a valid :as name
 refuse	(let [{:keys [a] :or {b 1}} {:a 1}] a)	:or key not in :keys
 refuse	(reduce (fn [x x] x) 0 [1])	duplicate fn parameter
@@ -744,3 +748,15 @@ refuse	(sort (fn [a b] (- a b)) (let [__hack 1] [1 2]))	__ prefix in sort coll
 refuse	(sort (fn [a b] (count __sort_items)) [1 2 3])	__ prefix in sort comparator
 =	(str/split "a|b" #"|")	ERR
 =	(str/split "a b" #"\s*")	ERR
+=	(str/split "a\\b" #"\\")	["a","b"]
+=	(== 9007199254740993 9007199254740992.0)	false
+=	(< 9007199254740992.0 9007199254740993)	true
+=	(== 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000N 1.0)	false
+=	(> 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000N 1.0)	true
+=	(< -10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000N 1.0)	true
+=	(some->> 5 (update {:a 1} :a +))	{"a":6}
+=	(cond->> 5 true (update {:a 1} :a +))	{"a":6}
+=	(some->> 5 (update-in {:a {:b 1}} [:a :b] +))	{"a":{"b":6}}
+=	(some-> {:a 5} :a (some->> (+ 1)))	6
+=	(loop [{:keys [a] :or {a 10}} {} b (+ a 1)] (if (= b 11) (recur {:a 20} 0) [a b]))	[20,0]
+=	(loop [{:keys [a] :or {a (/ 1 0)}} {:a 5} b (+ a 1)] [a b])	[5,6]

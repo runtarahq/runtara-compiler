@@ -9,7 +9,7 @@ use runtara_durable_keys::{normalize_step_id, numbered_step_id};
 pub use runtara_lisp_rt::tables::IdFrom;
 
 use crate::ast::*;
-use crate::span::{Span, Spanned};
+use crate::span::{NodeId, Span, Spanned};
 
 /// Options controlling which non-step constructs receive canvas node IDs in [`NodeIdMap`].
 ///
@@ -39,11 +39,13 @@ pub struct NodeIdOptions {
 /// it, asking for a name of its own. A construct that is no step has no records, and one with
 /// no name is numbered after its kind (`if-2`).
 ///
-/// The maps are keyed by address, so a map is valid only while the tree it was built from is
-/// neither moved nor changed.
+/// The maps are keyed by stable [`NodeId`], so a map stays valid across clones and moves of
+/// the workflow tree.
 pub struct NodeIdMap {
-    pub let_binding_ids: HashMap<*const LetBinding, String>,
-    pub expr_node_ids: HashMap<*const Expr, String>,
+    pub let_binding_ids: HashMap<NodeId, String>,
+    pub expr_node_ids: HashMap<NodeId, String>,
+    /// Multi-step parallel branch step IDs, keyed by `branch.name.id`.
+    pub branch_node_ids: HashMap<NodeId, String>,
     pub pure_binding_ids: BTreeSet<String>,
     pub pure_binding_order: Vec<String>,
     /// Where each construct is in the source, by id.
@@ -55,6 +57,8 @@ pub struct NodeIdMap {
     /// The steps given a number because another step has the id they ask for: by the id
     /// given, the one asked for.
     clashes: HashMap<String, String>,
+    /// Source-order list of step clashes: `(assigned_id, requested_id, span)`.
+    clash_list: Vec<(String, String, Span)>,
     used_ids: HashSet<String>,
     /// Synthetic counter for non-step canvas constructs (`if-1`, `bind-2`, `try-3`, ...).
     non_step_synthetic_counter: usize,
@@ -79,12 +83,14 @@ impl NodeIdMap {
         let mut map = Self {
             let_binding_ids: HashMap::new(),
             expr_node_ids: HashMap::new(),
+            branch_node_ids: HashMap::new(),
             pure_binding_ids: BTreeSet::new(),
             pure_binding_order: Vec::new(),
             spans: HashMap::new(),
             steps: HashSet::new(),
             named: HashSet::new(),
             clashes: HashMap::new(),
+            clash_list: Vec::new(),
             used_ids: RESERVED_STEP_IDS.iter().map(|id| id.to_string()).collect(),
             non_step_synthetic_counter: 0,
             fail_counter: 0,
@@ -96,13 +102,13 @@ impl NodeIdMap {
         // canvas node ID stays globally unique.
         for pass in [Pass::Steps, Pass::NonSteps] {
             let mut later = Vec::new();
-            map.visit(&wf.body, None, &mut later, pass);
+            map.visit(&wf.body, None, &mut later, pass, &wf.helpers);
             // What the values hold, in the order met; a value inside one is met in its turn.
             let mut next = 0;
             while next < later.len() {
                 let held = later[next];
                 next += 1;
-                map.visit(held, None, &mut later, pass);
+                map.visit(held, None, &mut later, pass, &wf.helpers);
             }
         }
         // The two ids every workflow has: its parameters, and the pure expression it ends in.
@@ -113,9 +119,9 @@ impl NodeIdMap {
         map
     }
 
-    fn is_expanded(&self, expr: &Expr) -> bool {
+    fn is_expanded(&self, expr: &Expr, helpers: &[LispHelper]) -> bool {
         if self.options.expand_pure_control_flow {
-            expr.has_expandable_control_flow()
+            expr.has_expandable_control_flow_with(helpers)
         } else {
             expr.has_flow_nodes()
         }
@@ -143,20 +149,26 @@ impl NodeIdMap {
         self.clashes.get(id).map(String::as_str)
     }
 
+    /// Every step clash in assignment order: `(assigned_id, requested_id, span)`.
+    pub fn step_clashes(&self) -> &[(String, String, Span)] {
+        &self.clash_list
+    }
+
     /// The id of a step: its `:id` or the name it is bound to, else [`unnamed_step_id`]. One
     /// another step has is numbered, and noted as a clash.
-    fn alloc_step_id(&mut self, preferred: Option<&str>, step: &Expr) -> String {
-        self.alloc_step_id_raw(preferred, || unnamed_step_id(step))
+    fn alloc_step_id(&mut self, preferred: Option<&str>, step: &Expr, span: Span) -> String {
+        self.alloc_step_id_raw(preferred, span, || unnamed_step_id(step))
     }
 
     /// The id of a multi-step parallel branch: its binding name, else `"branch"`.
-    fn alloc_branch_step_id(&mut self, name: &str) -> String {
-        self.alloc_step_id_raw(Some(name), || "branch".to_string())
+    fn alloc_branch_step_id(&mut self, name: &str, span: Span) -> String {
+        self.alloc_step_id_raw(Some(name), span, || "branch".to_string())
     }
 
     fn alloc_step_id_raw(
         &mut self,
         preferred: Option<&str>,
+        span: Span,
         fallback: impl FnOnce() -> String,
     ) -> String {
         let named = preferred.filter(|n| *n != "_").and_then(normalize_step_id);
@@ -168,7 +180,8 @@ impl NodeIdMap {
             n += 1;
         }
         if id != wanted {
-            self.clashes.insert(id.clone(), wanted);
+            self.clashes.insert(id.clone(), wanted.clone());
+            self.clash_list.push((id.clone(), wanted, span));
         }
         if named.is_some() {
             self.named.insert(id.clone());
@@ -207,6 +220,7 @@ impl NodeIdMap {
         binding_name: Option<&str>,
         later: &mut Vec<&'a Spanned<Expr>>,
         pass: Pass,
+        helpers: &[LispHelper],
     ) {
         let expr = &spanned.node;
         match expr {
@@ -219,12 +233,11 @@ impl NodeIdMap {
                 };
                 for b in bindings {
                     let b_name = b.pattern.step_name().or(group_name);
-                    if self.is_expanded(&b.value.node) {
-                        self.visit(&b.value, b_name, later, pass);
+                    if self.is_expanded(&b.value.node, helpers) {
+                        self.visit(&b.value, b_name, later, pass, helpers);
                     } else if pass == Pass::NonSteps {
                         let id = self.alloc_non_step_id(b_name, "bind");
-                        self.let_binding_ids
-                            .insert(b as *const LetBinding, id.clone());
+                        self.let_binding_ids.insert(b.value.id, id.clone());
                         self.spans.insert(id.clone(), b.span());
                         self.pure_binding_ids.insert(id.clone());
                         self.pure_binding_order.push(id);
@@ -238,38 +251,59 @@ impl NodeIdMap {
                         }
                     }
                 }
-                self.visit(body, binding_name, later, pass);
+                self.visit(body, binding_name, later, pass, helpers);
             }
             Expr::Do(exprs) => {
                 for (i, e) in exprs.iter().enumerate() {
                     let is_last = i + 1 == exprs.len();
-                    self.visit(e, if is_last { binding_name } else { None }, later, pass);
+                    self.visit(
+                        e,
+                        if is_last { binding_name } else { None },
+                        later,
+                        pass,
+                        helpers,
+                    );
                 }
             }
             Expr::Recur(args) => {
                 for a in args {
-                    self.visit(a, None, later, pass);
+                    self.visit(a, None, later, pass, helpers);
                 }
             }
             Expr::Parallel { branches } => {
                 if pass == Pass::NonSteps {
                     let id = self.alloc_non_step_id(binding_name, "parallel");
                     self.spans.insert(id.clone(), spanned.span);
-                    self.expr_node_ids.insert(expr as *const Expr, id);
+                    self.expr_node_ids.insert(spanned.id, id);
                 }
                 for br in branches {
+                    if let Some(t) = &br.timeout_ms {
+                        if t.node.is_effectful() {
+                            later.push(t);
+                        } else if pass == Pass::NonSteps {
+                            self.visit_fails(t);
+                        }
+                    }
+                    let preferred_id = br.id.as_deref().unwrap_or(&br.name.node);
                     if is_single_step_branch(&br.value.node) {
-                        self.visit(&br.value, Some(&br.name.node), later, pass);
+                        self.visit_single_step_branch(
+                            &br.value,
+                            preferred_id,
+                            later,
+                            pass,
+                            helpers,
+                        );
                     } else {
                         // A multi-step (or pure) parallel body lowers into a `Branch` step named
-                        // after the future's binding; allocate that step ID here and do not hand
-                        // the branch name to an inner tail step (which would clash with it).
+                        // after the future's explicit `:id` or binding; allocate that step ID here
+                        // and do not hand the branch name to an inner tail step (which would clash).
                         if pass == Pass::Steps {
-                            let id = self.alloc_branch_step_id(&br.name.node);
+                            let id = self.alloc_branch_step_id(preferred_id, br.name.span);
                             self.spans.insert(id.clone(), br.name.span);
-                            self.steps.insert(id);
+                            self.steps.insert(id.clone());
+                            self.branch_node_ids.insert(br.name.id, id);
                         }
-                        self.visit(&br.value, None, later, pass);
+                        self.visit(&br.value, None, later, pass, helpers);
                     }
                 }
             }
@@ -277,20 +311,97 @@ impl NodeIdMap {
                 cond,
                 then_branch,
                 else_branch,
+            }
+            | Expr::IfNot {
+                cond,
+                then_branch,
+                else_branch,
             } => {
                 if pass == Pass::NonSteps {
                     let id = self.alloc_non_step_id(binding_name, "if");
                     self.spans.insert(id.clone(), spanned.span);
-                    self.expr_node_ids.insert(expr as *const Expr, id);
+                    self.expr_node_ids.insert(spanned.id, id);
                 }
                 if cond.node.is_effectful() {
                     later.push(cond);
                 } else if pass == Pass::NonSteps {
                     self.visit_fails(cond);
                 }
-                self.visit(then_branch, None, later, pass);
+                self.visit(then_branch, None, later, pass, helpers);
                 if let Some(el) = else_branch {
-                    self.visit(el, None, later, pass);
+                    self.visit(el, None, later, pass, helpers);
+                }
+            }
+            Expr::When { cond, body } | Expr::WhenNot { cond, body } => {
+                if pass == Pass::NonSteps {
+                    let id = self.alloc_non_step_id(binding_name, "if");
+                    self.spans.insert(id.clone(), spanned.span);
+                    self.expr_node_ids.insert(spanned.id, id);
+                }
+                if cond.node.is_effectful() {
+                    later.push(cond);
+                } else if pass == Pass::NonSteps {
+                    self.visit_fails(cond);
+                }
+                self.visit(body, None, later, pass, helpers);
+            }
+            Expr::IfLet {
+                binding,
+                then_branch,
+                else_branch,
+            } => {
+                if pass == Pass::NonSteps {
+                    for def in binding.pattern.default_exprs() {
+                        self.visit_fails(def);
+                    }
+                }
+                let val_name = binding.pattern.step_name();
+                if self.is_expanded(&binding.value.node, helpers) {
+                    self.visit(&binding.value, val_name, later, pass, helpers);
+                } else if pass == Pass::NonSteps {
+                    self.visit_fails(&binding.value);
+                }
+                if pass == Pass::NonSteps {
+                    let id = self.alloc_non_step_id(binding_name, "if");
+                    self.spans.insert(id.clone(), spanned.span);
+                    self.expr_node_ids.insert(spanned.id, id);
+                }
+                self.visit(then_branch, None, later, pass, helpers);
+                if let Some(el) = else_branch {
+                    self.visit(el, None, later, pass, helpers);
+                }
+            }
+            Expr::WhenLet { binding, body } => {
+                if pass == Pass::NonSteps {
+                    for def in binding.pattern.default_exprs() {
+                        self.visit_fails(def);
+                    }
+                }
+                let val_name = binding.pattern.step_name();
+                if self.is_expanded(&binding.value.node, helpers) {
+                    self.visit(&binding.value, val_name, later, pass, helpers);
+                } else if pass == Pass::NonSteps {
+                    self.visit_fails(&binding.value);
+                }
+                if pass == Pass::NonSteps {
+                    let id = self.alloc_non_step_id(binding_name, "if");
+                    self.spans.insert(id.clone(), spanned.span);
+                    self.expr_node_ids.insert(spanned.id, id);
+                }
+                self.visit(body, None, later, pass, helpers);
+            }
+            Expr::And(items) | Expr::Or(items) => {
+                if pass == Pass::NonSteps {
+                    let id = self.alloc_non_step_id(binding_name, "if");
+                    self.spans.insert(id.clone(), spanned.span);
+                    self.expr_node_ids.insert(spanned.id, id);
+                }
+                for item in items {
+                    if self.is_expanded(&item.node, helpers) {
+                        self.visit(item, None, later, pass, helpers);
+                    } else if pass == Pass::NonSteps {
+                        self.visit_fails(item);
+                    }
                 }
             }
             Expr::Case {
@@ -301,7 +412,7 @@ impl NodeIdMap {
                 if pass == Pass::NonSteps {
                     let id = self.alloc_non_step_id(binding_name, "case");
                     self.spans.insert(id.clone(), spanned.span);
-                    self.expr_node_ids.insert(expr as *const Expr, id);
+                    self.expr_node_ids.insert(spanned.id, id);
                 }
                 if scrutinee.node.is_effectful() {
                     later.push(scrutinee);
@@ -309,17 +420,17 @@ impl NodeIdMap {
                     self.visit_fails(scrutinee);
                 }
                 for (_, arm) in arms {
-                    self.visit(arm, None, later, pass);
+                    self.visit(arm, None, later, pass, helpers);
                 }
                 if let Some(el) = else_branch {
-                    self.visit(el, None, later, pass);
+                    self.visit(el, None, later, pass, helpers);
                 }
             }
             Expr::Cond { arms, else_branch } => {
                 if pass == Pass::NonSteps {
                     let id = self.alloc_non_step_id(binding_name, "cond");
                     self.spans.insert(id.clone(), spanned.span);
-                    self.expr_node_ids.insert(expr as *const Expr, id);
+                    self.expr_node_ids.insert(spanned.id, id);
                 }
                 for (test, arm) in arms {
                     if test.node.is_effectful() {
@@ -327,10 +438,10 @@ impl NodeIdMap {
                     } else if pass == Pass::NonSteps {
                         self.visit_fails(test);
                     }
-                    self.visit(arm, None, later, pass);
+                    self.visit(arm, None, later, pass, helpers);
                 }
                 if let Some(el) = else_branch {
-                    self.visit(el, None, later, pass);
+                    self.visit(el, None, later, pass, helpers);
                 }
             }
             Expr::Try {
@@ -342,29 +453,30 @@ impl NodeIdMap {
                 if pass == Pass::NonSteps {
                     let id = self.alloc_non_step_id(binding_name, "try");
                     self.spans.insert(id.clone(), spanned.span);
-                    self.expr_node_ids.insert(expr as *const Expr, id);
+                    self.expr_node_ids.insert(spanned.id, id);
                 }
-                self.visit(body, None, later, pass);
+                self.visit(body, None, later, pass, helpers);
                 for (cond, h) in catch_arms {
                     if cond.node.is_effectful() {
                         later.push(cond);
                     } else if pass == Pass::NonSteps {
                         self.visit_fails(cond);
                     }
-                    self.visit(h, None, later, pass);
+                    self.visit(h, None, later, pass, helpers);
                 }
                 if let Some(el) = else_branch {
-                    self.visit(el, None, later, pass);
+                    self.visit(el, None, later, pass, helpers);
                 }
             }
             // A function given to a call: the steps in its body are steps like any others.
-            Expr::Fn { body, .. } => self.visit(body, None, later, pass),
+            Expr::Fn { body, .. } => self.visit(body, None, later, pass, helpers),
             step if step.is_effect_step() => {
                 if pass == Pass::Steps {
-                    let id = self.alloc_step_id(step.explicit_id().or(binding_name), step);
+                    let id =
+                        self.alloc_step_id(step.explicit_id().or(binding_name), step, spanned.span);
                     self.spans.insert(id.clone(), spanned.span);
                     self.steps.insert(id.clone());
-                    self.expr_node_ids.insert(expr as *const Expr, id);
+                    self.expr_node_ids.insert(spanned.id, id);
                 }
                 match step {
                     Expr::Split(s) => {
@@ -380,11 +492,11 @@ impl NodeIdMap {
                                 self.visit_fails(t);
                             }
                         }
-                        self.visit(&s.body, None, later, pass);
+                        self.visit(&s.body, None, later, pass, helpers);
                     }
                     Expr::Loop(l) => {
                         for b in &l.bindings {
-                            self.visit(&b.value, None, later, pass);
+                            self.visit(&b.value, None, later, pass, helpers);
                             for def in b.pattern.default_exprs() {
                                 if def.node.is_effectful() {
                                     later.push(def);
@@ -400,15 +512,15 @@ impl NodeIdMap {
                                 self.visit_fails(t);
                             }
                         }
-                        self.visit(&l.body, None, later, pass);
+                        self.visit(&l.body, None, later, pass, helpers);
                     }
                     // A step in a call's arguments or options is a step of its own.
                     Expr::Call(call) => {
                         for arg in &call.args {
-                            self.visit(arg, None, later, pass);
+                            self.visit(arg, None, later, pass, helpers);
                         }
                         for (_, value) in &call.options {
-                            self.visit(value, None, later, pass);
+                            self.visit(value, None, later, pass, helpers);
                         }
                     }
                     _ => {}
@@ -436,7 +548,7 @@ impl NodeIdMap {
             // renumbered by what a value happens to hold.
             Expr::Vector(items) | Expr::Set(items) => {
                 for item in items {
-                    if self.is_expanded(&item.node) {
+                    if self.is_expanded(&item.node, helpers) {
                         later.push(item);
                     } else if pass == Pass::NonSteps {
                         self.visit_fails(item);
@@ -445,7 +557,7 @@ impl NodeIdMap {
             }
             Expr::Map(entries) => {
                 for (_, value) in entries {
-                    if self.is_expanded(&value.node) {
+                    if self.is_expanded(&value.node, helpers) {
                         later.push(value);
                     } else if pass == Pass::NonSteps {
                         self.visit_fails(value);
@@ -454,7 +566,7 @@ impl NodeIdMap {
             }
             Expr::PureCall { args, .. } | Expr::HelperCall { args, .. } => {
                 for arg in args {
-                    if self.is_expanded(&arg.node) {
+                    if self.is_expanded(&arg.node, helpers) {
                         later.push(arg);
                     } else if pass == Pass::NonSteps {
                         self.visit_fails(arg);
@@ -464,13 +576,13 @@ impl NodeIdMap {
             Expr::KeywordLookup {
                 target, default, ..
             } => {
-                if self.is_expanded(&target.node) {
+                if self.is_expanded(&target.node, helpers) {
                     later.push(target);
                 } else if pass == Pass::NonSteps {
                     self.visit_fails(target);
                 }
                 if let Some(def) = default {
-                    if self.is_expanded(&def.node) {
+                    if self.is_expanded(&def.node, helpers) {
                         later.push(def);
                     } else if pass == Pass::NonSteps {
                         self.visit_fails(def);
@@ -485,34 +597,35 @@ impl NodeIdMap {
                 ..
             } => {
                 let expand_as_split = matches!(op, CollOp::Mapv { .. } | CollOp::MapIndexed { .. })
-                    && (self.is_expanded(&body.node)
-                        || (self.options.expand_pure_control_flow && body.node.can_fail()));
+                    && (self.is_expanded(&body.node, helpers)
+                        || (self.options.expand_pure_control_flow
+                            && body.node.can_fail_with(helpers)));
                 if expand_as_split {
                     if pass == Pass::NonSteps {
                         let id = self.alloc_non_step_id(binding_name, "split");
                         self.spans.insert(id.clone(), spanned.span);
-                        self.expr_node_ids.insert(expr as *const Expr, id);
+                        self.expr_node_ids.insert(spanned.id, id);
                     }
                     if let Some(i) = init {
-                        if self.is_expanded(&i.node) {
+                        if self.is_expanded(&i.node, helpers) {
                             later.push(i);
                         } else if pass == Pass::NonSteps {
                             self.visit_fails(i);
                         }
                     }
-                    if self.is_expanded(&collection.node) {
+                    if self.is_expanded(&collection.node, helpers) {
                         later.push(collection);
                     } else if pass == Pass::NonSteps {
                         self.visit_fails(collection);
                     }
-                    self.visit(body, None, later, pass);
+                    self.visit(body, None, later, pass, helpers);
                 } else {
                     for sub in init
                         .as_deref()
                         .into_iter()
                         .chain([collection.as_ref(), body.as_ref()])
                     {
-                        if self.is_expanded(&sub.node) {
+                        if self.is_expanded(&sub.node, helpers) {
                             later.push(sub);
                         } else if pass == Pass::NonSteps {
                             self.visit_fails(sub);
@@ -527,11 +640,48 @@ impl NodeIdMap {
         }
     }
 
+    fn visit_single_step_branch<'a>(
+        &mut self,
+        spanned: &'a Spanned<Expr>,
+        branch_name: &str,
+        later: &mut Vec<&'a Spanned<Expr>>,
+        pass: Pass,
+        helpers: &[LispHelper],
+    ) {
+        match &spanned.node {
+            Expr::Do(exprs) if exprs.len() == 1 => {
+                self.visit_single_step_branch(&exprs[0], branch_name, later, pass, helpers);
+            }
+            Expr::Try {
+                body,
+                catch_arms,
+                else_branch,
+                ..
+            } => {
+                if pass == Pass::NonSteps {
+                    let id = self.alloc_non_step_id(None, "try");
+                    self.spans.insert(id.clone(), spanned.span);
+                    self.expr_node_ids.insert(spanned.id, id);
+                }
+                self.visit_single_step_branch(body, branch_name, later, pass, helpers);
+                for (cond, h) in catch_arms {
+                    if cond.node.is_effectful() {
+                        later.push(cond);
+                    } else if pass == Pass::NonSteps {
+                        self.visit_fails(cond);
+                    }
+                    self.visit(h, None, later, pass, helpers);
+                }
+                if let Some(el) = else_branch {
+                    self.visit(el, None, later, pass, helpers);
+                }
+            }
+            _ => self.visit(spanned, Some(branch_name), later, pass, helpers),
+        }
+    }
+
     fn record_fail(&mut self, spanned: &Spanned<Expr>, binding_name: Option<&str>) {
-        if self
-            .expr_node_ids
-            .contains_key(&(&spanned.node as *const Expr))
-        {
+        if self.expr_node_ids.contains_key(&spanned.id) {
             return;
         }
         let id = if let Some(name) = binding_name
@@ -556,7 +706,7 @@ impl NodeIdMap {
             }
         };
         self.spans.insert(id.clone(), spanned.span);
-        self.expr_node_ids.insert(&spanned.node as *const Expr, id);
+        self.expr_node_ids.insert(spanned.id, id);
     }
 
     /// Record any `fail` calls inside pure expressions without allocating construct ids for
@@ -632,11 +782,46 @@ impl NodeIdMap {
                 cond,
                 then_branch,
                 else_branch,
+            }
+            | Expr::IfNot {
+                cond,
+                then_branch,
+                else_branch,
             } => {
                 self.visit_fails(cond);
                 self.visit_fails(then_branch);
                 if let Some(el) = else_branch {
                     self.visit_fails(el);
+                }
+            }
+            Expr::When { cond, body } | Expr::WhenNot { cond, body } => {
+                self.visit_fails(cond);
+                self.visit_fails(body);
+            }
+            Expr::IfLet {
+                binding,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit_fails(&binding.value);
+                for def in binding.pattern.default_exprs() {
+                    self.visit_fails(def);
+                }
+                self.visit_fails(then_branch);
+                if let Some(el) = else_branch {
+                    self.visit_fails(el);
+                }
+            }
+            Expr::WhenLet { binding, body } => {
+                self.visit_fails(&binding.value);
+                for def in binding.pattern.default_exprs() {
+                    self.visit_fails(def);
+                }
+                self.visit_fails(body);
+            }
+            Expr::And(items) | Expr::Or(items) => {
+                for item in items {
+                    self.visit_fails(item);
                 }
             }
             Expr::Case {
@@ -736,6 +921,35 @@ pub fn output_span(expr: &Spanned<Expr>) -> Option<Span> {
     match &expr.node {
         Expr::Let { body, .. } => output_span(body),
         Expr::Do(xs) => xs.last().and_then(output_span),
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        }
+        | Expr::IfNot {
+            then_branch,
+            else_branch,
+            ..
+        }
+        | Expr::IfLet {
+            then_branch,
+            else_branch,
+            ..
+        } => output_span(then_branch).or_else(|| else_branch.as_deref().and_then(output_span)),
+        Expr::When { body, .. } | Expr::WhenNot { body, .. } | Expr::WhenLet { body, .. } => {
+            output_span(body)
+        }
+        Expr::And(items) | Expr::Or(items) => items.last().and_then(output_span),
+        Expr::Case {
+            arms, else_branch, ..
+        } => arms
+            .iter()
+            .find_map(|(_, arm)| output_span(arm))
+            .or_else(|| else_branch.as_deref().and_then(output_span)),
+        Expr::Cond { arms, else_branch } => arms
+            .iter()
+            .find_map(|(_, arm)| output_span(arm))
+            .or_else(|| else_branch.as_deref().and_then(output_span)),
         other if !other.is_effectful() => Some(expr.span),
         _ => None,
     }
@@ -816,7 +1030,7 @@ mod tests {
 (defn run [data]
   (let [order (store/get-order {:id (:id data)})
         total (+ 1 (:total order))
-        again (store/get-order {:id 2} {:id "order"})]
+        again ^{:id "order"} (store/get-order {:id 2})]
     (if (> total 10)
       (wf/log :info "big")
       (store/reserve {:sku "a"}))))"#;
@@ -1020,7 +1234,7 @@ mod tests {
   (:require [runtara.core :as wf]))
 (defn run [data]
   (let [summary (try
-                  (fn [] (wf/log :info "done" {:id "summary"}))
+                  (fn [] ^{:id "summary"} (wf/log :info "done"))
                   (fn [err] {:ok false}))]
     {:summary summary}))"#,
         )
@@ -1192,7 +1406,7 @@ mod tests {
             ]
         );
         // A step may not take an id the workflow itself has.
-        let reserved = ids("(store/get-order {:id 1} {:id \"start\"})");
+        let reserved = ids("^{:id \"start\"} (store/get-order {:id 1})");
         assert_eq!(
             reserved,
             [("start-2".to_string(), Some("start".to_string()))]
@@ -1228,5 +1442,43 @@ mod tests {
                 ("x".to_string(), IdFrom::Name, None),
             ]
         );
+    }
+
+    #[test]
+    fn try_wrapped_single_step_future_branches_inherit_branch_names() {
+        let wf = parse_workflow(
+            r#"(ns t (:require [store :as store]))
+(defn run [data]
+  (let [order_a (future (try (fn [] (store/get-order {:id 1})) (fn [e] {:err e})))
+        order_b (future (try (fn [] (store/get-order {:id 2})) (fn [e] {:err e})))]
+    [@order_a @order_b]))"#,
+        )
+        .unwrap();
+        let mut steps: Vec<(String, IdFrom, Option<String>)> = step_ids(&wf)
+            .into_values()
+            .map(|s| (s.id, s.id_from, s.clash))
+            .collect();
+        steps.sort_unstable();
+        assert_eq!(
+            steps,
+            [
+                ("order-a".to_string(), IdFrom::Name, None),
+                ("order-b".to_string(), IdFrom::Name, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn try_without_else_does_not_report_body_can_fail() {
+        let wf = parse_workflow(
+            r#"(ns t)
+(defn- safe [x]
+  (try
+    (fn [] (fail {:code "E"}))
+    (fn [err] (cond (= (:code err) "X") :handled))))
+(defn run [data] (safe data))"#,
+        )
+        .unwrap();
+        assert!(!wf.helpers[0].can_fail());
     }
 }

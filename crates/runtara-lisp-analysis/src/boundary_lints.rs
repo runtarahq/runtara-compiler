@@ -86,7 +86,7 @@ impl Lints {
             | Expr::Float(_)
             | Expr::Str(_)
             | Expr::Keyword(_)
-            | Expr::Path(_) => {}
+            | Expr::Var(_) => {}
             Expr::Vector(items) | Expr::Set(items) | Expr::Do(items) => self.walk_all(items),
             Expr::Map(entries) => self.walk_all(entries.iter().map(|(_, v)| v)),
             Expr::KeywordLookup {
@@ -118,9 +118,17 @@ impl Lints {
                 self.walk(body);
             }
             Expr::Parallel { branches } => {
-                self.walk_all(branches.iter().map(|b| &b.value));
+                for b in branches {
+                    self.walk_all(b.timeout_ms.as_deref());
+                    self.walk(&b.value);
+                }
             }
             Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            }
+            | Expr::IfNot {
                 cond,
                 then_branch,
                 else_branch,
@@ -129,6 +137,26 @@ impl Lints {
                 self.walk(then_branch);
                 self.walk_all(else_branch.as_deref());
             }
+            Expr::When { cond, body } | Expr::WhenNot { cond, body } => {
+                self.walk(cond);
+                self.walk(body);
+            }
+            Expr::IfLet {
+                binding,
+                then_branch,
+                else_branch,
+            } => {
+                self.walk(&binding.value);
+                self.walk_all(binding.pattern.default_exprs());
+                self.walk(then_branch);
+                self.walk_all(else_branch.as_deref());
+            }
+            Expr::WhenLet { binding, body } => {
+                self.walk(&binding.value);
+                self.walk_all(binding.pattern.default_exprs());
+                self.walk(body);
+            }
+            Expr::And(items) | Expr::Or(items) => self.walk_all(items),
             Expr::Case {
                 scrutinee,
                 arms,

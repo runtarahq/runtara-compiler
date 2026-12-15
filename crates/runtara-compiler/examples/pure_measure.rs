@@ -72,7 +72,7 @@ fn main() {
     ];
     let data = orders();
     let input = json!({"data": data}).to_string();
-    let ctx = EvalContext::workflow(json!({}), json!({}), json!({}));
+    let ctx = EvalContext::workflow();
     let irs: Vec<_> = programs
         .iter()
         .map(|(_, source)| lower_pure_expr(&parse_expr(source).unwrap().node, &ctx).unwrap())

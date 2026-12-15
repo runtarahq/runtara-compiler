@@ -28,7 +28,7 @@ mod tests;
 pub use common::Position;
 pub use effect::{
     CoreType, DeclarationError, EffectDeclaration, EffectDeclarations, EffectImports, EffectInput,
-    EffectName, EffectSignature, HandedImport, ImportName, StartsRun,
+    EffectName, EffectSignature, FormKind, HandedImport, ImportName, StartsRun,
 };
 pub use eval::{EvalContext, EvalError, lower_pure_expr};
 pub use parse::{parse_expr, parse_expr_with_requires, parse_require_specs, parse_workflow};

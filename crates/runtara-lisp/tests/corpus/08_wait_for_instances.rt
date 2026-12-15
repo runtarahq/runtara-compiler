@@ -6,7 +6,7 @@
    :inputs {:childIds {:type :array :required true}}})
 
 (defn run [data]
-  (let [settled (wf/wait-for-instances (:childIds data)
-                  {:mode :any :deadline-ms 3600000})]
+  (let [settled ^{:mode :any :deadline-ms 3600000}
+                (wf/wait-for-instances (:childIds data))]
     {:resolution (:resolution settled)
      :finished (:finished settled)}))

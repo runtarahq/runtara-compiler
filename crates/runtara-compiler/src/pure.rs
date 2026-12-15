@@ -9,8 +9,9 @@
 //! - one function for each expression, under the name it was given:
 //!   `(input: i32, len: i32) -> i32`. The input is JSON text, an object; a reference in the
 //!   expression (`data.a`) names a path into it. The function gives the address of three
-//!   32-bit integers: 1 or 0, then the address and the length of a text. After 1 the text is
-//!   the result as JSON; after 0 it is the reason the expression was refused.
+//!   32-bit integers: a status (1 for a value, 0 for an error), then the address and the
+//!   length of a text. After 1 the text is the result as JSON; after 0 it is the error as
+//!   JSON (the same shape `workflow::compile` returns).
 //!
 //! An instance runs one expression once: a refusal leaves what the run held in place.
 //!
@@ -65,9 +66,10 @@ impl From<LinkError> for CompileError {
     }
 }
 
-/// Whether `expr` calls any `runtara.time` operator.
+/// Whether `expr` calls any `runtara.time` operator (after optimization).
 pub fn uses_time(expr: &PureExprIr) -> bool {
-    crate::workflow::uses_time(&GExpr::from(expr))
+    let optimized = crate::opt::optimize(&GExpr::from(expr));
+    crate::workflow::uses_time(&optimized)
 }
 
 /// Compile each expression to a function exported under its name, linked with `runtime`.
@@ -115,11 +117,12 @@ fn emit_expression(
     let (body, stack, path) = body;
     let decode = program.runtime("rt_json_decode");
     let encode = program.runtime("rt_json_encode");
-    let error = program.runtime("rt_error");
+    let status = program.runtime("rt_failure_status");
+    let text = program.runtime("rt_failure_text");
     let str_ptr = program.runtime("rt_str_ptr");
     let str_len = program.runtime("rt_str_len");
     let entry = program.declare(Signature::new(&[I32, I32], &[I32]));
-    // Locals: 0 and 1 the input's text, 2 a handle, 3 whether a result was reached.
+    // Locals: 0 and 1 the input's text, 2 a handle, 3 the status.
     let mut f = Function::new([(2, I32)]);
     let text_of_2_into_record = |f: &mut Function| {
         f.instruction(&I::I32Const(record as i32));
@@ -157,7 +160,9 @@ fn emit_expression(
     f.instruction(&I::LocalGet(3));
     f.instruction(&I::I32Eqz);
     f.instruction(&I::If(BlockType::Empty));
-    f.instruction(&I::Call(error));
+    f.instruction(&I::Call(status));
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Call(text));
     f.instruction(&I::LocalSet(2));
     f.instruction(&I::End);
     f.instruction(&I::I32Const(record as i32));

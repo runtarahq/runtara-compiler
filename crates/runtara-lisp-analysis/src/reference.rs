@@ -41,6 +41,8 @@ pub const CORE_FUNCTIONS: &[&str] = &[
     "keys",
     "vals",
     "last",
+    "first",
+    "second",
     "rest",
     "nth",
     "take",
@@ -58,6 +60,10 @@ pub const CORE_FUNCTIONS: &[&str] = &[
     "integer?",
     "int?",
     "double?",
+    "name",
+    "keyword",
+    "set",
+    "vec",
     "+",
     "-",
     "*",
@@ -105,8 +111,6 @@ pub const SPECIAL_FORMS: &[&str] = &[
     "when",
     "if-let",
     "when-let",
-    "first",
-    "second",
     "update",
     "update-in",
     "->",
@@ -126,20 +130,16 @@ pub const SPECIAL_FORMS: &[&str] = &[
     "every?",
     "sort-by",
     "reduce",
-    "vec",
     "map",
     "remove",
     "keep",
     "sort",
     "into",
-    "set",
     "zipmap",
     "frequencies",
     "merge-with",
     "reduce-kv",
     "identity",
-    "name",
-    "keyword",
     "when-not",
     "if-not",
     "not-empty",
@@ -170,7 +170,7 @@ pub const EXAMPLE_WORKFLOW: &str = r#";; Fetch an order and report how many line
 (defn run [data]
   (let [;; One call of an effect is one step; its id is the binding's name.
         order (try
-                (fn [] (store/get-order {:id (:orderId data)} {:timeout-ms 10000}))
+                (fn [] ^{:timeout-ms 10000} (store/get-order {:id (:orderId data)}))
                 (fn [err] (fail {:code "NO_ORDER" :message (:message err)})))
         fetched-at (clock/now)]
     {:count (line-count order)
@@ -200,15 +200,15 @@ pub fn language_reference() -> String {
          - A comment (`;` to the end of the line) is a note on the construct below it.\n\n\
          ## Effects\n\n\
          A program reaches the outside world only by calling an effect: \
-         `(<alias>/<member> args... {options})`, from a namespace the file requires. Which \
+         `^{options}? (<alias>/<member> args...)`, from a namespace the file requires. Which \
          effects exist, and what each takes, is declared by whatever runs the workflow; the \
          language itself has none.\n\n\
-         - Each call is a step. Its id is the name it is bound to in a `let`, or `:id` in its options.\n\
-         - With two or more arguments of which the last is a map literal, that map is the \
-         call's options: `:id` and `:name` name the step, and the rest are passed on. So a call \
-         with options and no inputs writes an empty map first: `(ns/member {} {:id \"x\"})`, \
-         and a positional call whose last argument is a map literal without options either binds \
-         that map to a local or passes `{}` after it.\n\
+         - Each call is a step. Its id is the name it is bound to in a `let`, or `:id` in its `^{...}` metadata.\n\
+         - Step options are always written as prefix reader metadata `^{...}` before the call: \
+         `:id` and `:name` name the step, and every other option (`:timeout-ms`, embedder form \
+         options) is passed on. Every argument inside `(<alias>/<member> args...)` is an argument \
+         to the effect, including zero-argument calls (`^{:id \"t\"} (clock/now)`) and positional \
+         calls whose last argument is a map (`^{:id \"post\"} (http/post url {:a 1})`).\n\
          - An effect that declares positional inputs takes them in order, `(ns/member a b)`; one \
          that declares none takes one map of inputs, `(ns/member {:k v})`. An embedder's form \
          may also take `(fn [...] ...)` as an argument or option.\n\
@@ -248,14 +248,14 @@ pub fn language_reference() -> String {
          evaluates boolean tests in order with an optional `:else` arm. There is no `atom`: use \
          `reduce` or `loop`/`recur`.\n\n\
          A step per item is `mapv`, `map-indexed` or `pmap` over an `fn` that calls an effect, \
-         with options as reader metadata (`^{:id \"...\" :name \"...\" :parallelism 4 :timeout-ms 5000} (pmap (fn [x] ...) xs)`). \
+         with options as prefix reader metadata (`^{:id \"...\" :name \"...\" :parallelism 4 :timeout-ms 5000} (pmap (fn [x] ...) xs)`). \
          `(loop [pattern init ...] body)` runs its body until a tail of it is not a `recur`; \
-         loop bindings may destructure (without `:as`), and `recur` gives each binding its next \
+         loop bindings may destructure (including `:as` and `:or`), and `recur` gives each binding its next \
          value in tail position only. A `loop` that calls an effect is a step and takes metadata \
          options (`:id`, `:name`, `:timeout-ms`); one that calls none is a pure expression, \
-         allowed in a helper and in a callback, and takes no metadata. Nothing limits how long \
+         allowed in a helper and in a callback (metadata on a pure `loop` or `mapv` emits a validation warning). Nothing limits how long \
          a loop runs. There is no recursion. Parallel work is \
-         `(let [a (future ...) b (future ...)] {:a @a :b @b})`: the futures of one `let` run \
+         `(let [a ^{:id \"...\"} (future ...) b (future ...)] {:a @a :b @b})`: the futures of one `let` run \
          together, each read with `@`.\n\n\
          Literals include arbitrary-precision integers (`1N`) and regex literals (`#\"...\"`, \
          accepted only as the delimiter of `str/split`). Some expressions are refused: NaN, \

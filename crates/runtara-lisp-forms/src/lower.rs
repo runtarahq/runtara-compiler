@@ -24,20 +24,18 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use runtara_lisp::ast::{
-    CtxParam, DataParam, EffectCallExpr, LispWorkflow, MapKey, Parallelism, PathExpr,
+    CtxParam, DataParam, EffectCallExpr, LetPattern, LispWorkflow, MapKey, Parallelism,
 };
-use runtara_lisp::kernel::{Control, KExpr, MAIN_BRANCH, expand};
+use runtara_lisp::kernel::{Control, KExpr, Lit, MAIN_BRANCH, expand_with_helpers};
 use runtara_lisp::node_ids::{
     RESERVED_STEP_IDS, StepId, nearest_step_id, step_ids, unnamed_call_id,
 };
-use runtara_lisp::pure_expr::{PureExprIr, PureLetPattern};
-use runtara_lisp::pure_ir::{get_chain, kernel_to_pure_ir, let_pattern_to_pure_ir};
 use runtara_lisp::span::{Span, Spanned};
 use runtara_lisp::{EffectDeclarations, EffectName};
 use serde_json::Value;
 
 use crate::forms::{Arg, FormCall, Forms, NoForms};
-use crate::general::{GBinding, GExpr, GPattern, Handler, IdFrom, Step};
+use crate::general::{GBinding, GExpr, GPattern, Handler, IdFrom, ParallelBody, Step};
 
 /// Why a workflow has no general kernel form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,14 +137,24 @@ pub fn lower_workflow_with(
             .collect(),
         ids,
     };
-    let body = expand(&workflow.body);
+    let body = expand_with_helpers(&workflow.body, &workflow.helpers);
     let mut locals = HashSet::new();
     match &workflow.run_params.data {
-        DataParam::Destructured { keys, defaults } => {
+        DataParam::Destructured {
+            keys,
+            defaults,
+            as_name,
+        } => {
             // The keys are bound from `data` around the whole body.
             let mut lowered_defaults = BTreeMap::new();
             for (key, default) in defaults {
-                lowered_defaults.insert(key.clone(), lower.expr(&expand(default), &locals)?);
+                lowered_defaults.insert(
+                    key.clone(),
+                    lower.expr(&expand_with_helpers(default, &workflow.helpers), &locals)?,
+                );
+            }
+            if let Some(a) = as_name {
+                locals.insert(a.clone());
             }
             locals.extend(keys.iter().cloned());
             let inner = lower.expr(&body, &locals)?;
@@ -155,6 +163,7 @@ pub fn lower_workflow_with(
                     pattern: GPattern::Keys {
                         keys: keys.clone(),
                         defaults: lowered_defaults,
+                        as_name: as_name.clone(),
                     },
                     value: GExpr::Ref {
                         path: "data".to_string(),
@@ -169,67 +178,27 @@ pub fn lower_workflow_with(
 
 impl Lower<'_> {
     /// How a name that is not a local reads: the run's parameters, or `nil`.
-    fn resolve(&self, path: &PathExpr) -> PureExprIr {
-        let input = |name: &str| PureExprIr::Ref {
-            path: name.to_string(),
+    fn resolve(&self, name: &str) -> GExpr {
+        let input = |n: &str| GExpr::Ref {
+            path: n.to_string(),
         };
         let params = &self.workflow.run_params;
         match &params.ctx {
-            Some(CtxParam::Destructured(keys)) if keys.contains(&path.root) => {
-                return get_chain(input(&path.root), &path.segments);
+            Some(CtxParam::Destructured(keys)) if keys.iter().any(|k| k == name) => {
+                return input(name);
             }
-            Some(CtxParam::Ident(name)) if *name == path.root => {
-                return match path.segments.split_first() {
-                    Some((first, rest)) if first == "variables" || first == "run" => {
-                        get_chain(input(first), rest)
-                    }
-                    Some(_) => PureExprIr::Lit { value: Value::Null },
-                    None => PureExprIr::Map {
-                        entries: BTreeMap::from([
-                            ("run".to_string(), input("run")),
-                            ("variables".to_string(), input("variables")),
-                        ]),
-                    },
-                };
+            Some(CtxParam::Ident(ctx_name)) if ctx_name == name => {
+                return GExpr::map([("run", input("run")), ("variables", input("variables"))]);
             }
             _ => {}
         }
-        if matches!(&params.data, DataParam::Ident(name) if *name == path.root) {
-            return get_chain(input("data"), &path.segments);
+        if matches!(&params.data, DataParam::Ident(data_name) if data_name == name) {
+            return input("data");
         }
-        PureExprIr::Lit { value: Value::Null }
-    }
-
-    fn pure(&self, expr: &Spanned<KExpr>, locals: &HashSet<String>) -> Lowered {
-        let resolve = |path: &PathExpr| self.resolve(path);
-        kernel_to_pure_ir(&expr.node, &resolve, locals)
-            .map(|ir| GExpr::from(&ir))
-            .map_err(|e| LowerError::Unsupported {
-                what: format!("{} where only a pure expression can be", e.form),
-                at: expr.span,
-            })
+        GExpr::Lit { value: Value::Null }
     }
 
     fn expr(&mut self, expr: &Spanned<KExpr>, locals: &HashSet<String>) -> Lowered {
-        match &expr.node {
-            KExpr::Fn(_) => {
-                return Err(LowerError::Unsupported {
-                    what: "a function where only a call's argument or option can be one"
-                        .to_string(),
-                    at: expr.span,
-                });
-            }
-            KExpr::Recur(_) => {
-                return Err(LowerError::Unsupported {
-                    what: "`recur` outside the tail of a `loop`".to_string(),
-                    at: expr.span,
-                });
-            }
-            _ => {}
-        }
-        if !expr.node.is_effectful() {
-            return self.pure(expr, locals);
-        }
         let all = |lower: &mut Self, items: &[Spanned<KExpr>]| {
             items
                 .iter()
@@ -237,7 +206,34 @@ impl Lower<'_> {
                 .collect::<Result<Vec<_>, _>>()
         };
         Ok(match &expr.node {
-            KExpr::Lit(_) | KExpr::Ref(_) => self.pure(expr, locals)?,
+            KExpr::Lit(lit) => match lit {
+                Lit::Nil => GExpr::Lit { value: Value::Null },
+                Lit::Bool(v) => GExpr::Lit {
+                    value: Value::Bool(*v),
+                },
+                Lit::Int(n) => GExpr::Lit {
+                    value: Value::from(*n),
+                },
+                Lit::BigInt(s) => GExpr::Big {
+                    digits: s.strip_suffix('N').unwrap_or(s).to_string(),
+                },
+                Lit::Float(f) => GExpr::Lit {
+                    value: serde_json::Number::from_f64(*f)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null),
+                },
+                Lit::Str(s) => GExpr::Lit {
+                    value: Value::String(s.clone()),
+                },
+                Lit::Keyword(k) => GExpr::Kw { name: k.clone() },
+            },
+            KExpr::Ref(name) => {
+                if locals.contains(name) {
+                    GExpr::Local { name: name.clone() }
+                } else {
+                    self.resolve(name)
+                }
+            }
             KExpr::Vector(items) => GExpr::Vector {
                 items: all(self, items)?,
             },
@@ -261,18 +257,8 @@ impl Lower<'_> {
                 let mut lowered = Vec::with_capacity(bindings.len());
                 for binding in bindings {
                     let value = self.expr(&binding.value, &inner)?;
-                    let resolve = |path: &PathExpr| self.resolve(path);
-                    let pattern: PureLetPattern =
-                        let_pattern_to_pure_ir(&binding.pattern, &resolve, &mut inner).map_err(
-                            |e| LowerError::Unsupported {
-                                what: format!("{} in the default of a pattern", e.form),
-                                at: binding.value.span,
-                            },
-                        )?;
-                    lowered.push(GBinding {
-                        pattern: (&pattern).into(),
-                        value,
-                    });
+                    let pattern = self.pattern(&binding.pattern, &mut inner)?;
+                    lowered.push(GBinding { pattern, value });
                 }
                 GExpr::Let {
                     bindings: lowered,
@@ -310,11 +296,16 @@ impl Lower<'_> {
                     });
                 }
                 let mut inner = locals.clone();
-                inner.extend(f.params.iter().map(|p| p.node.clone()));
+                inner.extend(
+                    f.params
+                        .iter()
+                        .filter(|p| p.node != "_")
+                        .map(|p| p.node.clone()),
+                );
                 GExpr::Coll {
                     op: op.clone(),
                     params: f.params.iter().map(|p| p.node.clone()).collect(),
-                    body: Box::new(self.pure(&f.body, &inner)?),
+                    body: Box::new(self.expr(&f.body, &inner)?),
                     collection: Box::new(self.expr(collection, locals)?),
                     init: match init {
                         Some(init) => Some(Box::new(self.expr(init, locals)?)),
@@ -322,14 +313,15 @@ impl Lower<'_> {
                     },
                 }
             }
-            KExpr::Helper { inlined, .. } => self.expr(inlined, locals)?,
             KExpr::Control(Control::Try {
                 body,
                 error_var,
                 handler,
             }) => {
                 let mut inner = locals.clone();
-                inner.insert(error_var.node.clone());
+                if error_var.node != "_" {
+                    inner.insert(error_var.node.clone());
+                }
                 GExpr::Group {
                     step: None,
                     body: Box::new(self.expr(body, locals)?),
@@ -340,20 +332,18 @@ impl Lower<'_> {
                 }
             }
             KExpr::Effect(call) => self.call(call, expr.span, locals)?,
-            KExpr::Control(Control::While(looped)) => {
+            KExpr::Control(Control::Loop(looped)) => {
                 let mut inner = locals.clone();
-                inner.insert(looped.prev_var.node.clone());
-                inner.extend(looped.index_var.iter().map(|name| name.node.clone()));
+                let mut lowered = Vec::with_capacity(looped.bindings.len());
+                for binding in &looped.bindings {
+                    let value = self.expr(&binding.value, &inner)?;
+                    let pattern = self.pattern(&binding.pattern, &mut inner)?;
+                    lowered.push(GBinding { pattern, value });
+                }
                 let body = GExpr::Loop {
-                    prev: looped.prev_var.node.clone(),
-                    index: looped.index_var.as_ref().map(|name| name.node.clone()),
-                    condition: Box::new(self.expr(&looped.condition, &inner)?),
-                    // A `loop` is bounded by its own condition.
-                    limit: looped
-                        .max_iterations
-                        .map(std::num::NonZeroU32::get)
-                        .filter(|limit| *limit != u32::MAX),
+                    bindings: lowered,
                     body: Box::new(self.expr(&looped.body, &inner)?),
+                    track_path: true,
                 };
                 let body = self.within(&looped.timeout_ms, body, locals)?;
                 self.step(expr.span, looped.id.as_deref(), "Loop", &looped.name, body)?
@@ -361,8 +351,16 @@ impl Lower<'_> {
             KExpr::Control(Control::Split(split)) => {
                 let collection = self.expr(&split.collection, locals)?;
                 let mut inner = locals.clone();
-                inner.insert(split.item_var.node.clone());
-                inner.extend(split.index_var.iter().map(|name| name.node.clone()));
+                if split.item_var.node != "_" {
+                    inner.insert(split.item_var.node.clone());
+                }
+                inner.extend(
+                    split
+                        .index_var
+                        .iter()
+                        .filter(|name| name.node != "_")
+                        .map(|name| name.node.clone()),
+                );
                 let body = GExpr::Each {
                     item: split.item_var.node.clone(),
                     index: split.index_var.as_ref().map(|name| name.node.clone()),
@@ -390,7 +388,38 @@ impl Lower<'_> {
                     .map(|branch| {
                         let body = self.expr(&branch.value, locals)?;
                         let body = match body {
-                            step if step.is_step() => step,
+                            GExpr::Group {
+                                step: Some(mut step),
+                                handler,
+                                body: inner,
+                            } => {
+                                if step.name.is_none() && branch.step_name.is_some() {
+                                    step.name = branch.step_name.clone();
+                                }
+                                let inner = self.within(&branch.timeout_ms, *inner, locals)?;
+                                GExpr::Group {
+                                    step: Some(step),
+                                    handler,
+                                    body: Box::new(inner),
+                                }
+                            }
+                            step if step.is_step() => {
+                                if branch.timeout_ms.is_some() || branch.step_name.is_some() {
+                                    let body = self.within(&branch.timeout_ms, step, locals)?;
+                                    let id = branch.id.clone().or_else(|| {
+                                        runtara_durable_keys::normalize_step_id(&branch.name.node)
+                                    });
+                                    self.step(
+                                        branch.name.span,
+                                        id.as_deref(),
+                                        "Branch",
+                                        &branch.step_name,
+                                        body,
+                                    )?
+                                } else {
+                                    step
+                                }
+                            }
                             body if branch.name.node == MAIN_BRANCH => {
                                 // Synthetic branch created by `futures_let` for bindings running
                                 // alongside a futures group. It never appears in `NodeIdMap`, so
@@ -411,6 +440,7 @@ impl Lower<'_> {
                                         effect: None,
                                         name: None,
                                         id_from: IdFrom::Derived,
+                                        span: Some(branch.name.span),
                                     }),
                                     handler: None,
                                     body: Box::new(body),
@@ -419,11 +449,24 @@ impl Lower<'_> {
                             body => {
                                 // A body with no name to make an ID from is `branch`, as one
                                 // with no name is.
-                                let id = runtara_durable_keys::normalize_step_id(&branch.name.node);
-                                self.step(branch.name.span, id.as_deref(), "Branch", &None, body)?
+                                let body = self.within(&branch.timeout_ms, body, locals)?;
+                                let id = branch.id.clone().or_else(|| {
+                                    runtara_durable_keys::normalize_step_id(&branch.name.node)
+                                });
+                                self.step(
+                                    branch.name.span,
+                                    id.as_deref(),
+                                    "Branch",
+                                    &branch.step_name,
+                                    body,
+                                )?
                             }
                         };
-                        Ok((branch.name.node.clone(), body))
+                        Ok(ParallelBody {
+                            name: branch.name.node.clone(),
+                            body,
+                            defer_error: branch.name.node != MAIN_BRANCH,
+                        })
                     })
                     .collect::<Result<_, _>>()?,
             },
@@ -434,14 +477,23 @@ impl Lower<'_> {
                     at: expr.span,
                 });
             }
-            // A loop with no effect in it is pure, and was lowered as such above.
-            KExpr::Loop { .. } => self.pure(expr, locals)?,
-            KExpr::Recur(_) => {
-                return Err(LowerError::Unsupported {
-                    what: "`recur` outside the tail of a `loop`".to_string(),
-                    at: expr.span,
-                });
+            KExpr::Loop { bindings, body } => {
+                let mut inner = locals.clone();
+                let mut lowered = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    let value = self.expr(&binding.value, &inner)?;
+                    let pattern = self.pattern(&binding.pattern, &mut inner)?;
+                    lowered.push(GBinding { pattern, value });
+                }
+                GExpr::Loop {
+                    bindings: lowered,
+                    body: Box::new(self.expr(body, &inner)?),
+                    track_path: false,
+                }
             }
+            KExpr::Recur(args) => GExpr::Recur {
+                args: all(self, args)?,
+            },
         })
     }
 
@@ -515,6 +567,76 @@ impl Lower<'_> {
         })
     }
 
+    fn pattern(
+        &mut self,
+        pattern: &LetPattern<KExpr>,
+        locals: &mut HashSet<String>,
+    ) -> Result<GPattern, LowerError> {
+        match pattern {
+            LetPattern::Wildcard(_) => Ok(GPattern::Wildcard),
+            LetPattern::Ident(s) => {
+                if s.node != "_" {
+                    locals.insert(s.node.clone());
+                }
+                Ok(GPattern::Ident {
+                    name: s.node.clone(),
+                })
+            }
+            LetPattern::Keys {
+                keys,
+                defaults,
+                as_name,
+                ..
+            } => {
+                // Defaults see the scope before this pattern binds its keys or `:as`.
+                let mut g_defaults = BTreeMap::new();
+                for (k, v) in defaults {
+                    g_defaults.insert(k.clone(), self.expr(v, locals)?);
+                }
+                for k in keys {
+                    if k.node != "_" {
+                        locals.insert(k.node.clone());
+                    }
+                }
+                if let Some(a) = as_name
+                    && a.node != "_"
+                {
+                    locals.insert(a.node.clone());
+                }
+                Ok(GPattern::Keys {
+                    keys: keys.iter().map(|k| k.node.clone()).collect(),
+                    defaults: g_defaults,
+                    as_name: as_name.as_ref().map(|a| a.node.clone()),
+                })
+            }
+            LetPattern::Vector {
+                items,
+                rest,
+                as_name,
+                ..
+            } => {
+                let mut g_items = Vec::with_capacity(items.len());
+                for item in items {
+                    g_items.push(self.pattern(item, locals)?);
+                }
+                let g_rest = match rest {
+                    Some(r) => Some(Box::new(self.pattern(r, locals)?)),
+                    None => None,
+                };
+                if let Some(a) = as_name
+                    && a.node != "_"
+                {
+                    locals.insert(a.node.clone());
+                }
+                Ok(GPattern::Vector {
+                    items: g_items,
+                    rest: g_rest,
+                    as_name: as_name.as_ref().map(|a| a.node.clone()),
+                })
+            }
+        }
+    }
+
     /// `body` as the step at `at`: in a group with the step's id, kind and name.
     fn step(
         &mut self,
@@ -537,6 +659,7 @@ impl Lower<'_> {
                 effect: None,
                 name: name.clone(),
                 id_from,
+                span: Some(at),
             }),
             handler: None,
             body: Box::new(body),
@@ -548,7 +671,13 @@ impl Lower<'_> {
         Ok(match &arg.node {
             KExpr::Fn(function) => {
                 let mut inner = locals.clone();
-                inner.extend(function.params.iter().map(|p| p.node.clone()));
+                inner.extend(
+                    function
+                        .params
+                        .iter()
+                        .filter(|p| p.node != "_")
+                        .map(|p| p.node.clone()),
+                );
                 Arg::Function {
                     params: function.params.iter().map(|p| p.node.clone()).collect(),
                     body: self.expr(&function.body, &inner)?,
@@ -588,6 +717,7 @@ impl Lower<'_> {
                 effect: Some(effect.to_string()),
                 name: call.name.clone(),
                 id_from,
+                span: Some(at),
             },
             effect,
             declared,

@@ -12,6 +12,6 @@
 
 (defn run [_]
   (let [prev (wf/get-state)
-        _    (wf/set-state {:stage "done" :updatedAt "2026-11-28T09:00:00Z"} {:id "mark-done"})]
+        _    ^{:id "mark-done"} (wf/set-state {:stage "done" :updatedAt "2026-11-28T09:00:00Z"})]
     {:previousStage (:stage prev)
      :currentStage  "done"}))

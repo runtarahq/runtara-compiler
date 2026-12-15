@@ -7,7 +7,7 @@
 
 (defn run [data]
   (let [order   (store/get-order {:id (:id data)})
-        welcome (mail/send {:to (:email order) :subject "Welcome v1"} {:id "send-welcome"})
-        _       (wf/delay 3600000 {:id "wait-followup"})]
+        welcome ^{:id "send-welcome"} (mail/send {:to (:email order) :subject "Welcome v1"})
+        _       ^{:id "wait-followup"} (wf/delay 3600000)]
     {:welcome (:messageId welcome)
      :total (:total order)}))

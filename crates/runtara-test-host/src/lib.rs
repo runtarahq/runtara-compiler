@@ -213,15 +213,10 @@ pub fn declarations_that_start(
                     call: ImportName::new("effects", name),
                     start: start.then(|| ImportName::new("effects", &format!("{name}!start"))),
                 },
-                signature: EffectSignature {
-                    inputs,
-                    output: None,
-                },
+                signature: EffectSignature { inputs },
                 positional: positional.iter().map(|p| (*p).to_string()).collect(),
                 kind: kind.map(str::to_string),
                 clock: name == "runtara.core/now",
-                may_suspend: name.contains("delay") || name.contains("wait"),
-                operation_scoped: false,
                 starts_run: None,
             })
             .unwrap();
@@ -290,7 +285,7 @@ pub fn run(
 ) -> (Ended, Host) {
     let mut linker: Linker<Host> = Linker::new(engine);
     for import in &description.imports {
-        let effect = import.effect.as_ref().map(ToString::to_string);
+        let effect = import.effects.first().map(ToString::to_string);
         match import.role {
             Role::Call => {
                 let effect = effect.expect("a call import names its effect");

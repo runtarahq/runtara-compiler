@@ -65,7 +65,7 @@ enum Edit {
 fn call_text(effect: usize, name: Option<usize>, input: &str) -> String {
     let effect = EFFECTS[effect];
     match name {
-        Some(name) => format!("(echo/{effect} {input} {{:id \"{}\"}})", NAMES[name]),
+        Some(name) => format!("^{{:id \"{}\"}} (echo/{effect} {input})", NAMES[name]),
         None => format!("(echo/{effect} {input})"),
     }
 }
@@ -371,7 +371,7 @@ proptest! {
             ""
         };
         let untaken_branch = if add_untaken_branch_step {
-            "_ (if false (echo/a {:v 999} {:id \"never-runs\"}) nil)\n        "
+            "_ (if false ^{:id \"never-runs\"} (echo/a {:v 999}) nil)\n        "
         } else {
             ""
         };
@@ -395,7 +395,7 @@ proptest! {
             format!("{fa_branch}\n                  {fb_branch}")
         };
         let post_wait = if add_post_wait_step {
-            "after (echo/f {:v 2})\n        extra (echo/f {:v 3} {:id \"extra-post\"})"
+            "after (echo/f {:v 2})\n        extra ^{:id \"extra-post\"} (echo/f {:v 3})"
         } else {
             "after (echo/f {:v 2})"
         };

@@ -13,5 +13,5 @@
                            a (future (store/get-order {:id id}))]
                        {:order (:total @a) :msg (:messageId @b)}))
                    (:ids data))
-        _    (wf/delay 60000 {:id "wait-batch"})]
+        _    ^{:id "wait-batch"} (wf/delay 60000)]
     {:version 2 :count (count rows) :rows rows}))

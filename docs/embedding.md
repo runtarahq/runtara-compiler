@@ -42,7 +42,7 @@ none of its own**. A workflow reaches one only by calling it:
             [runtara.core :as wf]))
 
 (defn run [data]
-  (let [order (store/get-order {:id (:id data)} {:timeout-ms 500})
+  (let [order ^{:timeout-ms 500} (store/get-order {:id (:id data)})
         _     (wf/delay 1000)]
     (:total order)))
 ```
@@ -71,16 +71,17 @@ embedder's. The embedder declares every effect a workflow may call
 - `signature.inputs`: each input's name, type, and whether a call must give
   it. A required input that is absent or `nil` when the call is made fails
   the call before the import is called;
-- `may_suspend`, `operation_scoped`, `starts_run`: read by validation
-  (`runtara-lisp-analysis`), not by the compiler.
+- `starts_run`: read by validation (`runtara-lisp-analysis`), not by the
+  compiler.
 
 How a call is read does not depend on the declarations:
 
-- with two or more arguments of which the last is a map literal, that map
-  is the call's **options**. `:id` and `:name` in it name the step; every
-  other key is passed to the import as written;
-- otherwise every argument is the effect's. So a call with options and no
-  inputs writes an empty map first: `(wf/get-state {} {:id "before"})`.
+- every argument inside `(ns/member args...)` is an argument to the effect;
+- step options are always written as prefix reader metadata `^{...}` before
+  the call: `:id` and `:name` name the step, and every other key is passed
+  to the import (or an embedder's form) as written. A call with options and
+  no inputs writes `^{:id "before"} (wf/get-state)`, and a positional call
+  whose last argument is a map writes `^{:id "post"} (http/post url {:a 1})`.
 
 A workflow that calls an effect that is not declared does not compile, and
 neither does a call with more arguments than its declaration names.
@@ -174,10 +175,14 @@ still be a step ID.
 The fingerprint does not cover the forms. An embedder whose forms change
 has, as far as a compiled module goes, a new compiler.
 
-For an editor, `runtara_lisp_analysis::ValidationOptions::forms` says which
-calls a form takes. Such a call is not checked against a declaration and
-may be given functions; what is inside it is still checked, and data flow
-sees a function's body as steps that read the function's parameters.
+For an editor, `runtara_lisp_analysis::ValidationOptions::forms` says how a
+form handles a call (`FormKind`): `FormKind::Replaces` replaces the call
+completely (not checked against a declaration, may take functions), while
+`FormKind::Wraps { consumed_options }` wraps a declared effect call (allowing
+functions in `consumed_options` while still checking the underlying effect
+declaration, arity, and required inputs). In both cases, what is inside the
+call is still checked, and data flow sees a function's body as steps that
+read the function's parameters.
 
 `examples/embedder` has the form above. `runtara-test-host`'s `forms.rs`
 has three more: a call retried, a call with a handler, and a child workflow
@@ -270,7 +275,7 @@ the embedder's choice: they do where effects have a `start` import.
 
 ### Deadlines
 
-`^{:timeout-ms n}` on a `loop` or on a mapping form over an effect is a
+`^{:timeout-ms n}` on a `loop`, a `future`, or a mapping form over an effect is a
 deadline around it.
 
 - On entry the module calls the effect declared as the clock, as it calls
@@ -343,7 +348,10 @@ enclosing `try` handler and halting any active parallel wave without
 starting further calls. A `Skipped` answer yields `nil` without calling the
 import, running the group body, or writing a new record.
 
-- Each of the two effect calls is made once for a site and path in one run.
+- `before_effect` is called once for each reached site and path in one run;
+  `after_effect` is called once when the call's import runs (not when
+  `before_effect` returns `Use`/`Skipped`/`Abort`, nor when the
+  required-input check fails after `Before::Run`).
 - A plug never calls an effect's import. It is built before any effect is
   declared.
 - A plug learns what a site or a step is from the program's tables, by the
@@ -364,7 +372,8 @@ module's two imports are that store:
 Each record is stored in a versioned binary envelope (version `1`):
 `[version: u8][kind: u8 ('v'|'e'|'s')][meta_len: u16 LE][meta: UTF-8][payload]`,
 where `meta` carries provenance (the effect name for an effect site, or
-the step's `effect` when present else its `kind` for a group) and kind
+`"{kind}:{effect}"` for a group when `effect` is present and differs from
+`kind`, else `kind`) and kind
 `'s'` marks a skipped step whose value is `nil`. `Durable` fails closed
 with `Abort` (`RECORD_FORMAT_INCOMPATIBLE` or
 `RECORD_PROVENANCE_MISMATCH`) if a stored record is empty, unversioned,
@@ -388,7 +397,8 @@ The pass of a path entry goes on the step whose form counts it
 in its branches are keyed by their own step IDs (`each-order~3.a`,
 `each-order~3.b`), so reordering parallel branches preserves their keys;
 duplicate sibling step IDs in a `Parallel` are refused at compile time
-(`CompileError::DuplicateParallelStep`). A loop or a mapping form an
+(`CompileError::Lower(LowerError::StepClash { .. })` when compiling source,
+or `CompileError::Tables` for hand-built kernels). A loop or a mapping form an
 embedder's form makes must still be inside a step. A key names steps by ID
 and holds no group number or global site index, so the same step at the
 same place keeps the same keys in a new version.
@@ -556,11 +566,12 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   from what the step does. It is no name to show: that is `name`, the
   step's `:name`, which a step may have whatever its id came from. Tables
   written before `idFrom` say it as `named` (`true` for `name`), and are
-  read so. `continuationOf` (`Group::continuation_of`) is the id of the
-  step a copy continues; the compiler makes no copies, so it is `null`. `resultUsed` (`Group::result_used`) is a conservative
+  read so. `resultUsed` (`Group::result_used`) is a conservative
   liveness flag (`false` only when the step's value is provably discarded,
   such as bound to `_` or an unreferenced local). `caught` (`Group::caught`)
   says whether the step executes inside a `try` or group error handler.
+  `span` (Rust `Description::step_spans: Vec<Option<Span>>`, kept off-Wasm)
+  gives the step's source span (`{start, end, line, col}`) or `null`.
   `path` (`Group::path`) says what the step's path counts: for each entry,
   outermost first, the index in `steps` of the step around the loop or
   mapping form that numbers it, or `null` where no step counts it (such as
@@ -574,15 +585,20 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
 - `sites` (Rust `Description::sites: Vec<Site>`): every effect site, by its
   id: `effect` (`Site::effect`), `group` (`Site::group`, the step index it
   is in or `null`), `ordinal` (`Site::ordinal`, zero-based within that
-  `group`), and `required` (`Site::required: Vec<RequiredInput>`, each
-  emitted in JSON with `"name"` and `"type"` from
-  `RequiredInput::data_type`);
+  `group`), `path` (`Site::path`, the enclosing loop/mapping step indices or
+  `null` entries for parallel bodies), `required`
+  (`Site::required: Vec<RequiredInput>`, each emitted in JSON with `"name"`
+  and `"type"` from `RequiredInput::data_type`), `span` (Rust
+  `Description::site_spans`, kept off-Wasm), and `synthetic` (Rust
+  `Description::synthetic_sites`, `true` for compiler-synthesized clock
+  sites inside deadlines, kept off-Wasm);
 - `imports` (Rust `Description::imports: Vec<Import>`): every function the
   module imports, in the module's order, each emitted with `module`,
-  `name`, `effect` (or `null`), and `role`: `plug` for the runtime module's
-  own, `call` and `start` for an effect's, `wait` and `take` for the two
-  that overlap needs, `handed` for a function an effect's call is handed.
-  What the runtime module answers itself, and what it imports of the
+  `name`, `effects` (the list of every effect sharing that import; empty for
+  plug, `wait`, and `take` imports), and `role`: `plug` for the runtime
+  module's own, `call` and `start` for an effect's, `wait` and `take` for
+  the two that overlap needs, `handed` for a function an effect's call is
+  handed. What the runtime module answers itself, and what it imports of the
   program, is not imported and is not here;
 - `hasPlug` (Rust `Description::has_plug: bool`): whether the runtime module
   has a plug;
@@ -609,9 +625,10 @@ A workflow using any of these does not compile, and says so:
 - an effect in the function of a collection form other than a mapping form:
   `filter`, `reduce` and the rest take a pure function;
 - metadata options other than those accepted by the form (`:id`, `:name`,
-  `:parallelism`, `:timeout-ms` on mapping forms `mapv`, `pmap`, and
-  `map-indexed` with effects; `:id`, `:name`, and `:timeout-ms` on `loop`
-  with effects, where `:parallelism` and options on a pure `loop` are
-  refused; metadata anywhere else does not parse);
+  and embedder options on effect calls; `:id`, `:name`, `:parallelism`,
+  `:timeout-ms` on mapping forms `mapv`, `pmap`, and `map-indexed`; `:id`,
+  `:name`, and `:timeout-ms` on `loop` and `future`; metadata on a pure
+  `loop` or `mapv` parses and emits a validation warning `W008`; metadata
+  anywhere else does not parse);
 - a function as an argument or an option of a call that no form of the
   embedder's takes: an effect takes values.

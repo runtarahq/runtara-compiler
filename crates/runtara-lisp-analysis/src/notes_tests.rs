@@ -38,7 +38,7 @@ const NOTED: &str = r#";; The workflow: loads an order and summarises it.
 
         ;; Second run, same binding.
         {:keys [lines]} order
-        _ (wf/log :info "fetched") ; belongs to n
+        _ (wf/log :info "fetched") ; logged fetch
         n (count lines)
         payload {;; entry note
                  :count n
@@ -77,45 +77,45 @@ const RICH: &str = r#";; Inspector workflow.
   (let [;; x note
         x 10
         ;; ag note
-        ag (http/http-request {:url (:url data)} {:timeout-ms 1000})
+        ag ^{:timeout-ms 1000} (http/http-request {:url (:url data)})
         ;; ai note
         ai (wf/ai-agent {:id "ai-1" :system "sys" :user "usr"})
         ;; emb note
-        emb (child-a/run {:v 1} {:id "emb-1"})
+        emb ^{:id "emb-1"} (child-a/run {:v 1})
         ;; dl note
-        dl (wf/delay 100 {:id "dl-1"})
+        dl ^{:id "dl-1"} (wf/delay 100)
         ;; lg note
-        lg (wf/log :info "hi" {:id "lg-1"})
+        lg ^{:id "lg-1"} (wf/log :info "hi")
         ;; st note
-        st (wf/set-state {:stage "a"} {:id "st-1"})
+        st ^{:id "st-1"} (wf/set-state {:stage "a"})
         ;; ws note
-        ws (wf/wait-for-signal {:id "ws-1"})
+        ws ^{:id "ws-1"} (wf/wait-for-signal)
         ;; wi note
-        wi (wf/wait-for-instances [(:id data)] {:id "wi-1"})
+        wi ^{:id "wi-1"} (wf/wait-for-instances [(:id data)])
         ;; sp note
         sp (mapv (fn [item]
                    ;; sp body note
-                   (http/http-request {:url item} {:id "sp-http"}))
+                   ^{:id "sp-http"} (http/http-request {:url item}))
                  (:items data))
         ;; wh note
-        wh ^{:id "wh-1"} (loop [p nil i 0] (if (and (< i 10) (< i 2)) (recur (wf/delay 10 {:id "wh-dl"}) (inc i)) p))
+        wh ^{:id "wh-1"} (loop [p nil i 0] (if (and (< i 10) (< i 2)) (recur ^{:id "wh-dl"} (wf/delay 10) (inc i)) p))
         ;; if-v note
         if-v (if (:flag data)
                ;; then note
-               (wf/delay 1 {:id "if-then"})
+               ^{:id "if-then"} (wf/delay 1)
                ;; else note
-               (wf/delay 2 {:id "if-else"}))
+               ^{:id "if-else"} (wf/delay 2))
         ;; case-v note
         case-v (case (:k data)
                  ;; arm a note
-                 :a (wf/delay 3 {:id "case-a"})
-                 (wf/delay 4 {:id "case-e"}))
+                 :a ^{:id "case-a"} (wf/delay 3)
+                 ^{:id "case-e"} (wf/delay 4))
         ;; cd-v note
-        cd-v (cond (:a data) (wf/delay 5 {:id "cd-a"}) :else (wf/delay 6 {:id "cd-e"}))
+        cd-v (cond (:a data) ^{:id "cd-a"} (wf/delay 5) :else ^{:id "cd-e"} (wf/delay 6))
         ;; tr-v note
-        tr-v (try (fn [] (wf/delay 7 {:id "tr-body"})) (fn [err] (cond (= (:code err) "X") 2 :else 3)))
+        tr-v (try (fn [] ^{:id "tr-body"} (wf/delay 7)) (fn [err] (cond (= (:code err) "X") 2 :else 3)))
         ;; par-v note
-        par-v (let [b1 (future (wf/delay 8 {:id "p1"})) b2 (future 2)] {:b1 @b1 :b2 @b2})]
+        par-v (let [b1 (future ^{:id "p1"} (wf/delay 8)) b2 (future 2)] {:b1 @b1 :b2 @b2})]
     ;; Result note.
     {:x x :ag ag}))"#;
 
@@ -307,4 +307,29 @@ fn group_d_notes_for_loop_futures_config_and_inline_comments() {
         "{formatted}"
     );
     assert!(formatted.contains(";; input section"), "{formatted}");
+
+    // Comments inside sugar forms stay attached to their inner bindings rather than hoisting
+    // above the outer sugar form, and remain stable across re-formatting.
+    let src = r#"(ns workflow.sugar-notes
+  (:require [store :as store]))
+
+(defn run [data]
+  (when (:ok data)
+    (let [;; fetch order
+          a (store/get {:id 1})
+          ;; reserve stock
+          b (store/reserve {:sku (:sku a)})]
+      b)))
+"#;
+    let wf = parse(src);
+    let formatted = format_workflow(&wf);
+    assert!(
+        formatted.contains(";; fetch order\n          a (store/get {:id 1})"),
+        "{formatted}"
+    );
+    assert!(
+        formatted.contains(";; reserve stock\n          b (store/reserve {:sku (:sku a)})"),
+        "{formatted}"
+    );
+    assert_eq!(format_workflow(&parse(&formatted)), formatted);
 }
