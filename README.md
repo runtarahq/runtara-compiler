@@ -82,8 +82,6 @@ effects.declare(EffectDeclaration {
     positional: Vec::new(),
     kind: None,
     clock: false,
-    may_suspend: false,
-    operation_scoped: false,
     starts_run: None,
 })?;
 

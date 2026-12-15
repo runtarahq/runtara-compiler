@@ -39,8 +39,8 @@ pub struct NodeIdOptions {
 /// it, asking for a name of its own. A construct that is no step has no records, and one with
 /// no name is numbered after its kind (`if-2`).
 ///
-/// The maps are keyed by stable [`NodeId`], so a map stays valid across clones and moves of
-/// the workflow tree.
+/// The maps are keyed by [`NodeId`], which a clone keeps, so a map stays valid across clones
+/// and moves of the workflow tree.
 pub struct NodeIdMap {
     pub let_binding_ids: HashMap<NodeId, String>,
     pub expr_node_ids: HashMap<NodeId, String>,

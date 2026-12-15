@@ -1838,6 +1838,10 @@ impl<'a> Analyzer<'a> {
                 }
             }
             Expr::Loop(l) => {
+                // The deadline is read before the loop binds anything.
+                if let Some(t) = &l.timeout_ms {
+                    self.collect_pure_reads(&t.node, target, scope);
+                }
                 let mut inner = scope.clone();
                 for b in &l.bindings {
                     self.collect_pure_reads(&b.value.node, target, &inner);
@@ -1850,7 +1854,52 @@ impl<'a> Analyzer<'a> {
                 }
                 self.collect_pure_reads(&l.body.node, target, &inner);
             }
-            _ => {}
+            // An expression that holds a step is walked as flow (`walk_expr`), not read here; the
+            // forms below are read as well, so that what they read is never dropped.
+            Expr::Fn { params, body } => {
+                let mut inner = scope.clone();
+                for p in params {
+                    for def in p.default_exprs() {
+                        self.collect_pure_reads(&def.node, target, &inner);
+                    }
+                    for name in p.bound_names() {
+                        inner.insert(name.to_string(), Producer::LambdaLocal);
+                    }
+                }
+                self.collect_pure_reads(&body.node, target, &inner);
+            }
+            Expr::Call(call) => {
+                for a in &call.args {
+                    self.collect_pure_reads(&a.node, target, scope);
+                }
+                for (_, v) in &call.options {
+                    self.collect_pure_reads(&v.node, target, scope);
+                }
+            }
+            Expr::Split(s) => {
+                self.collect_pure_reads(&s.collection.node, target, scope);
+                if let Some(t) = &s.timeout_ms {
+                    self.collect_pure_reads(&t.node, target, scope);
+                }
+                let mut inner = scope.clone();
+                for p in std::iter::once(&s.item_pattern).chain(&s.index_pattern) {
+                    for def in p.default_exprs() {
+                        self.collect_pure_reads(&def.node, target, &inner);
+                    }
+                    for name in p.bound_names() {
+                        inner.insert(name.to_string(), Producer::LambdaLocal);
+                    }
+                }
+                self.collect_pure_reads(&s.body.node, target, &inner);
+            }
+            Expr::Parallel { branches } => {
+                for b in branches {
+                    if let Some(t) = &b.timeout_ms {
+                        self.collect_pure_reads(&t.node, target, scope);
+                    }
+                    self.collect_pure_reads(&b.value.node, target, scope);
+                }
+            }
         }
     }
 }
@@ -2263,6 +2312,9 @@ pub fn collect_helper_calls_in_expr(expr: &Expr, out: &mut Vec<String>) {
             }
         }
         Expr::Loop(l) => {
+            if let Some(t) = &l.timeout_ms {
+                collect_helper_calls_in_expr(&t.node, out);
+            }
             for b in &l.bindings {
                 collect_helper_calls_in_expr(&b.value.node, out);
                 for def in b.pattern.default_exprs() {
@@ -2271,6 +2323,49 @@ pub fn collect_helper_calls_in_expr(expr: &Expr, out: &mut Vec<String>) {
             }
             collect_helper_calls_in_expr(&l.body.node, out);
         }
-        _ => {}
+        Expr::Fn { params, body } => {
+            for p in params {
+                for def in p.default_exprs() {
+                    collect_helper_calls_in_expr(&def.node, out);
+                }
+            }
+            collect_helper_calls_in_expr(&body.node, out);
+        }
+        Expr::Call(call) => {
+            for a in &call.args {
+                collect_helper_calls_in_expr(&a.node, out);
+            }
+            for (_, v) in &call.options {
+                collect_helper_calls_in_expr(&v.node, out);
+            }
+        }
+        Expr::Split(s) => {
+            collect_helper_calls_in_expr(&s.collection.node, out);
+            if let Some(t) = &s.timeout_ms {
+                collect_helper_calls_in_expr(&t.node, out);
+            }
+            for p in std::iter::once(&s.item_pattern).chain(&s.index_pattern) {
+                for def in p.default_exprs() {
+                    collect_helper_calls_in_expr(&def.node, out);
+                }
+            }
+            collect_helper_calls_in_expr(&s.body.node, out);
+        }
+        Expr::Parallel { branches } => {
+            for b in branches {
+                if let Some(t) = &b.timeout_ms {
+                    collect_helper_calls_in_expr(&t.node, out);
+                }
+                collect_helper_calls_in_expr(&b.value.node, out);
+            }
+        }
+        Expr::Nil
+        | Expr::Bool(_)
+        | Expr::Int(_)
+        | Expr::BigInt(_)
+        | Expr::Float(_)
+        | Expr::Str(_)
+        | Expr::Keyword(_)
+        | Expr::Var(_) => {}
     }
 }

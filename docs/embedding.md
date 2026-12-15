@@ -74,6 +74,10 @@ embedder's. The embedder declares every effect a workflow may call
 - `starts_run`: read by validation (`runtara-lisp-analysis`), not by the
   compiler.
 
+Declarations read as JSON (`EffectDeclarations` is `Deserialize`) refuse a
+field they do not have, at any depth: a misspelt field, or one a declaration
+no longer has, fails to read rather than being passed over.
+
 How a call is read does not depend on the declarations:
 
 - every argument inside `(ns/member args...)` is an argument to the effect;
@@ -157,9 +161,8 @@ body in the call's step. The general kernel has what a form is built from:
 | Form | What it is |
 |---|---|
 | `Group` | A step, when it has one, and a handler, when it has one |
-| `Loop` | A body run while a condition holds; each pass has its own place in the path |
-| `Iterate`, `Recur` | A loop with no effect in it: bindings, and a body that ends with its value or with a `Recur` that binds them again. Not a step, and no place in the path |
-| `Each`, `Parallel` | Bodies that may overlap |
+| `Loop`, `Recur` | Bindings, and a body that ends with its value or with a `Recur` that binds them again and runs it once more. With `track_path`, each pass has its own place in the path of the effects inside it, so the loop sits in a step's `Group`; without, it is a loop with no effect in it, not a step, and has no place in the path |
+| `Each`, `Parallel` | Bodies that may overlap. A `Parallel` body with `defer_error` (a `future`'s) keeps its failure until `@` reads it; one without fails the form at once |
 | `Deadline` | A length of time the body's calls are under |
 | `Effect` | A call of an effect, which must be declared |
 
@@ -627,8 +630,11 @@ A workflow using any of these does not compile, and says so:
 - metadata options other than those accepted by the form (`:id`, `:name`,
   and embedder options on effect calls; `:id`, `:name`, `:parallelism`,
   `:timeout-ms` on mapping forms `mapv`, `pmap`, and `map-indexed`; `:id`,
-  `:name`, and `:timeout-ms` on `loop` and `future`; metadata on a pure
-  `loop` or `mapv` parses and emits a validation warning `W008`; metadata
-  anywhere else does not parse);
+  `:name`, and `:timeout-ms` on `loop` and `future`; on a pure `loop` or
+  `mapv`, which is no step, `:id`, `:name` and `:parallelism` parse and
+  emit a validation warning `W008`, and `:timeout-ms` does not parse;
+  metadata anywhere else does not parse);
+- an `:id` on a `future` whose body is one step that has an `:id` of its
+  own: the future is that step, and its ID is given once;
 - a function as an argument or an option of a call that no form of the
   embedder's takes: an effect takes values.

@@ -1044,7 +1044,7 @@ fn parse_single_require_spec(sexpr: &Spanned<SExpr>) -> Result<RequireSpec, Diag
                     rest[i].span,
                 )
                 .with_hint(
-                    "pass call options in the call's trailing options map, e.g. `(alias/member input {:version N})`",
+                    "give call options as metadata before the call, e.g. `^{:version N} (alias/member input)`",
                 ));
             }
             other => {
@@ -1389,6 +1389,18 @@ fn thread_one_step(
     macro_name: &str,
     span: Span,
 ) -> Result<Spanned<SExpr>, Diagnostic> {
+    // `^{...} form`: the value is threaded into the form, and the metadata stays on it.
+    if let SExpr::List(parts) = &form.node
+        && let [head, meta, inner] = parts.as_slice()
+        && matches!(&head.node, SExpr::Symbol(s) if s == "^")
+    {
+        let threaded = thread_one_step(inner, arg, thread_first, macro_name, span)?;
+        let threaded_span = threaded.span;
+        return Ok(Spanned::new(
+            SExpr::List(vec![head.clone(), meta.clone(), threaded]),
+            threaded_span.merge(form.span),
+        ));
+    }
     match &form.node {
         SExpr::List(form_items) => {
             if form_items.is_empty() {
@@ -1639,6 +1651,25 @@ fn expect_options_map<'a>(
         out.push((Spanned::new(kw, k.span), v));
     }
     Ok(out)
+}
+
+/// `:timeout-ms` on a form that calls no effect: such a form is no step, and has no deadline.
+fn pure_timeout_refused(at: Span, what: &str) -> Diagnostic {
+    Diagnostic::error(
+        "L021",
+        format!("a {what} that calls no effect is not a step, and has no `:timeout-ms`"),
+        at,
+    )
+    .with_hint("a deadline bounds the effects a step makes: drop `:timeout-ms`, or call an effect in the body")
+}
+
+/// The `:id` of the one step `expr` is, through a `try` around it: the step a future that is
+/// one step is named by.
+fn single_step_explicit_id(expr: &Expr) -> Option<&str> {
+    match expr {
+        Expr::Try { body, .. } => single_step_explicit_id(&body.node),
+        other => other.explicit_id(),
+    }
 }
 
 /// Peel zero or more stacked `^{...}` metadata wrappers off `sexpr`, outermost first.
@@ -3779,6 +3810,20 @@ impl ParseCtx {
                 }
                 let form_span = raw_bindings[idx + 1].span;
                 let value = self.lower_implicit_do(&fitems[1..])?;
+                // A future that is one step is that step: it has one ID, given once.
+                if f_id.is_some()
+                    && let Some(inner) = single_step_explicit_id(&value.node)
+                {
+                    return Err(Diagnostic::error(
+                        "L012",
+                        format!(
+                            "the future and the step it runs both give an `:id` (`{}` and `{inner}`)",
+                            f_id.as_deref().unwrap_or_default()
+                        ),
+                        form_span,
+                    )
+                    .with_hint("give the `:id` once: on the `future` or on the step inside it"));
+                }
                 branches.push(ParallelBinding {
                     name: name.clone(),
                     value,
@@ -5494,23 +5539,7 @@ impl ParseCtx {
         }
         let mut acc = items[1].clone();
         for form in &items[2..] {
-            acc = match &form.node {
-                SExpr::List(form_items) => {
-                    if form_items.is_empty() {
-                        return Err(Diagnostic::error(
-                            "L011",
-                            "empty list `()` inside `->` threading form",
-                            form.span,
-                        ));
-                    }
-                    let mut threaded = Vec::with_capacity(form_items.len() + 1);
-                    threaded.push(form_items[0].clone());
-                    threaded.push(acc);
-                    threaded.extend_from_slice(&form_items[1..]);
-                    Spanned::new(SExpr::List(threaded), span.merge(form.span))
-                }
-                _ => Spanned::new(SExpr::List(vec![form.clone(), acc]), span.merge(form.span)),
-            };
+            acc = thread_one_step(form, acc, true, "->", span)?;
         }
         let mut out = self.lower_expr(&acc)?;
         out.span = span;
@@ -5531,22 +5560,7 @@ impl ParseCtx {
         }
         let mut acc = items[1].clone();
         for form in &items[2..] {
-            acc = match &form.node {
-                SExpr::List(form_items) => {
-                    if form_items.is_empty() {
-                        return Err(Diagnostic::error(
-                            "L011",
-                            "empty list `()` inside `->>` threading form",
-                            form.span,
-                        ));
-                    }
-                    let mut threaded = Vec::with_capacity(form_items.len() + 1);
-                    threaded.extend_from_slice(form_items);
-                    threaded.push(acc);
-                    Spanned::new(SExpr::List(threaded), span.merge(form.span))
-                }
-                _ => Spanned::new(SExpr::List(vec![form.clone(), acc]), span.merge(form.span)),
-            };
+            acc = thread_one_step(form, acc, false, "->>", span)?;
         }
         let mut out = self.lower_expr(&acc)?;
         out.span = span;
@@ -5885,8 +5899,7 @@ impl ParseCtx {
                         unused_meta,
                         ..
                     } => {
-                        self.validate_unused_split_meta(&metas, "metadata")?;
-                        *unused_meta = Some(metas[0].span);
+                        *unused_meta = Some(self.validate_unused_split_meta(&metas, "metadata")?);
                         return Ok(lowered);
                     }
                     _ => {}
@@ -5971,20 +5984,20 @@ impl ParseCtx {
         &mut self,
         metas: &[&Spanned<SExpr>],
         what: &str,
-    ) -> Result<(), Diagnostic> {
+    ) -> Result<UnusedMeta, Diagnostic> {
+        let mut unused = UnusedMeta {
+            span: metas[0].span,
+            id: None,
+            name: None,
+            parallelism: None,
+        };
         for (kw, val) in collect_meta_entries(metas, what)? {
             match kw.node.as_str() {
-                "id" => {
-                    let _ = expect_string(val, ":id")?;
-                }
-                "name" => {
-                    let _ = expect_string(val, ":name")?;
-                }
-                "parallelism" => {
-                    let _ = parse_parallelism(val)?;
-                }
+                "id" => unused.id = Some(expect_string(val, ":id")?),
+                "name" => unused.name = Some(expect_string(val, ":name")?),
+                "parallelism" => unused.parallelism = Some(parse_parallelism(val)?),
                 "timeout-ms" => {
-                    let _ = self.lower_expr(val)?;
+                    return Err(pure_timeout_refused(kw.span, "mapping form"));
                 }
                 "dont-stop-on-failed" => {
                     return Err(Diagnostic::error(
@@ -6011,7 +6024,7 @@ impl ParseCtx {
                 }
             }
         }
-        Ok(())
+        Ok(unused)
     }
 
     /// `^{opts} form`: prefix metadata on effect calls, `mapv`/`pmap`/`map-indexed`, `loop`,
@@ -6047,8 +6060,7 @@ impl ParseCtx {
                 unused_meta,
                 ..
             } => {
-                self.validate_unused_split_meta(&metas, "metadata")?;
-                *unused_meta = Some(metas[0].span);
+                *unused_meta = Some(self.validate_unused_split_meta(&metas, "metadata")?);
             }
             Expr::Loop(l) => {
                 for (kw, val) in collect_meta_entries(&metas, "loop metadata")? {
@@ -6067,6 +6079,11 @@ impl ParseCtx {
                             .with_hint(accepted_options(&["id", "name", "timeout-ms"])));
                         }
                     }
+                }
+                if !l.is_effectful()
+                    && let Some(timeout) = &l.timeout_ms
+                {
+                    return Err(pure_timeout_refused(timeout.span, "`loop`"));
                 }
             }
             _ => {

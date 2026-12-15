@@ -20,15 +20,13 @@ fn effects() -> EffectDeclarations {
         },
         {
             "name": "store/await-approval",
-            "imports": {"call": {"module": "effects", "name": "store.await-approval"}},
-            "maySuspend": true
+            "imports": {"call": {"module": "effects", "name": "store.await-approval"}}
         },
         {
             "name": "runs/start",
             "imports": {"call": {"module": "effects", "name": "runs.start"}},
             "signature": {"inputs": [{"name": "target", "dataType": "string", "required": true},
                                      {"name": "label", "dataType": "string"}]},
-            "operationScoped": true,
             "startsRun": {"targetInput": "target", "labelInput": "label"}
         }
     ]))

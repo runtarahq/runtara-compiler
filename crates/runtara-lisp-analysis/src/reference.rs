@@ -212,7 +212,11 @@ pub fn language_reference() -> String {
          - An effect that declares positional inputs takes them in order, `(ns/member a b)`; one \
          that declares none takes one map of inputs, `(ns/member {:k v})`. An embedder's form \
          may also take `(fn [...] ...)` as an argument or option.\n\
-         - A call is not allowed in a pure position: a condition, a `defn-` helper, a schema predicate.\n\n\
+         - A call may stand wherever a value does, a condition included, except in a pure \
+         position: a `defn-` helper, a schema predicate, an `:or` default, and the function of \
+         a collection form that is no step (`filter`, `reduce`, ...).\n\
+         - Metadata may be written on a step inside a threading form: \
+         `(-> order ^{:id \"save\"} (store/put))`.\n\n\
          ## Errors\n\n\
          `(try (fn [] body) (fn [err] handler))` gives the body's value, or the handler's when \
          the body fails, with the error bound (optionally destructured). `(fail error)` raises \
@@ -253,10 +257,13 @@ pub fn language_reference() -> String {
          loop bindings may destructure (including `:as` and `:or`), and `recur` gives each binding its next \
          value in tail position only. A `loop` that calls an effect is a step and takes metadata \
          options (`:id`, `:name`, `:timeout-ms`); one that calls none is a pure expression, \
-         allowed in a helper and in a callback (metadata on a pure `loop` or `mapv` emits a validation warning). Nothing limits how long \
+         allowed in a helper and in a callback. On a pure `loop` or `mapv`, `:id` and `:name` have \
+         no effect (a validation warning), and `:timeout-ms` does not compile: a pure form has no \
+         deadline. Nothing limits how long \
          a loop runs. There is no recursion. Parallel work is \
          `(let [a ^{:id \"...\"} (future ...) b (future ...)] {:a @a :b @b})`: the futures of one `let` run \
-         together, each read with `@`.\n\n\
+         together, each read with `@`. A future that is one step is that step, and takes one \
+         `:id`: on the `future` or on the step, not both.\n\n\
          Literals include arbitrary-precision integers (`1N`) and regex literals (`#\"...\"`, \
          accepted only as the delimiter of `str/split`). Some expressions are refused: NaN, \
          sequence functions on strings (use `str/chars` to iterate characters). `/` gives a \

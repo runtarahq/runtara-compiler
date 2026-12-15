@@ -1337,7 +1337,7 @@ pub fn fail(vals: Vec<RValue>) -> Res {
 // What the operators share
 // ============================================================================
 
-/// The functions of `runtara.time`, `str/split`, `str/replace` and the random derivations take
+/// The functions of `runtara.time`, `str/split` and `str/replace` take
 /// only values that have a JSON form: an argument with none (an integer beyond 64 bits, a map
 /// whose keys collide as JSON) is refused, whether or not the function would read it.
 fn json_form(vals: &[RValue]) -> Result<(), OpError> {

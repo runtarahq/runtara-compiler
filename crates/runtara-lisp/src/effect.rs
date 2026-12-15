@@ -85,6 +85,7 @@ impl From<EffectName> for String {
 
 /// A function the compiled module imports: a module name and a field name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ImportName {
     pub module: String,
     pub name: String,
@@ -113,7 +114,7 @@ pub enum CoreType {
 /// and hands to an effect's call, for the function that answers the call to
 /// call in turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HandedImport {
     /// The module and name the function is imported under.
     pub import: ImportName,
@@ -124,7 +125,7 @@ pub struct HandedImport {
 
 /// The imports that reach an effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EffectImports {
     /// Calls the effect and returns its outcome.
     pub call: ImportName,
@@ -144,7 +145,7 @@ pub struct EffectImports {
 
 /// One named input of an effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EffectInput {
     pub name: String,
     /// The input's type, where the embedder states one.
@@ -157,7 +158,7 @@ pub struct EffectInput {
 
 /// What an effect takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EffectSignature {
     #[serde(default)]
     pub inputs: Vec<EffectInput>,
@@ -192,7 +193,7 @@ pub enum FormKind {
 
 /// The inputs of an effect that starts another run, which validation looks at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartsRun {
     /// The input naming what to start. A value known only at run time cannot be checked
     /// before the call runs.
@@ -204,7 +205,7 @@ pub struct StartsRun {
 
 /// One declared effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EffectDeclaration {
     pub name: EffectName,
     pub imports: EffectImports,
@@ -498,6 +499,28 @@ mod tests {
         ]);
         let error = serde_json::from_value::<EffectDeclarations>(twice).unwrap_err();
         assert!(error.to_string().contains("declared twice"), "{error}");
+    }
+
+    #[test]
+    fn json_with_a_field_the_declaration_does_not_have_is_refused() {
+        let imports = json!({"call": {"module": "effects", "name": "x"}});
+        let ok = json!([{"name": "store/reserve", "imports": imports}]);
+        assert!(serde_json::from_value::<EffectDeclarations>(ok).is_ok());
+        // A field that was removed, at the top and nested: it is refused, not ignored.
+        for bad in [
+            json!([{"name": "store/reserve", "imports": imports, "maySuspend": true}]),
+            json!([{"name": "store/reserve", "imports": imports, "operationScoped": true}]),
+            json!([{"name": "store/reserve",
+                    "imports": {"call": {"module": "effects", "name": "x"}, "sart": null}}]),
+            json!([{"name": "store/reserve", "imports": imports,
+                    "signature": {"inputs": [{"name": "id", "dataType": "string", "requird": true}]}}]),
+        ] {
+            let error = serde_json::from_value::<EffectDeclarations>(bad.clone()).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]

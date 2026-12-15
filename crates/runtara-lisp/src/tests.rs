@@ -775,6 +775,88 @@ fn pmap_and_metadata_make_a_split_and_format_stably() {
 }
 
 #[test]
+fn a_pure_loop_or_mapping_form_has_no_timeout() {
+    let wrap = |body: &str| format!("(ns workflow.t)\n(defn run [data]\n  {body})");
+    for body in [
+        "^{:timeout-ms 5} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
+        "^{:timeout-ms 5} (mapv (fn [x] (inc x)) [1 2])",
+        "(vec ^{:timeout-ms 5} (map-indexed (fn [i x] [i x]) [1 2]))",
+    ] {
+        let err = parse_workflow(&wrap(body)).unwrap_err();
+        assert_eq!(err.code, "L021", "{body}: {err}");
+        assert!(err.message.contains(":timeout-ms"), "{err}");
+    }
+    // `:id` and `:name` still parse there: they have no effect, and validation warns.
+    let parsed = parse_workflow(&wrap(
+        "^{:id \"m\" :name \"M\" :parallelism 2} (mapv (fn [x] (inc x)) [1 2])",
+    ))
+    .unwrap();
+    let Expr::Coll {
+        unused_meta: Some(meta),
+        ..
+    } = &parsed.body.node
+    else {
+        panic!("{:?}", parsed.body.node)
+    };
+    assert_eq!(meta.id.as_deref(), Some("m"));
+    assert_eq!(meta.name.as_deref(), Some("M"));
+    assert_eq!(
+        meta.parallelism,
+        Some(Parallelism::Bounded(2.try_into().unwrap()))
+    );
+}
+
+#[test]
+fn a_future_that_is_one_step_takes_one_id() {
+    let wrap = |body: &str| {
+        format!("(ns workflow.f (:require [store :as s]))\n(defn run [data]\n  {body})")
+    };
+    for body in [
+        r#"(let [r ^{:id "y"} (future ^{:id "x"} (s/get {}))] @r)"#,
+        r#"(let [r ^{:id "y"} (future (try (fn [] ^{:id "x"} (s/get {})) (fn [e] nil)))] @r)"#,
+    ] {
+        let err = parse_workflow(&wrap(body)).unwrap_err();
+        assert_eq!(err.code, "L012", "{body}: {err}");
+        assert!(
+            err.message.contains("`y`") && err.message.contains("`x`"),
+            "{err}"
+        );
+    }
+    // One `:id`, on either, names the step.
+    for (body, id) in [
+        (r#"(let [r ^{:id "y"} (future (s/get {}))] @r)"#, "y"),
+        (r#"(let [r (future ^{:id "x"} (s/get {}))] @r)"#, "x"),
+    ] {
+        let wf = parse_workflow(&wrap(body)).unwrap();
+        let ids: Vec<String> = crate::node_ids::step_ids(&wf)
+            .into_values()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, [id], "{body}");
+    }
+}
+
+#[test]
+fn metadata_in_a_threading_form_stays_on_its_step() {
+    let wrap = |body: &str| {
+        format!("(ns workflow.th (:require [store :as s]))\n(defn run [data]\n  {body})")
+    };
+    for body in [
+        r#"(-> {:id 1} ^{:id "fetch" :conn "c"} (s/get) :total)"#,
+        r#"(->> {:id 1} ^{:id "fetch" :conn "c"} (s/get) :total)"#,
+        r#"(some-> {:id 1} ^{:id "fetch" :conn "c"} (s/get) :total)"#,
+        r#"(cond-> {:id 1} true ^{:id "fetch" :conn "c"} (s/get))"#,
+    ] {
+        let wf = parse_workflow(&wrap(body)).unwrap_or_else(|d| panic!("{body}: {d}"));
+        let ids: Vec<String> = crate::node_ids::step_ids(&wf)
+            .into_values()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["fetch"], "{body}");
+    }
+}
+
+#[test]
 fn dont_stop_on_failed_is_refused() {
     let src = r#"(ns workflow.d (:require [runtara.core :as wf] [http :as http]))
 (defn run [data]

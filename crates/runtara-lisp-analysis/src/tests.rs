@@ -34,13 +34,11 @@ fn sample_effects() -> EffectDeclarations {
         effect["positional"] = json!(names);
         effect
     };
-    let mut park = effect("waiter/park-until", json!([]));
-    park["maySuspend"] = json!(true);
+    let park = effect("waiter/park-until", json!([]));
     let mut start = effect(
         "control/start",
         json!([required("workflowId"), {"name": "runLabel", "dataType": "string"}]),
     );
-    start["operationScoped"] = json!(true);
     start["startsRun"] = json!({"targetInput": "workflowId", "labelInput": "runLabel"});
     serde_json::from_value(json!([
         effect("crm/get-order", json!([required("id")])),
@@ -820,6 +818,143 @@ fn dataflow_analyzer_covers_scopes_shadowing_parallel_containers_state_and_bridg
         }),
         "{bridged:?}"
     );
+}
+
+#[test]
+fn a_loops_timeout_is_part_of_its_data_flow() {
+    let src = r#"(ns demo.loop-timeout
+  (:require [crm :as crm]))
+
+(defn- double-it [n] (* 2 n))
+
+(defn run [data]
+  (let [polled ^{:id "poll" :timeout-ms (double-it (:ms data))}
+                (loop [i 0]
+                  (let [r ^{:id "check"} (crm/poll {:i i})]
+                    (if (:done r) i (recur (inc i)))))]
+    polled))"#;
+    let wf = parse_workflow(src).expect("parses");
+    let analysis = analyze_dataflow(&wf);
+    let helpers: Vec<&String> = analysis.calls_helpers_by_node.values().flatten().collect();
+    assert!(
+        helpers.iter().any(|h| *h == "double-it"),
+        "{:?}",
+        analysis.calls_helpers_by_node
+    );
+}
+
+#[test]
+fn a_pure_loops_timeout_is_read_in_data_flow() {
+    // The parser refuses `:timeout-ms` on a pure loop; a tree built by hand may still hold one,
+    // and what it reads is part of the data flow.
+    let src = r#"(ns demo.pure-loop)
+
+(defn- double-it [n] (* 2 n))
+
+(defn run [data]
+  (let [counted (loop [i 0] (if (< i 3) (recur (inc i)) i))]
+    counted))"#;
+    let mut wf = parse_workflow(src).expect("parses");
+    let timeout = runtara_lisp::parse::parse_expr_with_requires_and_helpers(
+        "(double-it (:ms data))",
+        &wf.requires,
+        &wf.helpers,
+        None,
+    )
+    .expect("the timeout parses");
+    let Expr::Let { bindings, .. } = &mut wf.body.node else {
+        panic!("{:?}", wf.body.node)
+    };
+    let Expr::Loop(l) = &mut bindings[0].value.node else {
+        panic!("{:?}", bindings[0].value.node)
+    };
+    l.timeout_ms = Some(Box::new(timeout));
+    let analysis = analyze_dataflow(&wf);
+    let reads = &analysis.reads_by_node["counted"];
+    assert!(
+        reads
+            .iter()
+            .any(|r| r.binding == "ms" || r.path.iter().any(|seg| seg == "ms")),
+        "{reads:?}"
+    );
+    let helpers: Vec<&String> = analysis.calls_helpers_by_node.values().flatten().collect();
+    assert!(
+        helpers.iter().any(|h| *h == "double-it"),
+        "{:?}",
+        analysis.calls_helpers_by_node
+    );
+}
+
+#[test]
+fn reads_inside_a_step_in_a_pure_position_are_not_dropped() {
+    // A binding that holds a step is walked as flow; one read as a pure value never holds one
+    // when parsed. A tree changed by hand after its ids were made still has every read seen.
+    let src = r#"(ns demo.split-read
+  (:require [crm :as crm]))
+
+(defn- dbl [n] (* 2 n))
+
+(defn run [data]
+  (let [k (:id data)
+        v (+ 1 2)]
+    v))"#;
+    let mut wf = parse_workflow(src).expect("parses");
+    let ids = runtara_lisp::node_ids::NodeIdMap::build(&wf);
+    let mut split = runtara_lisp::parse::parse_expr_with_requires_and_helpers(
+        "^{:id \"each\" :timeout-ms (dbl 5)} (mapv (fn [x] (crm/get {:x x :k (:n k)})) (:xs k))",
+        &wf.requires,
+        &wf.helpers,
+        None,
+    )
+    .expect("the split parses");
+    assert!(matches!(split.node, Expr::Split(_)), "{:?}", split.node);
+    let Expr::Let { bindings, .. } = &mut wf.body.node else {
+        panic!("{:?}", wf.body.node)
+    };
+    split.id = bindings[1].value.id;
+    bindings[1].value = split;
+    let analysis = analyze_dataflow_with_ids(&wf, &ids);
+    let reads = &analysis.reads_by_node["v"];
+    assert!(reads.iter().any(|r| r.binding == "k"), "{reads:?}");
+    assert_eq!(
+        analysis.calls_helpers_by_node.get("v").map(Vec::as_slice),
+        Some(&["dbl".to_string()][..]),
+        "{:?}",
+        analysis.calls_helpers_by_node
+    );
+}
+
+#[test]
+fn formatting_keeps_metadata_on_a_pure_mapping_form() {
+    let src = "(ns t.a)\n\n(defn run [data]\n  ^{:id \"m\" :name \"M\" :parallelism 2} (mapv (fn [x] (inc x)) [1 2]))\n";
+    let wf = parse_workflow(src).unwrap();
+    let out = format_workflow(&wf);
+    assert!(
+        out.contains(r#"^{:id "m" :name "M" :parallelism 2}"#),
+        "{out}"
+    );
+    let again = format_workflow(&parse_workflow(&out).unwrap());
+    assert_eq!(again, out);
+    // The warning survives formatting.
+    let codes: Vec<String> = validate_workflow(&parse_workflow(&out).unwrap(), None)
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert!(codes.iter().any(|c| c == "W008"), "{codes:?}");
+}
+
+#[test]
+fn an_invalid_future_id_is_e153_as_any_steps() {
+    let src = r#"(ns t.f (:require [crm :as crm]))
+(defn run [data]
+  (let [r ^{:id "Bad_ID"} (future (crm/fetch {:id 1}))] @r))"#;
+    let wf = parse_workflow(src).unwrap();
+    let codes: Vec<String> = validate_workflow(&wf, None)
+        .into_iter()
+        .map(|d| d.code)
+        .collect();
+    assert!(codes.iter().any(|c| c == "E153"), "{codes:?}");
+    assert!(!codes.iter().any(|c| c == "L039"), "{codes:?}");
 }
 
 #[test]

@@ -672,11 +672,11 @@ impl<'a> Validator<'a> {
                 unused_meta,
                 ..
             } => {
-                if let Some(meta_span) = unused_meta {
+                if let Some(meta) = unused_meta {
                     self.diagnostics.push(Diagnostic::warning(
                         "W008",
                         "metadata `^{...}` on a pure collection transform has no effect (only effectful transforms are steps)",
-                        *meta_span,
+                        meta.span,
                     ));
                 }
                 if let Some(i) = init {
@@ -941,11 +941,11 @@ impl<'a> Validator<'a> {
                 unused_meta,
                 ..
             } => {
-                if let Some(meta_span) = unused_meta {
+                if let Some(meta) = unused_meta {
                     self.diagnostics.push(Diagnostic::warning(
                         "W008",
                         "metadata `^{...}` on a pure collection transform has no effect (only effectful transforms are steps)",
-                        *meta_span,
+                        meta.span,
                     ));
                 }
                 if let Some(i) = init {
@@ -995,15 +995,17 @@ impl<'a> Validator<'a> {
                     if let Some(id) = &b.id
                         && let Err(reason) = runtara_durable_keys::validate_step_id(id)
                     {
-                        let nearest = runtara_lisp::node_ids::nearest_step_id(id);
+                        // The same diagnostic as any other step's `:id`.
                         self.diagnostics.push(
                             Diagnostic::error(
-                                "L039",
-                                format!("invalid step `:id` `{id}`: {reason}"),
+                                "E153",
+                                format!("`{id}` is not a step id: {reason}"),
                                 b.form_span,
                             )
                             .with_hint(format!(
-                                "step IDs use lowercase letters, digits, and `-`, e.g. `{nearest}`"
+                                "use lowercase letters, digits and `-`, at most {} characters: `:id \"{}\"`",
+                                runtara_durable_keys::MAX_STEP_ID_LEN,
+                                runtara_lisp::node_ids::nearest_step_id(id)
                             )),
                         );
                     }

@@ -14,8 +14,9 @@
 # and `runtara.core` for the effects one embedder declares under that name: `delay`
 # (positional: durationMs), `log` (level, message), `now`, `rand`, `rand-int` (n),
 # `random-uuid`, `get-state`, `set-state`, `wait-for-signal` and `wait-for-instances`
-# (instanceIds). `now` is declared as the clock, which a deadline reads. A call's arguments are the effect's `input`; the options map, when the call
-# has one, is passed on as written, less `:id` and `:name`, which name the step.
+# (instanceIds). `now` is declared as the clock, which a deadline reads. A call's arguments
+# are the effect's `input`. Its options are the `^{...}` metadata written before it: they are
+# passed on as written, less `:id` and `:name`, which name the step.
 #   --- input                    `data`, as JSON. Without it, {}.
 #   --- require                  `effect input` on each line: an input the effect requires.
 #   --- script                   what each effect answers, in order, for each effect:
@@ -131,6 +132,20 @@ store/get-order => {"ok": true}
 store/get-order {"input": {"id": 1}, "options": {"connection": "c-9", "timeout-ms": 250}}
 --- result
 = true
+
+=== a call in a threading form keeps its metadata
+(defn run [data]
+  (-> {:id (:id data)}
+      ^{:id "fetch" :connection "c-1"} (store/get-order)
+      :total))
+--- input
+{"id": 4}
+--- script
+store/get-order => {"total": 30}
+--- calls
+store/get-order {"input": {"id": 4}, "options": {"connection": "c-1"}}
+--- result
+= 30
 
 === an effect's value is destructured
 (defn run [data]

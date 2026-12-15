@@ -8,7 +8,15 @@ use serde::{Deserialize, Serialize};
 
 static NEXT_NODE_ID: AtomicU32 = AtomicU32::new(1);
 
-/// Unique, clone-preserving identity for an AST node.
+/// The identity of an AST node within one process: drawn from a process-wide counter when the
+/// node is made, so it is neither derived from the node's structure nor the same from one run
+/// to the next. Nothing persists it, and no durability key is made from it (step IDs come from
+/// names and source spans).
+///
+/// A clone keeps it, so a map keyed by it ([`crate::node_ids::NodeIdMap`]) stays valid across
+/// clones of a workflow. A construct the parser writes into the tree more than once (the
+/// function of `merge-with`, one copy per map) keeps one identity in each copy, as it keeps
+/// one source span: its copies are one construct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct NodeId(pub u32);
 
@@ -51,7 +59,7 @@ impl Span {
     }
 }
 
-/// An AST or syntax node paired with its source span and stable [`NodeId`].
+/// An AST or syntax node paired with its source span and its [`NodeId`].
 #[derive(Debug, Clone)]
 pub struct Spanned<T> {
     pub node: T,

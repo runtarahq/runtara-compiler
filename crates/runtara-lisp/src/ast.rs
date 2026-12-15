@@ -1510,6 +1510,17 @@ pub struct SplitExpr {
     pub body: Box<Spanned<Expr>>,
 }
 
+/// The options of `^{...}` metadata on a form that is not a step (a pure mapping form): they
+/// have no effect, and are kept as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusedMeta {
+    /// The span of the outermost `^{...}` map.
+    pub span: Span,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub parallelism: Option<Parallelism>,
+}
+
 /// `(loop [binding init ...] body)`. Each `recur` in tail position starts the next iteration
 /// with new bindings; any other tail value is the loop's value.
 ///
@@ -1603,9 +1614,9 @@ pub enum Expr {
         body: Box<Spanned<Expr>>,
         collection: Box<Spanned<Expr>>,
         init: Option<Box<Spanned<Expr>>>,
-        /// Span of `^{...}` metadata written on a pure `mapv`/`pmap`/`map-indexed`,
-        /// kept so validation can emit a warning.
-        unused_meta: Option<Span>,
+        /// `^{...}` metadata written on a pure `mapv`/`pmap`/`map-indexed`: it has no effect,
+        /// and is kept so validation can warn of it and the formatter can write it back.
+        unused_meta: Option<UnusedMeta>,
     },
 
     // Structured control flow
