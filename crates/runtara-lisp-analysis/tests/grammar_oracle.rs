@@ -394,7 +394,10 @@ fn every_user_facing_pure_op_is_tested_in_language_cases() {
 
     let mut missing = Vec::new();
     for &op in PureOp::ALL {
-        if matches!(op, PureOp::NoMatchingClause | PureOp::Deref) {
+        if matches!(
+            op,
+            PureOp::NoMatchingClause | PureOp::Deref | PureOp::RaiseUnread
+        ) {
             continue;
         }
         let needle = format!("({}", op.as_symbol());

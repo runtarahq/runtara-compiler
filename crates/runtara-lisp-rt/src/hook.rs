@@ -29,7 +29,8 @@ pub struct Place<'a> {
     pub path: &'a [u32],
 }
 
-/// What an effect gave: a value or an error, as the bytes the host returned.
+/// What an effect gave: a value or an error, in the exact encoding. The runtime reads the
+/// JSON an import answered once, as it arrives; a plug is given, and gives back, this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Value(Vec<u8>),

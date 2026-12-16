@@ -757,53 +757,30 @@ fn pmap_and_metadata_make_a_split_and_format_stably() {
         "^{:parallelism 4\n           :timeout-ms 2000}\n         (pmap (fn [u] (http/http-request {:url u})) (:urls data))",
     );
     parses("^{:id \"each\"} (mapv (fn [u] (http/http-request {:url u})) (:urls data))");
-    // Metadata on a pure `mapv` parses (recording `unused_meta` for validation warning),
-    // while metadata on non-step expressions like `(+ 1 2)` is refused.
-    let pure_mapv = parse_workflow(&wrap("^{:parallelism 2} (mapv inc [1 2])")).unwrap();
-    let Expr::Let { bindings, .. } = &pure_mapv.body.node else {
-        panic!()
-    };
-    assert!(matches!(
-        bindings[0].value.node,
-        Expr::Coll {
-            unused_meta: Some(_),
-            ..
-        }
-    ));
-    let err = parse_workflow(&wrap("^{:id \"x\"} (+ 1 2)")).unwrap_err();
-    assert_eq!(err.code, "L010", "{err}");
+    // Metadata on a pure `mapv` is refused, as on any other form that is no step.
+    for body in ["^{:parallelism 2} (mapv inc [1 2])", "^{:id \"x\"} (+ 1 2)"] {
+        let err = parse_workflow(&wrap(body)).unwrap_err();
+        assert_eq!(err.code, "L010", "{body}: {err}");
+    }
 }
 
 #[test]
-fn a_pure_loop_or_mapping_form_has_no_timeout() {
+fn a_pure_loop_or_mapping_form_takes_no_metadata() {
     let wrap = |body: &str| format!("(ns workflow.t)\n(defn run [data]\n  {body})");
     for body in [
         "^{:timeout-ms 5} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
+        "^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
         "^{:timeout-ms 5} (mapv (fn [x] (inc x)) [1 2])",
+        "^{:id \"m\" :name \"M\" :parallelism 2} (mapv (fn [x] (inc x)) [1 2])",
+        "^{:parallelism 2} (pmap (fn [x] (inc x)) [1 2])",
         "(vec ^{:timeout-ms 5} (map-indexed (fn [i x] [i x]) [1 2]))",
+        "(vec ^{:id \"m\"} (map-indexed (fn [i x] [i x]) [1 2]))",
+        "(->> [1 2] ^{:id \"m\"} (mapv (fn [x] (inc x))))",
     ] {
         let err = parse_workflow(&wrap(body)).unwrap_err();
-        assert_eq!(err.code, "L021", "{body}: {err}");
-        assert!(err.message.contains(":timeout-ms"), "{err}");
+        assert_eq!(err.code, "L010", "{body}: {err}");
+        assert!(err.message.contains("calls no effect"), "{body}: {err}");
     }
-    // `:id` and `:name` still parse there: they have no effect, and validation warns.
-    let parsed = parse_workflow(&wrap(
-        "^{:id \"m\" :name \"M\" :parallelism 2} (mapv (fn [x] (inc x)) [1 2])",
-    ))
-    .unwrap();
-    let Expr::Coll {
-        unused_meta: Some(meta),
-        ..
-    } = &parsed.body.node
-    else {
-        panic!("{:?}", parsed.body.node)
-    };
-    assert_eq!(meta.id.as_deref(), Some("m"));
-    assert_eq!(meta.name.as_deref(), Some("M"));
-    assert_eq!(
-        meta.parallelism,
-        Some(Parallelism::Bounded(2.try_into().unwrap()))
-    );
 }
 
 #[test]
@@ -910,20 +887,12 @@ fn loop_and_recur_parse_format_project_and_refuse_a_misplaced_recur() {
         crate::kernel::expand(&bindings[0].value).node,
         crate::kernel::KExpr::Loop { .. }
     ));
-    // Metadata on a pure `loop` parses (validation emits a warning), while unknown options
-    // are still refused.
-    let pure_with_meta = parse_workflow(&wrap(
-        "^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
-    ))
-    .unwrap();
-    let Expr::Let { bindings, .. } = &pure_with_meta.body.node else {
-        panic!()
-    };
-    assert!(matches!(
-        &bindings[0].value.node,
-        Expr::Loop(l) if !l.is_effectful() && l.id.as_deref() == Some("count")
-    ));
-    let err = refused("^{:bogus 1} (loop [i 0] (if (< i 3) (recur (inc i)) i))");
+    // Metadata on a pure `loop` is refused; on a loop that is a step, an unknown option is.
+    let err = refused("^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))");
+    assert_eq!(err.code, "L010", "{err}");
+    let err = refused(
+        "^{:bogus 1} (loop [i 0] (let [r (http/http-request {:url \"x\"})] (if (:done r) i (recur (inc i)))))",
+    );
     assert_eq!(err.code, "L021", "{err}");
     // `recur` only in tail position, with one value per binding.
     let err = refused("(loop [i 0] (let [r (http/http-request {:url \"x\"})] (inc (recur i))))");

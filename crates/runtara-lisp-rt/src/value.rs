@@ -8,7 +8,7 @@
 //! boundary rule.
 
 use std::borrow::{Borrow, Cow};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -34,8 +34,44 @@ pub enum RValue {
     Set(RSet),
     Map(RMap),
     /// A failure captured from a `future` branch, to be raised when dereferenced (`@f`).
-    /// Cannot be constructed by user Lisp code or decoded from JSON.
-    DeferredError(Box<RValue>),
+    /// Cannot be constructed by user Lisp code or decoded from JSON. Its copies share one
+    /// [`Deferred`], so each knows whether an `@` has raised it.
+    DeferredError(Rc<Deferred>),
+}
+
+/// A future's failure, and whether an `@` has raised it yet.
+#[derive(Debug)]
+pub struct Deferred {
+    error: RValue,
+    raised: Cell<bool>,
+}
+
+impl Deferred {
+    /// The failure, as `fail` was given it.
+    pub fn error(&self) -> &RValue {
+        &self.error
+    }
+
+    /// The failure, to raise: from now on it has been raised.
+    pub fn raise(&self) -> RValue {
+        self.raised.set(true);
+        self.error.clone()
+    }
+
+    /// Whether an `@` has raised it.
+    pub fn was_raised(&self) -> bool {
+        self.raised.get()
+    }
+}
+
+impl RValue {
+    /// A future's failure, not yet raised.
+    pub fn deferred(error: RValue) -> Self {
+        RValue::DeferredError(Rc::new(Deferred {
+            error,
+            raised: Cell::new(false),
+        }))
+    }
 }
 
 /// An error a value operation reports; the evaluator wraps it with the operation's name.
@@ -809,7 +845,7 @@ pub fn equiv(a: &RValue, b: &RValue) -> bool {
         }
         (Set(x), Set(y)) => x.len() == y.len() && x.members.all_entries(|k, _| y.contains(k)),
         // Equal as what they hold, as `hasheq` hashes them: a value is equal to itself.
-        (DeferredError(x), DeferredError(y)) => equiv(x, y),
+        (DeferredError(x), DeferredError(y)) => equiv(&x.error, &y.error),
         _ => false,
     }
 }
@@ -944,7 +980,7 @@ pub fn hasheq(v: &RValue) -> i32 {
             });
             mix_coll_hash(hash, n)
         }
-        RValue::DeferredError(err) => mix_coll_hash(hasheq(err), 1),
+        RValue::DeferredError(err) => mix_coll_hash(hasheq(&err.error), 1),
     }
 }
 
@@ -1632,7 +1668,7 @@ pub fn carry(v: &RValue) -> VResult<Value> {
         return Ok(json);
     }
     let mut wrapper = Map::new();
-    wrapper.insert(CARRIED_EXACT_KEY.to_string(), encode_exact(v));
+    wrapper.insert(CARRIED_EXACT_KEY.to_string(), encode_exact(v)?);
     wrapper.insert(CARRIED_JSON_KEY.to_string(), json);
     Ok(Value::Object(wrapper))
 }
@@ -1705,22 +1741,27 @@ fn identical(a: &RValue, b: &RValue) -> bool {
                     .zip(&ys)
                     .all(|((k1, v1), (k2, v2))| identical(k1, k2) && identical(v1, v2))
         }
-        (DeferredError(x), DeferredError(y)) => identical(x, y),
+        (DeferredError(x), DeferredError(y)) => identical(&x.error, &y.error),
         _ => false,
     }
 }
 
 /// A value's exact form. Strings, numbers, booleans and `nil` are their JSON; a vector is an
 /// array; a set is `{"~s": [...]}` and a map `{"~m": [[k, v], ...]}` in insertion order. Only
-/// what [`encode`] accepts is carried, so a number here always has a JSON form.
-pub fn encode_exact(v: &RValue) -> Value {
+/// what [`encode`] accepts is carried, so a number here always has a JSON form. A deferred
+/// error has no form, and is refused, as [`encode_exact_to_string`] refuses it.
+pub fn encode_exact(v: &RValue) -> VResult<Value> {
     let tagged = |tag: &str, x: Value| {
         let mut obj = Map::new();
         obj.insert(tag.to_string(), x);
         Value::Object(obj)
     };
-    let all = |items: &RVector| Value::Array(items.iter().map(encode_exact).collect());
-    match v {
+    let all = |items: &RVector| -> VResult<Value> {
+        Ok(Value::Array(
+            items.iter().map(encode_exact).collect::<VResult<_>>()?,
+        ))
+    };
+    Ok(match v {
         RValue::Nil => Value::Null,
         RValue::Bool(b) => Value::Bool(*b),
         RValue::Long(n) => Value::from(*n),
@@ -1735,23 +1776,30 @@ pub fn encode_exact(v: &RValue) -> Value {
             }
         }
         RValue::Str(s) => Value::String(s.clone().to_string()),
-        RValue::Vector(items) => all(items),
+        RValue::Vector(items) => all(items)?,
         RValue::Set(set) => tagged(
             "~s",
-            Value::Array(set.iter().into_iter().map(encode_exact).collect()),
+            Value::Array(
+                set.iter()
+                    .into_iter()
+                    .map(encode_exact)
+                    .collect::<VResult<_>>()?,
+            ),
         ),
         RValue::Map(map) => {
             let entries = map
                 .iter()
                 .into_iter()
-                .map(|(k, x)| Value::Array(vec![encode_exact(k), encode_exact(x)]))
-                .collect();
+                .map(|(k, x)| Ok(Value::Array(vec![encode_exact(k)?, encode_exact(x)?])))
+                .collect::<VResult<_>>()?;
             let mut obj = Map::new();
             obj.insert("~m".to_string(), Value::Array(entries));
             Value::Object(obj)
         }
-        RValue::DeferredError(_) => Value::Null,
-    }
+        RValue::DeferredError(_) => {
+            return err("a deferred error (a future's failure not yet read) cannot be stored");
+        }
+    })
 }
 
 /// Serialize `v` directly to its exact JSON encoding without building an intermediate
@@ -2193,14 +2241,14 @@ mod tests {
         );
         assert_eq!(
             encode_exact_to_string(&v).unwrap(),
-            encode_exact(&v).to_string()
+            encode_exact(&v).unwrap().to_string()
         );
         let parsed: Value = serde_json::from_str(&encode_exact_to_string(&v).unwrap()).unwrap();
         assert!(identical(&decode_exact_owned(parsed).unwrap(), &v));
 
         // A future's failure not yet read has no form to store, at any depth: it is refused,
         // never written as `null`.
-        let deferred = RValue::DeferredError(Box::new(RValue::Str("boom".into())));
+        let deferred = RValue::deferred(RValue::Str("boom".into()));
         let mut holding = RMap::new();
         holding.assoc(RValue::Str("k".into()), deferred.clone());
         for v in [
@@ -2209,13 +2257,20 @@ mod tests {
             RValue::Set(RSet::from_items(vec![long(1), deferred.clone()], 2)),
         ] {
             assert!(encode_exact_to_string(&v).is_err(), "{v:?}");
+            assert!(encode_exact(&v).is_err(), "{v:?}");
         }
-        // It is equal to itself, as its hash says.
+        // It is equal to itself, as its hash says, and its copies share whether it was raised.
+        let RValue::DeferredError(shared) = deferred.clone() else {
+            unreachable!()
+        };
+        assert!(!shared.was_raised());
+        shared.raise();
+        assert!(matches!(&deferred, RValue::DeferredError(d) if d.was_raised()));
         assert!(equiv(&deferred, &deferred.clone()));
         assert_eq!(hasheq(&deferred), hasheq(&deferred.clone()));
         assert!(!equiv(
             &deferred,
-            &RValue::DeferredError(Box::new(RValue::Str("other".into())))
+            &RValue::deferred(RValue::Str("other".into()))
         ));
 
         // Duplicate JSON keys (e.g. `1` and `"1"`) are refused identically.

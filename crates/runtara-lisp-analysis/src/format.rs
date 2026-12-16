@@ -1452,15 +1452,10 @@ fn write_expr(out: &mut String, expr: &Expr, indent: usize, fctx: &FormatCtx<'_>
             body,
             collection,
             init,
-            unused_meta,
         } => {
             let vector = matches!(op, CollOp::MapIndexed { vector: true });
             if vector {
                 out.push_str("(vec ");
-            }
-            if let Some(meta) = unused_meta {
-                write_unused_meta(out, meta);
-                out.push(' ');
             }
             out.push('(');
             out.push_str(match op {
@@ -1898,30 +1893,6 @@ fn write_split(out: &mut String, s: &SplitExpr, indent: usize, fctx: &FormatCtx<
     push_indent(out, indent + inner);
     write_spanned(out, &s.collection, indent + inner, fctx);
     out.push_str(close);
-}
-
-/// The `^{...}` written on a pure mapping form, as it was given: it has no effect, and the
-/// formatter keeps what the author wrote.
-fn write_unused_meta(out: &mut String, meta: &UnusedMeta) {
-    let mut parts = Vec::new();
-    if let Some(id) = &meta.id {
-        let mut s = String::from(":id ");
-        write_str(&mut s, id);
-        parts.push(s);
-    }
-    if let Some(name) = &meta.name {
-        let mut s = String::from(":name ");
-        write_str(&mut s, name);
-        parts.push(s);
-    }
-    match meta.parallelism {
-        Some(Parallelism::Unlimited) => parts.push(":parallelism :unlimited".to_string()),
-        Some(Parallelism::Bounded(n)) => parts.push(format!(":parallelism {}", n.get())),
-        None => {}
-    }
-    out.push_str("^{");
-    out.push_str(&parts.join(" "));
-    out.push('}');
 }
 
 /// `(loop [b init ...] body)`, its options as metadata.

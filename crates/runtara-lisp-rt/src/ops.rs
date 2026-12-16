@@ -162,6 +162,7 @@ macro_rules! for_each_operator {
             PrStr "pr-str" => pr_str,
             NoMatchingClause "no-matching-clause" => no_matching_clause,
             Deref "deref" => deref,
+            RaiseUnread "raise-unread" => raise_unread,
             SetPred "set-pred" => set_pred,
             CollPred "coll-pred" => coll_pred,
             IntegerPred "integer-pred" => integer_pred,
@@ -379,8 +380,32 @@ pub fn deref(vals: Vec<RValue>) -> Res {
         ));
     }
     match vals.into_iter().next().unwrap() {
-        RValue::DeferredError(err) => Err(OpError::Raised(value::encode_exact(&err))),
+        RValue::DeferredError(deferred) => Err(raised(&deferred.raise())),
         v => Ok(v),
+    }
+}
+
+/// `raise-unread`: at the end of a `let`, one of its futures. A failure no `@` has raised is
+/// raised here; anything else gives `nil`.
+pub fn raise_unread(vals: Vec<RValue>) -> Res {
+    if vals.len() != 1 {
+        return Err(invalid(
+            "future",
+            format!("expected 1 argument, got {}", vals.len()),
+        ));
+    }
+    match vals.into_iter().next().unwrap() {
+        RValue::DeferredError(deferred) if !deferred.was_raised() => Err(raised(&deferred.raise())),
+        _ => Ok(RValue::Nil),
+    }
+}
+
+/// A failure raised with `error`, as `fail` raises it. An error that has no stored form is
+/// refused instead.
+fn raised(error: &RValue) -> OpError {
+    match value::encode_exact(error) {
+        Ok(error) => OpError::Raised(error),
+        Err(refused) => invalid("fail", refused.0),
     }
 }
 
@@ -1330,7 +1355,7 @@ pub fn time_field(vals: Vec<RValue>) -> Res {
 
 /// `fail`: raise the argument as an error. It never gives a value.
 pub fn fail(vals: Vec<RValue>) -> Res {
-    Err(OpError::Raised(value::encode_exact(&arg(&vals, 0))))
+    Err(raised(&arg(&vals, 0)))
 }
 
 // ============================================================================
@@ -1900,7 +1925,7 @@ mod tests {
         let functions: HashSet<_> = Op::ALL.iter().map(|op| op.function_name()).collect();
         assert_eq!(names.len(), Op::ALL.len());
         assert_eq!(functions.len(), Op::ALL.len());
-        assert_eq!(Op::ALL.len(), 102);
+        assert_eq!(Op::ALL.len(), 103);
     }
 
     #[test]

@@ -669,16 +669,8 @@ impl<'a> Validator<'a> {
                 body,
                 collection,
                 init,
-                unused_meta,
                 ..
             } => {
-                if let Some(meta) = unused_meta {
-                    self.diagnostics.push(Diagnostic::warning(
-                        "W008",
-                        "metadata `^{...}` on a pure collection transform has no effect (only effectful transforms are steps)",
-                        meta.span,
-                    ));
-                }
                 if let Some(i) = init {
                     self.check_pure_paths(i, env, form_param);
                 }
@@ -938,16 +930,8 @@ impl<'a> Validator<'a> {
                 body,
                 collection,
                 init,
-                unused_meta,
                 ..
             } => {
-                if let Some(meta) = unused_meta {
-                    self.diagnostics.push(Diagnostic::warning(
-                        "W008",
-                        "metadata `^{...}` on a pure collection transform has no effect (only effectful transforms are steps)",
-                        meta.span,
-                    ));
-                }
                 if let Some(i) = init {
                     self.check_expr(i, env, scope, must_be_pure);
                 }
@@ -1155,15 +1139,6 @@ impl<'a> Validator<'a> {
                 self.check_expr(&s.body, &body_env, &body_scope, false);
             }
             Expr::Loop(l) => {
-                if !l.is_effectful()
-                    && (l.id.is_some() || l.name.is_some() || l.timeout_ms.is_some())
-                {
-                    self.diagnostics.push(Diagnostic::warning(
-                        "W008",
-                        "metadata `^{...}` on a pure `loop` has no effect (only effectful loops are steps)",
-                        expr.span,
-                    ));
-                }
                 let mut loop_env = env.clone();
                 for b in &l.bindings {
                     self.check_expr(&b.value, &loop_env, scope, must_be_pure);

@@ -1113,7 +1113,8 @@ pub fn render(e: &KExpr) -> String {
 // result after it.
 //
 // A future branch's failure is captured by the runtime as an `RValue::DeferredError` and
-// raised natively by `deref` (`@a`) if and when that future is dereferenced.
+// raised natively by `deref` (`@a`) if and when that future is dereferenced. Whatever no `@`
+// raised is raised when the `let` ends.
 
 pub const MAIN_BRANCH: &str = "__runtara_main";
 
@@ -1163,10 +1164,11 @@ fn all_derefs(e: &KExpr, group: &str, out: &mut std::collections::BTreeSet<Strin
     }
 }
 
-/// `@future`: the read of one future of the group bound to `group`.
-fn future_deref(group: &str, future: String, span: Span) -> KExpr {
+/// One future of the group bound to `group`, at the end of its `let`: its failure, if no `@`
+/// raised it, is raised.
+fn raise_unread(group: &str, future: String, span: Span) -> KExpr {
     KExpr::Pure {
-        op: PureOp::Deref,
+        op: PureOp::RaiseUnread,
         args: vec![Spanned::new(
             KExpr::Pure {
                 op: PureOp::Get,
@@ -1297,40 +1299,31 @@ fn futures_let(mut bindings: Vec<LetBinding<KExpr>>, body: Spanned<KExpr>, span:
         after = segment;
     }
 
-    // The futures nothing reads: a failure of one would otherwise pass unseen, and the `let`
-    // succeed. Each is read once the `let` has its value, so its failure fails the `let`
-    // there, after what the `let` did; one that succeeded is read for nothing.
-    let mut read = std::collections::BTreeSet::new();
-    for b in &tail {
-        all_derefs(&b.value.node, &name, &mut read);
-        for d in b.pattern.default_exprs() {
-            all_derefs(&d.node, &name, &mut read);
-        }
-    }
-    all_derefs(&body.node, &name, &mut read);
-    let unread: Vec<String> = branches
+    // What follows the group, with later groups handled in turn. Once it has its value, each
+    // future is looked at again: a failure no `@` raised (none read it, or the run took no
+    // path that did) fails the `let` there, after what the `let` did. A failure an `@` raised
+    // was the `@`'s, caught or not, and a value is passed over.
+    let mut rest = Spanned::new(futures_let(tail, body, span), span);
+    let futures: Vec<String> = branches
         .iter()
         .map(|b| b.name.node.clone())
-        .filter(|n| n != MAIN_BRANCH && !read.contains(n))
+        .filter(|n| n != MAIN_BRANCH)
         .collect();
-
-    // What follows the group, with later groups handled in turn.
-    let mut rest = Spanned::new(futures_let(tail, body, span), span);
-    if !unread.is_empty() {
+    if !futures.is_empty() {
         let value = format!("{name}__value");
-        let mut reads = vec![LetBinding {
+        let mut checks = vec![LetBinding {
             pattern: LetPattern::Ident(Spanned::new(value.clone(), span)),
             value: rest,
         }];
-        for future in unread {
-            reads.push(LetBinding {
+        for future in futures {
+            checks.push(LetBinding {
                 pattern: LetPattern::Wildcard(span),
-                value: Spanned::new(future_deref(&name, future, span), span),
+                value: Spanned::new(raise_unread(&name, future, span), span),
             });
         }
         rest = Spanned::new(
             KExpr::Let {
-                bindings: reads,
+                bindings: checks,
                 body: Box::new(Spanned::new(KExpr::Ref(value), span)),
             },
             span,

@@ -150,15 +150,20 @@ fn a_constant_time_limit_is_folded_and_checked() {
         let found = with_timeout(good);
         assert!(found.is_empty(), "{good}: {found:#?}");
     }
-    for bad in [
-        "0",
-        "-5",
-        "(* 60 -1000)",
-        "(- 1000 1000)",
-        "\"soon\"",
-        "(str \"1\" \"0\")",
-    ] {
+    for bad in ["(* 60 -1000)", "(- 1000 1000)", "(str \"1\" \"0\")"] {
         assert_eq!(codes(&with_timeout(bad)), ["E147"], "{bad}");
+    }
+    // A literal is checked when the program is parsed, as any option's literal is.
+    for literal in ["0", "-5", "\"soon\""] {
+        let src = workflow(
+            "[store :as store]",
+            "{:name \"x\"}",
+            &format!(
+                "^{{:timeout-ms {literal}}} (pmap (fn [i] (store/get-order {{:id i}})) (:items data))"
+            ),
+        );
+        let err = parse_workflow(&src).unwrap_err();
+        assert_eq!(err.code, "L023", "{literal}: {err}");
     }
 }
 

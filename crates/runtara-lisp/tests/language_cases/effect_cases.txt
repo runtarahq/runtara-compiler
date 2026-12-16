@@ -800,6 +800,33 @@ mail/send {"input": {"to": "a"}}
 --- result
 !code GONE
 
+=== a future read only on a path the run does not take fails its let when the let ends
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))
+        sent  (mail/send {:to "a"})]
+    (if (:skip data) (:id sent) (:total @audit))))
+--- input
+{"skip": true}
+--- script
+store/get-order !> {"code": "GONE"}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+!code GONE
+
+=== a future's failure caught where it is read does not fail its let again
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))]
+    (try (fn [] (:total @audit)) (fn [e] (str "caught " (:code e))))))
+--- script
+store/get-order !> {"code": "GONE"}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= "caught GONE"
+
 === a future no one reads that succeeds leaves its let as it was
 (defn run [data]
   (let [audit (future (store/get-order {:id 1}))]
@@ -1152,13 +1179,25 @@ store/get-order {"input": {"id": 2}}
 --- result
 = "FIRST"
 
-=== a future in an :or default does not fail when the key is present
+=== a future read only in an :or default not taken fails its let when the let ends
 (defn run [data]
   (let [bad (future (store/get-order {:id 1}))
         {:keys [x] :or {x @bad}} {:x 42}]
     x))
 --- script
 store/get-order !> {"code": "BOOM"}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+!code BOOM
+
+=== a future read only in an :or default not taken that succeeds leaves its let as it was
+(defn run [data]
+  (let [ok (future (store/get-order {:id 1}))
+        {:keys [x] :or {x @ok}} {:x 42}]
+    x))
+--- script
+store/get-order => {"total": 1}
 --- calls
 store/get-order {"input": {"id": 1}}
 --- result

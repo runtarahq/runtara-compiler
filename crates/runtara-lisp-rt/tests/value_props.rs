@@ -94,7 +94,7 @@ proptest! {
     /// keys and insertion order.
     #[test]
     fn encode_exact_decode_exact_roundtrip(v in arb_rvalue()) {
-        let encoded = encode_exact(&v);
+        let encoded = encode_exact(&v).expect("a value with an exact form");
         let decoded = decode_exact(&encoded)
             .unwrap_or_else(|e| panic!("decode_exact failed for {v:?} -> {encoded}: {e}"));
         prop_assert!(

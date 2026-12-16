@@ -1554,7 +1554,6 @@ fn sorted(
             body: Box::new(key_expr),
             collection: Box::new(collection),
             init: None,
-            unused_meta: None,
         },
         span,
     );
@@ -1653,14 +1652,15 @@ fn expect_options_map<'a>(
     Ok(out)
 }
 
-/// `:timeout-ms` on a form that calls no effect: such a form is no step, and has no deadline.
-fn pure_timeout_refused(at: Span, what: &str) -> Diagnostic {
+/// `^{...}` on a form that calls no effect: such a form is no step, and has no options, as
+/// metadata on any other pure form has none.
+fn not_a_step(at: Span, what: &str) -> Diagnostic {
     Diagnostic::error(
-        "L021",
-        format!("a {what} that calls no effect is not a step, and has no `:timeout-ms`"),
+        "L010",
+        format!("a {what} that calls no effect is not a step, and takes no metadata `^{{...}}`"),
         at,
     )
-    .with_hint("a deadline bounds the effects a step makes: drop `:timeout-ms`, or call an effect in the body")
+    .with_hint("metadata gives a step its options: drop it, or call an effect in the body")
 }
 
 /// The `:id` of the one step `expr` is, through a `try` around it: the step a future that is
@@ -2966,7 +2966,7 @@ impl ParseCtx {
             | PureOp::VecFn
             | PureOp::Fail => args.len() == 1,
             PureOp::PrStr => true,
-            PureOp::NoMatchingClause | PureOp::Deref => args.len() == 1,
+            PureOp::NoMatchingClause | PureOp::Deref | PureOp::RaiseUnread => args.len() == 1,
             PureOp::NumEq => args.len() >= 2,
             PureOp::Eq | PureOp::Ne | PureOp::Lt | PureOp::Lte | PureOp::Gt | PureOp::Gte => {
                 args.len() >= 2
@@ -3241,7 +3241,6 @@ impl ParseCtx {
                                 body: Box::new(local("__sort_item", sexpr.span)),
                                 collection: Box::new(item_ref),
                                 init: None,
-                                unused_meta: None,
                             },
                             sexpr.span,
                         ),
@@ -3254,7 +3253,6 @@ impl ParseCtx {
                                     body: Box::new(local("__freq_x", sexpr.span)),
                                     collection: Box::new(item_ref),
                                     init: None,
-                                    unused_meta: None,
                                 },
                                 sexpr.span,
                             );
@@ -3297,7 +3295,6 @@ impl ParseCtx {
                                         Expr::Map(Vec::new()),
                                         sexpr.span,
                                     ))),
-                                    unused_meta: None,
                                 },
                                 sexpr.span,
                             );
@@ -3396,7 +3393,6 @@ impl ParseCtx {
                 body: Box::new(predicate),
                 collection,
                 init: None,
-                unused_meta: None,
             },
             span,
         ))
@@ -3425,7 +3421,6 @@ impl ParseCtx {
                 body: Box::new(key_expr),
                 collection,
                 init: None,
-                unused_meta: None,
             },
             span,
         ))
@@ -3795,7 +3790,7 @@ impl ParseCtx {
                             "id" => f_id = Some(expect_string(val, ":id")?),
                             "name" => f_name = Some(expect_string(val, ":name")?),
                             "timeout-ms" => {
-                                f_timeout = Some(Box::new(self.lower_expr(val)?));
+                                f_timeout = Some(Box::new(self.lower_timeout(val)?));
                             }
                             other => {
                                 return Err(Diagnostic::error(
@@ -4733,7 +4728,6 @@ impl ParseCtx {
                 body: Box::new(body),
                 collection,
                 init: None,
-                unused_meta: None,
             },
             span,
         ))
@@ -4762,7 +4756,6 @@ impl ParseCtx {
                 body: Box::new(predicate),
                 collection,
                 init: None,
-                unused_meta: None,
             },
             span,
         ))
@@ -4791,7 +4784,6 @@ impl ParseCtx {
                 body: Box::new(predicate),
                 collection,
                 init: None,
-                unused_meta: None,
             },
             span,
         ))
@@ -4998,7 +4990,6 @@ impl ParseCtx {
                     body,
                     collection,
                     init: None,
-                    unused_meta: None,
                 },
                 span,
             )),
@@ -5029,7 +5020,6 @@ impl ParseCtx {
                 body: Box::new(pure(PureOp::Not, vec![predicate], span)),
                 collection: Box::new(self.lower_expr(&items[2])?),
                 init: None,
-                unused_meta: None,
             },
             span,
         ))
@@ -5065,7 +5055,6 @@ impl ParseCtx {
                 body: Box::new(kept),
                 collection: Box::new(self.lower_expr(&items[2])?),
                 init: None,
-                unused_meta: None,
             },
             span,
         ))
@@ -5139,7 +5128,6 @@ impl ParseCtx {
                         body: Box::new(body),
                         collection: Box::new(from),
                         init: Some(Box::new(target)),
-                        unused_meta: None,
                     },
                     span,
                 ))
@@ -5182,7 +5170,6 @@ impl ParseCtx {
                 body: Box::new(body),
                 collection: Box::new(pure(PureOp::Range, vec![n], span)),
                 init: Some(Box::new(Spanned::new(Expr::Map(Vec::new()), span))),
-                unused_meta: None,
             },
             span,
         );
@@ -5210,7 +5197,6 @@ impl ParseCtx {
                 body: Box::new(local("__freq_x", span)),
                 collection: Box::new(self.lower_expr(&items[1])?),
                 init: None,
-                unused_meta: None,
             },
             span,
         );
@@ -5240,7 +5226,6 @@ impl ParseCtx {
                 body: Box::new(body),
                 collection: Box::new(pure(PureOp::Keys, vec![local("__freq_g", span)], span)),
                 init: Some(Box::new(Spanned::new(Expr::Map(Vec::new()), span))),
-                unused_meta: None,
             },
             span,
         );
@@ -5298,7 +5283,6 @@ impl ParseCtx {
                     body: Box::new(pure(PureOp::Assoc, vec![acc_ref(), key(), combined], span)),
                     collection: Box::new(pure(PureOp::Keys, vec![local(map_name, span)], span)),
                     init: Some(Box::new(pure(PureOp::Merge, vec![acc], span))),
-                    unused_meta: None,
                 },
                 span,
             );
@@ -5343,7 +5327,6 @@ impl ParseCtx {
                 body: Box::new(body),
                 collection: Box::new(pure(PureOp::Keys, vec![local(&m_name, span)], span)),
                 init: Some(Box::new(local(&init_name, items[2].span))),
-                unused_meta: None,
             },
             span,
         );
@@ -5519,7 +5502,6 @@ impl ParseCtx {
                 body: Box::new(body),
                 collection,
                 init,
-                unused_meta: None,
             },
             span,
         ))
@@ -5793,7 +5775,6 @@ impl ParseCtx {
                     body: Box::new(body),
                     collection,
                     init: None,
-                    unused_meta: None,
                 },
                 span,
             ));
@@ -5843,7 +5824,6 @@ impl ParseCtx {
                     body: Box::new(body),
                     collection,
                     init: None,
-                    unused_meta: None,
                 },
                 span,
             ));
@@ -5896,11 +5876,9 @@ impl ParseCtx {
                     }
                     Expr::Coll {
                         op: CollOp::MapIndexed { .. },
-                        unused_meta,
                         ..
                     } => {
-                        *unused_meta = Some(self.validate_unused_split_meta(&metas, "metadata")?);
-                        return Ok(lowered);
+                        return Err(not_a_step(metas[0].span, "`map-indexed`"));
                     }
                     _ => {}
                 }
@@ -5948,7 +5926,7 @@ impl ParseCtx {
                             kw.span,
                         ));
                     }
-                    split.timeout_ms = Some(Box::new(self.lower_expr(val)?));
+                    split.timeout_ms = Some(Box::new(self.lower_timeout(val)?));
                 }
                 "dont-stop-on-failed" => {
                     return Err(Diagnostic::error(
@@ -5978,53 +5956,24 @@ impl ParseCtx {
         Ok(())
     }
 
-    /// Validate metadata written on a pure `mapv`/`pmap`/`map-indexed` so option syntax/type
-    /// errors are still caught, while leaving it as a pure `Expr::Coll` for validation to warn.
-    fn validate_unused_split_meta(
-        &mut self,
-        metas: &[&Spanned<SExpr>],
-        what: &str,
-    ) -> Result<UnusedMeta, Diagnostic> {
-        let mut unused = UnusedMeta {
-            span: metas[0].span,
-            id: None,
-            name: None,
-            parallelism: None,
+    /// The value of a `:timeout-ms`. One written as a literal is checked here, as any option's
+    /// literal is: a deadline is a positive whole number of milliseconds. One that is computed
+    /// is checked when the deadline is entered, and validation checks one it can fold.
+    fn lower_timeout(&mut self, val: &Spanned<SExpr>) -> Result<Spanned<Expr>, Diagnostic> {
+        let refused = match &val.node {
+            SExpr::Int(n) => *n <= 0,
+            SExpr::Symbol(_) | SExpr::List(_) => false,
+            _ => true,
         };
-        for (kw, val) in collect_meta_entries(metas, what)? {
-            match kw.node.as_str() {
-                "id" => unused.id = Some(expect_string(val, ":id")?),
-                "name" => unused.name = Some(expect_string(val, ":name")?),
-                "parallelism" => unused.parallelism = Some(parse_parallelism(val)?),
-                "timeout-ms" => {
-                    return Err(pure_timeout_refused(kw.span, "mapping form"));
-                }
-                "dont-stop-on-failed" => {
-                    return Err(Diagnostic::error(
-                        "L021",
-                        "`:dont-stop-on-failed` is not an option",
-                        kw.span,
-                    )
-                    .with_hint(
-                        "handle an item's failure inside the function: `(fn [x] (try (fn [] ...) (fn [err] {:failed x})))`",
-                    ));
-                }
-                other => {
-                    return Err(Diagnostic::error(
-                        "L021",
-                        format!("unknown `{what}` option `:{other}`"),
-                        kw.span,
-                    )
-                    .with_hint(accepted_options(&[
-                        "id",
-                        "name",
-                        "parallelism",
-                        "timeout-ms",
-                    ])));
-                }
-            }
+        if refused {
+            return Err(Diagnostic::error(
+                "L023",
+                "`:timeout-ms` must be a positive whole number of milliseconds",
+                val.span,
+            )
+            .with_hint("a deadline of no time, or of less, could not let a call start"));
         }
-        Ok(unused)
+        self.lower_expr(val)
     }
 
     /// `^{opts} form`: prefix metadata on effect calls, `mapv`/`pmap`/`map-indexed`, `loop`,
@@ -6057,10 +6006,12 @@ impl ParseCtx {
             }
             Expr::Coll {
                 op: CollOp::Mapv { .. } | CollOp::MapIndexed { .. },
-                unused_meta,
                 ..
             } => {
-                *unused_meta = Some(self.validate_unused_split_meta(&metas, "metadata")?);
+                return Err(not_a_step(meta.span, "mapping form"));
+            }
+            Expr::Loop(l) if !l.is_effectful() => {
+                return Err(not_a_step(meta.span, "`loop`"));
             }
             Expr::Loop(l) => {
                 for (kw, val) in collect_meta_entries(&metas, "loop metadata")? {
@@ -6068,7 +6019,7 @@ impl ParseCtx {
                         "id" => l.id = Some(expect_string(val, ":id")?),
                         "name" => l.name = Some(expect_string(val, ":name")?),
                         "timeout-ms" => {
-                            l.timeout_ms = Some(Box::new(self.lower_expr(val)?));
+                            l.timeout_ms = Some(Box::new(self.lower_timeout(val)?));
                         }
                         other => {
                             return Err(Diagnostic::error(
@@ -6079,11 +6030,6 @@ impl ParseCtx {
                             .with_hint(accepted_options(&["id", "name", "timeout-ms"])));
                         }
                     }
-                }
-                if !l.is_effectful()
-                    && let Some(timeout) = &l.timeout_ms
-                {
-                    return Err(pure_timeout_refused(timeout.span, "`loop`"));
                 }
             }
             _ => {
@@ -6126,7 +6072,6 @@ impl ParseCtx {
                     body: Box::new(body),
                     collection,
                     init: None,
-                    unused_meta: None,
                 },
                 span,
             ));
