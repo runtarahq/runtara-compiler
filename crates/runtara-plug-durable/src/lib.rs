@@ -52,7 +52,7 @@ pub enum RecordKind {
     Skipped,
 }
 
-/// Decoded view over a v1 durable record envelope.
+/// Decoded view over a durable record envelope of the current `RECORD_VERSION`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordView<'a> {
     pub version: u8,
@@ -61,7 +61,7 @@ pub struct RecordView<'a> {
     pub payload: &'a [u8],
 }
 
-/// Why a stored record could not be decoded as a valid v1 durable record.
+/// Why a stored record could not be decoded as a valid durable record of the current `RECORD_VERSION`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordError {
     Empty,
@@ -118,17 +118,17 @@ fn encode_record(kind: u8, meta: &str, payload: &[u8]) -> Vec<u8> {
     record
 }
 
-/// Encode a v1 value record carrying `meta` provenance.
+/// Encode a value record carrying `meta` provenance.
 pub fn encode_value(meta: &str, payload: &[u8]) -> Vec<u8> {
     encode_record(KIND_VALUE, meta, payload)
 }
 
-/// Encode a v1 error record carrying `meta` provenance.
+/// Encode an error record carrying `meta` provenance.
 pub fn encode_error(meta: &str, payload: &[u8]) -> Vec<u8> {
     encode_record(KIND_ERROR, meta, payload)
 }
 
-/// Encode a v1 skipped sentinel record carrying `meta` provenance.
+/// Encode a skipped sentinel record carrying `meta` provenance.
 pub fn encode_skipped(meta: &str) -> Vec<u8> {
     encode_record(KIND_SKIPPED, meta, &[])
 }

@@ -1,6 +1,6 @@
 // Copyright (C) 2026 SyncMyOrders Sp. z o.o.
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Property tests for the v1 durable record envelope codec and fail-closed `Durable` hooks.
+//! Property tests for the durable record envelope codec and fail-closed `Durable` hooks.
 
 use std::collections::BTreeMap;
 
