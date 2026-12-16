@@ -347,7 +347,7 @@ proptest! {
             } else {
                 // Two-step branches: wave 1 finishes step 1; wave 2 probes step 2 before starting any.
                 bindings.push(format!(
-                    "{bname} (future (let [s1 ({e1} {{:i {i}}} {{:id \"s1-{i}\"}})] ({e2} {{:v (:v s1)}} {{:id \"s2-{i}\"}})))"
+                    "{bname} (future (let [s1 ^{{:id \"s1-{i}\"}} ({e1} {{:i {i}}})] ^{{:id \"s2-{i}\"}} ({e2} {{:v (:v s1)}})))"
                 ));
             }
             derefs.push(format!("@{bname}"));

@@ -8,7 +8,7 @@
 //! boundary rule.
 
 use std::borrow::{Borrow, Cow};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -33,6 +33,45 @@ pub enum RValue {
     Vector(RVector),
     Set(RSet),
     Map(RMap),
+    /// A failure captured from a `future` branch, to be raised when dereferenced (`@f`).
+    /// Cannot be constructed by user Lisp code or decoded from JSON. Its copies share one
+    /// [`Deferred`], so each knows whether an `@` has raised it.
+    DeferredError(Rc<Deferred>),
+}
+
+/// A future's failure, and whether an `@` has raised it yet.
+#[derive(Debug)]
+pub struct Deferred {
+    error: RValue,
+    raised: Cell<bool>,
+}
+
+impl Deferred {
+    /// The failure, as `fail` was given it.
+    pub fn error(&self) -> &RValue {
+        &self.error
+    }
+
+    /// The failure, to raise: from now on it has been raised.
+    pub fn raise(&self) -> RValue {
+        self.raised.set(true);
+        self.error.clone()
+    }
+
+    /// Whether an `@` has raised it.
+    pub fn was_raised(&self) -> bool {
+        self.raised.get()
+    }
+}
+
+impl RValue {
+    /// A future's failure, not yet raised.
+    pub fn deferred(error: RValue) -> Self {
+        RValue::DeferredError(Rc::new(Deferred {
+            error,
+            raised: Cell::new(false),
+        }))
+    }
 }
 
 /// An error a value operation reports; the evaluator wraps it with the operation's name.
@@ -805,6 +844,8 @@ pub fn equiv(a: &RValue, b: &RValue) -> bool {
             x.len() == y.len() && x.all_entries(|k, v| y.get(k).is_some_and(|w| equiv(v, w)))
         }
         (Set(x), Set(y)) => x.len() == y.len() && x.members.all_entries(|k, _| y.contains(k)),
+        // Equal as what they hold, as `hasheq` hashes them: a value is equal to itself.
+        (DeferredError(x), DeferredError(y)) => equiv(&x.error, &y.error),
         _ => false,
     }
 }
@@ -939,6 +980,7 @@ pub fn hasheq(v: &RValue) -> i32 {
             });
             mix_coll_hash(hash, n)
         }
+        RValue::DeferredError(err) => mix_coll_hash(hasheq(&err.error), 1),
     }
 }
 
@@ -956,6 +998,7 @@ fn type_name(v: &RValue) -> &'static str {
         RValue::Vector(_) => "vector",
         RValue::Set(_) => "set",
         RValue::Map(_) => "map",
+        RValue::DeferredError(_) => "deferred-error",
     }
 }
 
@@ -977,7 +1020,7 @@ impl RValue {
     }
 }
 
-/// Numeric comparison across longs, doubles and big integers (`Numbers.compare`).
+/// Numeric comparison across longs, doubles and big integers.
 pub fn compare_numbers(a: &RValue, b: &RValue) -> VResult<Ordering> {
     use RValue::*;
     Ok(match (a, b) {
@@ -985,10 +1028,11 @@ pub fn compare_numbers(a: &RValue, b: &RValue) -> VResult<Ordering> {
         (Long(x), BigInt(y)) => num_bigint::BigInt::from(*x).cmp(y),
         (BigInt(x), Long(y)) => x.cmp(&num_bigint::BigInt::from(*y)),
         (BigInt(x), BigInt(y)) => x.cmp(y),
-        (x, y) if x.is_number() && y.is_number() => {
-            let (p, q) = (to_f64(x), to_f64(y));
-            p.partial_cmp(&q).unwrap_or(Ordering::Equal)
-        }
+        (Double(x), Double(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Long(x), Double(y)) => compare_bigint_double(&num_bigint::BigInt::from(*x), *y),
+        (Double(x), Long(y)) => compare_bigint_double(&num_bigint::BigInt::from(*y), *x).reverse(),
+        (BigInt(x), Double(y)) => compare_bigint_double(x, *y),
+        (Double(x), BigInt(y)) => compare_bigint_double(y, *x).reverse(),
         _ => {
             return err(format!(
                 "cannot compare {} with {}",
@@ -997,6 +1041,36 @@ pub fn compare_numbers(a: &RValue, b: &RValue) -> VResult<Ordering> {
             ));
         }
     })
+}
+
+/// Exact comparison between an arbitrary-precision integer and an `f64`, agreeing with
+/// [`equiv`] without precision loss or overflow to NaN.
+fn compare_bigint_double(i: &num_bigint::BigInt, f: f64) -> Ordering {
+    use num_traits::FromPrimitive;
+    if f.is_nan() {
+        return Ordering::Equal;
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let trunc = num_bigint::BigInt::from_f64(f.trunc()).expect("finite truncated f64 fits BigInt");
+    match i.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = f.fract();
+            if frac > 0.0 {
+                Ordering::Less
+            } else if frac < 0.0 {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
 }
 
 pub fn to_f64(v: &RValue) -> f64 {
@@ -1118,6 +1192,7 @@ fn pr_into(out: &mut String, v: &RValue) {
             }
             out.push('}');
         }
+        RValue::DeferredError(_) => out.push_str("<deferred-error>"),
     }
 }
 
@@ -1419,6 +1494,9 @@ pub fn encode_into(out: &mut String, v: &RValue) -> VResult<()> {
             }
             out.push('}');
         }
+        RValue::DeferredError(_) => {
+            return err("a deferred error cannot be encoded as JSON");
+        }
     }
     Ok(())
 }
@@ -1461,6 +1539,9 @@ pub fn encode(v: &RValue) -> VResult<Value> {
                 }
             }
             Value::Object(obj)
+        }
+        RValue::DeferredError(_) => {
+            return err("a deferred error cannot be encoded as JSON");
         }
     })
 }
@@ -1587,7 +1668,7 @@ pub fn carry(v: &RValue) -> VResult<Value> {
         return Ok(json);
     }
     let mut wrapper = Map::new();
-    wrapper.insert(CARRIED_EXACT_KEY.to_string(), encode_exact(v));
+    wrapper.insert(CARRIED_EXACT_KEY.to_string(), encode_exact(v)?);
     wrapper.insert(CARRIED_JSON_KEY.to_string(), json);
     Ok(Value::Object(wrapper))
 }
@@ -1660,21 +1741,27 @@ fn identical(a: &RValue, b: &RValue) -> bool {
                     .zip(&ys)
                     .all(|((k1, v1), (k2, v2))| identical(k1, k2) && identical(v1, v2))
         }
+        (DeferredError(x), DeferredError(y)) => identical(&x.error, &y.error),
         _ => false,
     }
 }
 
 /// A value's exact form. Strings, numbers, booleans and `nil` are their JSON; a vector is an
 /// array; a set is `{"~s": [...]}` and a map `{"~m": [[k, v], ...]}` in insertion order. Only
-/// what [`encode`] accepts is carried, so a number here always has a JSON form.
-pub fn encode_exact(v: &RValue) -> Value {
+/// what [`encode`] accepts is carried, so a number here always has a JSON form. A deferred
+/// error has no form, and is refused, as [`encode_exact_to_string`] refuses it.
+pub fn encode_exact(v: &RValue) -> VResult<Value> {
     let tagged = |tag: &str, x: Value| {
         let mut obj = Map::new();
         obj.insert(tag.to_string(), x);
         Value::Object(obj)
     };
-    let all = |items: &RVector| Value::Array(items.iter().map(encode_exact).collect());
-    match v {
+    let all = |items: &RVector| -> VResult<Value> {
+        Ok(Value::Array(
+            items.iter().map(encode_exact).collect::<VResult<_>>()?,
+        ))
+    };
+    Ok(match v {
         RValue::Nil => Value::Null,
         RValue::Bool(b) => Value::Bool(*b),
         RValue::Long(n) => Value::from(*n),
@@ -1689,33 +1776,43 @@ pub fn encode_exact(v: &RValue) -> Value {
             }
         }
         RValue::Str(s) => Value::String(s.clone().to_string()),
-        RValue::Vector(items) => all(items),
+        RValue::Vector(items) => all(items)?,
         RValue::Set(set) => tagged(
             "~s",
-            Value::Array(set.iter().into_iter().map(encode_exact).collect()),
+            Value::Array(
+                set.iter()
+                    .into_iter()
+                    .map(encode_exact)
+                    .collect::<VResult<_>>()?,
+            ),
         ),
         RValue::Map(map) => {
             let entries = map
                 .iter()
                 .into_iter()
-                .map(|(k, x)| Value::Array(vec![encode_exact(k), encode_exact(x)]))
-                .collect();
+                .map(|(k, x)| Ok(Value::Array(vec![encode_exact(k)?, encode_exact(x)?])))
+                .collect::<VResult<_>>()?;
             let mut obj = Map::new();
             obj.insert("~m".to_string(), Value::Array(entries));
             Value::Object(obj)
         }
-    }
+        RValue::DeferredError(_) => {
+            return err("a deferred error (a future's failure not yet read) cannot be stored");
+        }
+    })
 }
 
 /// Serialize `v` directly to its exact JSON encoding without building an intermediate
-/// `serde_json::Value` tree.
-pub fn encode_exact_to_string(v: &RValue) -> String {
+/// `serde_json::Value` tree. A deferred error (a future's failure not yet read) has no form
+/// to store: it is refused, never written as `null`, so that what is read back is never a
+/// value in place of a failure.
+pub fn encode_exact_to_string(v: &RValue) -> VResult<String> {
     let mut out = String::new();
-    encode_exact_into(&mut out, v);
-    out
+    encode_exact_into(&mut out, v)?;
+    Ok(out)
 }
 
-fn encode_exact_into(out: &mut String, v: &RValue) {
+fn encode_exact_into(out: &mut String, v: &RValue) -> VResult<()> {
     match v {
         RValue::Nil => out.push_str("null"),
         RValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -1755,39 +1852,54 @@ fn encode_exact_into(out: &mut String, v: &RValue) {
                 if i > 0 {
                     out.push(',');
                 }
-                encode_exact_into(out, item);
+                encode_exact_into(out, item)?;
             }
             out.push(']');
         }
         RValue::Set(set) => {
             out.push_str("{\"~s\":[");
             let mut first = true;
+            let mut result = Ok(());
             set.for_each(|item| {
+                if result.is_err() {
+                    return;
+                }
                 if !first {
                     out.push(',');
                 }
                 first = false;
-                encode_exact_into(out, item);
+                result = encode_exact_into(out, item);
             });
+            result?;
             out.push_str("]}");
         }
         RValue::Map(map) => {
             out.push_str("{\"~m\":[");
             let mut first = true;
+            let mut result = Ok(());
             map.for_each(|k, val| {
+                if result.is_err() {
+                    return;
+                }
                 if !first {
                     out.push(',');
                 }
                 first = false;
                 out.push('[');
-                encode_exact_into(out, k);
-                out.push(',');
-                encode_exact_into(out, val);
+                result = encode_exact_into(out, k).and_then(|()| {
+                    out.push(',');
+                    encode_exact_into(out, val)
+                });
                 out.push(']');
             });
+            result?;
             out.push_str("]}");
         }
+        RValue::DeferredError(_) => {
+            return err("a deferred error (a future's failure not yet read) cannot be stored");
+        }
     }
+    Ok(())
 }
 
 /// Owned exact-encoded JSON → value, moving strings and building collections in one pass.
@@ -1823,7 +1935,9 @@ pub fn decode_exact_owned(v: Value) -> VResult<RValue> {
             {
                 return Ok(RValue::Double(f));
             }
-            if let Some(entries) = obj.remove("~m") {
+            if obj.len() == 1
+                && let Some(entries) = obj.remove("~m")
+            {
                 let Value::Array(entries) = entries else {
                     return err("a carried map must be an array");
                 };
@@ -1888,7 +2002,9 @@ pub fn decode_exact(v: &Value) -> VResult<RValue> {
             {
                 return Ok(RValue::Double(f));
             }
-            if let Some(entries) = obj.get("~m") {
+            if obj.len() == 1
+                && let Some(entries) = obj.get("~m")
+            {
                 let entries = entries
                     .as_array()
                     .ok_or_else(|| ValueError("a carried map must be an array".into()))?;
@@ -2123,9 +2239,39 @@ mod tests {
             encode_to_string(&v).unwrap(),
             encode(&v).unwrap().to_string()
         );
-        assert_eq!(encode_exact_to_string(&v), encode_exact(&v).to_string());
-        let parsed: Value = serde_json::from_str(&encode_exact_to_string(&v)).unwrap();
+        assert_eq!(
+            encode_exact_to_string(&v).unwrap(),
+            encode_exact(&v).unwrap().to_string()
+        );
+        let parsed: Value = serde_json::from_str(&encode_exact_to_string(&v).unwrap()).unwrap();
         assert!(identical(&decode_exact_owned(parsed).unwrap(), &v));
+
+        // A future's failure not yet read has no form to store, at any depth: it is refused,
+        // never written as `null`.
+        let deferred = RValue::deferred(RValue::Str("boom".into()));
+        let mut holding = RMap::new();
+        holding.assoc(RValue::Str("k".into()), deferred.clone());
+        for v in [
+            deferred.clone(),
+            RValue::Map(holding),
+            RValue::Set(RSet::from_items(vec![long(1), deferred.clone()], 2)),
+        ] {
+            assert!(encode_exact_to_string(&v).is_err(), "{v:?}");
+            assert!(encode_exact(&v).is_err(), "{v:?}");
+        }
+        // It is equal to itself, as its hash says, and its copies share whether it was raised.
+        let RValue::DeferredError(shared) = deferred.clone() else {
+            unreachable!()
+        };
+        assert!(!shared.was_raised());
+        shared.raise();
+        assert!(matches!(&deferred, RValue::DeferredError(d) if d.was_raised()));
+        assert!(equiv(&deferred, &deferred.clone()));
+        assert_eq!(hasheq(&deferred), hasheq(&deferred.clone()));
+        assert!(!equiv(
+            &deferred,
+            &RValue::deferred(RValue::Str("other".into()))
+        ));
 
         // Duplicate JSON keys (e.g. `1` and `"1"`) are refused identically.
         let mut colliding = RMap::new();
@@ -2150,5 +2296,54 @@ mod tests {
         assert!(matches!(decode(&z).unwrap(), RValue::Set(_)), "{z}");
         assert_eq!(carried_child(&carried, "a").unwrap(), serde_json::json!(2));
         assert!(carried_child(&carried, "missing").is_none());
+    }
+
+    #[test]
+    fn compare_numbers_is_exact_across_integers_bigints_and_doubles() {
+        let huge = RValue::BigInt(BigInt::from(10u64).pow(400));
+        let neg_huge = RValue::BigInt(-BigInt::from(10u64).pow(400));
+        assert_eq!(
+            compare_numbers(&huge, &RValue::Double(1.0)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Double(1.0), &huge).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numbers(&neg_huge, &RValue::Double(1.0)).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numbers(
+                &RValue::Long(9_007_199_254_740_993),
+                &RValue::Double(9_007_199_254_740_992.0)
+            )
+            .unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(0), &RValue::Double(-0.5)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(-1), &RValue::Double(-1.5)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(-2), &RValue::Double(-1.5)).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_numbers(&RValue::Long(0), &RValue::Double(-0.0)).unwrap(),
+            Ordering::Equal
+        );
+    }
+
+    #[test]
+    fn decode_exact_rejects_carried_map_with_extra_keys() {
+        let bad = serde_json::json!({"~m": [], "extra": 1});
+        assert!(decode_exact(&bad).is_err());
+        assert!(decode_exact_owned(bad).is_err());
     }
 }

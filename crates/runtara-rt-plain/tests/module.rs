@@ -293,7 +293,11 @@ fn on_the_host(op: Op, arguments: &[&str]) -> Result<Option<String>, ()> {
         .map(|json| value::decode_literal(&serde_json::from_str(json).unwrap()).unwrap())
         .collect();
     catch_unwind(AssertUnwindSafe(|| op.apply(values)))
-        .map(|result| result.ok().map(|v| value::encode_exact(&v).to_string()))
+        .map(|result| {
+            result
+                .ok()
+                .map(|v| value::encode_exact(&v).unwrap().to_string())
+        })
         .map_err(|_| ())
 }
 

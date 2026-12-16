@@ -11,41 +11,32 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::ast::{Expr, PathExpr};
+use crate::ast::{Expr, LispHelper};
 use crate::pure_expr::{PureExprIr, PureLetBinding, PureLetPattern};
-use crate::pure_ir::{expr_to_pure_ir, get_chain};
+use crate::pure_ir::{expr_to_pure_ir_with_helpers, get_chain};
 
-/// Evaluation context for pure Runtara Lisp expressions.
+/// Lowering context for pure Runtara Lisp expressions.
 #[derive(Debug, Clone, Default)]
 pub struct EvalContext {
-    pub data: Value,
-    pub variables: Value,
-    pub run: Value,
     pub locals: BTreeMap<String, Value>,
-    /// When true (legacy form-mode evaluation), bare symbols also fall back to `data`.
+    /// When true (form-mode lowering), bare symbols also fall back to `data`.
     pub form_mode: bool,
 }
 
 impl EvalContext {
-    /// Context for evaluating workflow pure expressions.
-    pub fn workflow(data: Value, variables: Value, run: Value) -> Self {
+    /// Context for lowering workflow pure expressions.
+    pub fn workflow() -> Self {
         Self {
-            data,
-            variables,
-            run,
             locals: BTreeMap::new(),
             form_mode: false,
         }
     }
 
-    /// Context for evaluating form / `SchemaField` `:visible-when` and `:required-when`.
-    pub fn form(form_data: Value) -> Self {
+    /// Context for lowering form / `SchemaField` `:visible-when` and `:required-when`.
+    pub fn form() -> Self {
         Self {
-            data: form_data,
-            variables: Value::Object(Map::new()),
-            run: Value::Object(Map::new()),
             locals: BTreeMap::new(),
             form_mode: true,
         }
@@ -82,9 +73,18 @@ impl std::error::Error for EvalError {}
 /// Lower a pure expression to the IR the compiler compiles. The context decides how a free name reads: `data`, `variables` and `run`
 /// are references, by those names, into what the expression is evaluated against.
 pub fn lower_pure_expr(expr: &Expr, ctx: &EvalContext) -> Result<PureExprIr, EvalError> {
+    lower_pure_expr_with_helpers(expr, &[], ctx)
+}
+
+/// Lower a pure expression to the IR, inlining calls to `helpers`.
+pub fn lower_pure_expr_with_helpers(
+    expr: &Expr,
+    helpers: &[LispHelper],
+    ctx: &EvalContext,
+) -> Result<PureExprIr, EvalError> {
     let locals: HashSet<String> = ctx.locals.keys().cloned().collect();
-    let resolve = |p: &PathExpr| resolve_root(p, ctx);
-    let body = expr_to_pure_ir(expr, &resolve, &locals)
+    let resolve = |name: &str| resolve_root(name, ctx);
+    let body = expr_to_pure_ir_with_helpers(expr, helpers, &resolve, &locals)
         .map_err(|e| EvalError::EffectfulExpression(e.form))?;
     if ctx.locals.is_empty() {
         return Ok(body);
@@ -106,18 +106,17 @@ pub fn lower_pure_expr(expr: &Expr, ctx: &EvalContext) -> Result<PureExprIr, Eva
 }
 
 /// A free name: `data`, `variables` or `run` (in form mode any other name is a form field).
-fn resolve_root(path: &PathExpr, ctx: &EvalContext) -> PureExprIr {
+fn resolve_root(name: &str, ctx: &EvalContext) -> PureExprIr {
     let data = || PureExprIr::Ref {
         path: "data".to_string(),
     };
-    let base = match path.root.as_str() {
+    match name {
         "data" => data(),
         "form" if ctx.form_mode => data(),
         "variables" | "run" if !ctx.form_mode => PureExprIr::Ref {
-            path: path.root.clone(),
+            path: name.to_string(),
         },
         other if ctx.form_mode => get_chain(data(), &[other.to_string()]),
         _ => PureExprIr::Lit { value: Value::Null },
-    };
-    get_chain(base, &path.segments)
+    }
 }

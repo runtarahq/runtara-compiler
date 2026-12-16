@@ -2,7 +2,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Source spans and structured diagnostics for the Lisp-subset DSL PoC.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use serde::{Deserialize, Serialize};
+
+static NEXT_NODE_ID: AtomicU32 = AtomicU32::new(1);
+
+/// The identity of an AST node within one process: drawn from a process-wide counter when the
+/// node is made, so it is neither derived from the node's structure nor the same from one run
+/// to the next. Nothing persists it, and no durability key is made from it (step IDs come from
+/// names and source spans).
+///
+/// A clone keeps it, so a map keyed by it ([`crate::node_ids::NodeIdMap`]) stays valid across
+/// clones of a workflow. A construct the parser writes into the tree more than once (the
+/// function of `merge-with`, one copy per map) keeps one identity in each copy, as it keeps
+/// one source span: its copies are one construct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct NodeId(pub u32);
+
+impl NodeId {
+    pub fn fresh() -> Self {
+        Self(NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Byte-offset and 1-based line/column span in a Lisp source string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -37,22 +59,36 @@ impl Span {
     }
 }
 
-/// An AST or syntax node paired with its source span.
-#[derive(Debug, Clone, PartialEq)]
+/// An AST or syntax node paired with its source span and its [`NodeId`].
+#[derive(Debug, Clone)]
 pub struct Spanned<T> {
     pub node: T,
     pub span: Span,
+    pub id: NodeId,
 }
 
+impl<T: PartialEq> PartialEq for Spanned<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.span == other.span
+    }
+}
+
+impl<T: Eq> Eq for Spanned<T> {}
+
 impl<T> Spanned<T> {
-    pub const fn new(node: T, span: Span) -> Self {
-        Self { node, span }
+    pub fn new(node: T, span: Span) -> Self {
+        Self {
+            node,
+            span,
+            id: NodeId::fresh(),
+        }
     }
 
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Spanned<U> {
         Spanned {
             node: f(self.node),
             span: self.span,
+            id: self.id,
         }
     }
 }

@@ -24,7 +24,7 @@ const SOURCE: &str = r#"
 (def config {:name "Order total"})
 
 (defn run [data]
-  (let [order (store/get-order {:id (:id data)} {:timeout-ms 500})
+  (let [order ^{:timeout-ms 500} (store/get-order {:id (:id data)})
         _     (wf/log :info (str "order " (:id order)))]
     {:total (reduce + 0 (mapv (fn [l] (* (:qty l) (:price l))) (:lines order)))}))
 "#;
@@ -88,26 +88,34 @@ fn the_description_names_steps_sites_and_imports() {
     let durable = compiled(SOURCE, durable_runtime_bytes()).description;
     assert!(!plain.has_plug);
     assert!(durable.has_plug);
+    let plain_json = plain.to_json();
+    let order_span = plain.step_spans[0].expect("order step span");
+    let log_span = plain.step_spans[1].expect("log step span");
+    assert_eq!(plain.site_spans, vec![Some(order_span), Some(log_span)]);
+    assert_eq!(plain.synthetic_sites, vec![false, false]);
+    let span_val = |s: runtara_lisp::Span| json!({"start": s.start, "end": s.end, "line": s.line, "col": s.col});
     assert_eq!(
-        plain.to_json(),
+        plain_json,
         json!({
             "steps": [
                 {"stepId": "order", "kind": "store/get-order", "effect": "store/get-order",
                  "name": null, "path": [], "parent": null, "idFrom": "name",
-                 "continuationOf": null, "resultUsed": true, "caught": false},
+                 "resultUsed": true, "caught": false, "span": span_val(order_span)},
                 {"stepId": "log", "kind": "Log", "effect": "runtara.core/log",
                  "name": null, "path": [], "parent": null, "idFrom": "derived",
-                 "continuationOf": null, "resultUsed": false, "caught": false},
+                 "resultUsed": false, "caught": false, "span": span_val(log_span)},
             ],
             "sites": [
                 {"effect": "store/get-order", "group": 0, "ordinal": 0, "path": [],
-                 "required": [{"name": "id", "type": "any"}]},
-                {"effect": "runtara.core/log", "group": 1, "ordinal": 0, "path": [], "required": []},
+                 "required": [{"name": "id", "type": "any"}],
+                 "span": span_val(order_span), "synthetic": false},
+                {"effect": "runtara.core/log", "group": 1, "ordinal": 0, "path": [], "required": [],
+                 "span": span_val(log_span), "synthetic": false},
             ],
             "imports": [
-                {"module": "effects", "name": "store/get-order", "effect": "store/get-order",
+                {"module": "effects", "name": "store/get-order", "effects": ["store/get-order"],
                  "role": "call"},
-                {"module": "effects", "name": "runtara.core/log", "effect": "runtara.core/log",
+                {"module": "effects", "name": "runtara.core/log", "effects": ["runtara.core/log"],
                  "role": "call"},
             ],
             "hasPlug": false,
@@ -277,7 +285,7 @@ fn a_form_s_steps_are_keyed_under_the_call_s() {
 (ns case (:require [workflow.pricing :as pricing] [store :as store]))
 (defn run [data]
   (let [priced (pricing/run {:id 1})
-        fetched (store/get-order {:id 2} {:max-retries 2 :retry-delay-ms 50})]
+        fetched ^{:max-retries 2 :retry-delay-ms 50} (store/get-order {:id 2})]
     [(:price priced) (:total fetched)]))
 "#;
     let child = r#"
@@ -360,7 +368,7 @@ fn what_does_not_compile_says_why() {
     // An option of a control form that is not the language's does not parse.
     let effects = declarations(&["store/get-order"], &[]);
     let batched = SOURCE.replace(
-        "(store/get-order {:id (:id data)} {:timeout-ms 500})",
+        "^{:timeout-ms 500} (store/get-order {:id (:id data)})",
         "^{:batch-size 2} (mapv (fn [x] (wf/delay x)) [1 2])",
     );
     let error = compile(&batched, &effects, runtime_bytes()).unwrap_err();
@@ -381,6 +389,7 @@ fn what_does_not_compile_says_why() {
             effect: None,
             name: None,
             id_from: IdFrom::Name,
+            span: None,
         }),
         handler: None,
         body: Box::new(call("store/get-order", "id", GExpr::string("x"))),
@@ -464,6 +473,7 @@ fn call(effect: &str, key: &'static str, value: GExpr) -> GExpr {
         effect: EffectName::parse(effect).unwrap(),
         input: Box::new(GExpr::map([(key, value)])),
         options: None,
+        span: None,
     })
 }
 
@@ -471,20 +481,28 @@ fn call(effect: &str, key: &'static str, value: GExpr) -> GExpr {
 fn a_named_group_records_its_outcome_after_its_handler() {
     // A step that fetches an order and, when that fails, sends a message with the error's
     // code: the message's id is the step's value.
-    let handler = GExpr::GetKey {
-        key: "id".to_string(),
-        target: Box::new(call(
-            "mail/send",
-            "subject",
-            GExpr::GetKey {
-                key: "code".to_string(),
-                target: Box::new(GExpr::Local {
-                    name: "e".to_string(),
-                }),
-                default: None,
+    let handler = GExpr::Call {
+        op: runtara_lisp::pure_expr::PureExprOp::Get,
+        args: vec![
+            call(
+                "mail/send",
+                "subject",
+                GExpr::Call {
+                    op: runtara_lisp::pure_expr::PureExprOp::Get,
+                    args: vec![
+                        GExpr::Local {
+                            name: "e".to_string(),
+                        },
+                        GExpr::Kw {
+                            name: "code".to_string(),
+                        },
+                    ],
+                },
+            ),
+            GExpr::Kw {
+                name: "id".to_string(),
             },
-        )),
-        default: None,
+        ],
     };
     let body = GExpr::Group {
         step: Some(Step {
@@ -493,6 +511,7 @@ fn a_named_group_records_its_outcome_after_its_handler() {
             effect: None,
             name: None,
             id_from: IdFrom::Name,
+            span: None,
         }),
         handler: Some(Handler {
             error: "e".to_string(),
@@ -552,6 +571,7 @@ fn a_named_group_whose_handler_fails_records_that_error() {
             effect: None,
             name: None,
             id_from: IdFrom::Name,
+            span: None,
         }),
         handler: Some(Handler {
             error: "e".to_string(),
@@ -702,7 +722,7 @@ fn parallel_items_overlap_up_to_their_limit() {
         .description
         .imports
         .iter()
-        .filter(|i| i.effect.is_none() && i.module != "durable")
+        .filter(|i| i.effects.is_empty() && i.module != "durable")
         .map(|i| (i.module.as_str(), i.name.as_str()))
         .collect();
     assert_eq!(roles, [("runtara", "wait"), ("runtara", "take")]);
@@ -900,6 +920,7 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
             effect: Some("store/get-order".to_string()),
             name: None,
             id_from: IdFrom::Name,
+            span: None,
         })
     };
 
@@ -907,22 +928,24 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
     // the tables would give them one key.
     let dup = GExpr::Parallel {
         bodies: vec![
-            (
-                "b1".to_string(),
-                GExpr::Group {
+            runtara_lisp_forms::ParallelBody {
+                name: "b1".to_string(),
+                body: GExpr::Group {
                     step: step("same"),
                     handler: None,
                     body: Box::new(call("store/get-order", "id", GExpr::string("1"))),
                 },
-            ),
-            (
-                "b2".to_string(),
-                GExpr::Group {
+                defer_error: false,
+            },
+            runtara_lisp_forms::ParallelBody {
+                name: "b2".to_string(),
+                body: GExpr::Group {
                     step: step("same"),
                     handler: None,
                     body: Box::new(call("store/get-order", "id", GExpr::string("2"))),
                 },
-            ),
+                defer_error: false,
+            },
         ],
     };
     let err = compile_kernel(&dup, "dup", &effects, durable_runtime_bytes()).unwrap_err();
@@ -935,9 +958,9 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
     // the parent step ID disambiguates the keys (`left.inner` vs `right.inner`).
     let scoped = GExpr::Parallel {
         bodies: vec![
-            (
-                "b1".to_string(),
-                GExpr::Group {
+            runtara_lisp_forms::ParallelBody {
+                name: "b1".to_string(),
+                body: GExpr::Group {
                     step: step("left"),
                     handler: None,
                     body: Box::new(GExpr::Group {
@@ -946,10 +969,11 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
                         body: Box::new(call("store/get-order", "id", GExpr::string("1"))),
                     }),
                 },
-            ),
-            (
-                "b2".to_string(),
-                GExpr::Group {
+                defer_error: false,
+            },
+            runtara_lisp_forms::ParallelBody {
+                name: "b2".to_string(),
+                body: GExpr::Group {
                     step: step("right"),
                     handler: None,
                     body: Box::new(GExpr::Group {
@@ -958,7 +982,8 @@ fn duplicate_sibling_step_ids_in_parallel_are_rejected() {
                         body: Box::new(call("store/get-order", "id", GExpr::string("2"))),
                     }),
                 },
-            ),
+                defer_error: false,
+            },
         ],
     };
     assert!(compile_kernel(&scoped, "scoped", &effects, durable_runtime_bytes()).is_ok());
@@ -973,15 +998,15 @@ fn description_carries_step_effect_liveness_and_caught_flags() {
             [mail :as mail]))
 
 (defn run [data]
-  (let [_       (wf/log :info "discarded" {:id "log-wild"})
-        unused  (store/get-order {:id 1} {:id "unused-let"})
-        deadref (store/get-order {:id 2} {:id "dead-pure-ref"})
+  (let [_       ^{:id "log-wild"} (wf/log :info "discarded")
+        unused  ^{:id "unused-let"} (store/get-order {:id 1})
+        deadref ^{:id "dead-pure-ref"} (store/get-order {:id 2})
         _pure   (+ (:total deadref) 1)
-        {:keys [id]} (store/get-order {:id 3} {:id "destructured"})
+        {:keys [id]} ^{:id "destructured"} (store/get-order {:id 3})
         caught  (try
-                  (fn [] (mail/send {:to "a"} {:id "inside-try"}))
-                  (fn [e] (wf/log :warn (:code e) {:id "in-handler"})))
-        rows    (mapv (fn [x] (store/get-order {:id x} {:id "loop-tail"})) [id])]
+                  (fn [] ^{:id "inside-try"} (mail/send {:to "a"}))
+                  (fn [e] ^{:id "in-handler"} (wf/log :warn (:code e))))
+        rows    (mapv (fn [x] ^{:id "loop-tail"} (store/get-order {:id x})) [id])]
     {:caught caught :rows rows}))
 "#;
     let effects = declarations(&["store/get-order", "mail/send"], &[]);
@@ -1156,11 +1181,31 @@ fn recorded_effect_replays_before_required_input_check() {
     // With the in-progress effect record `order_e0` already in the store (no group record `order`),
     // replay uses the recorded outcome before `required::check` runs.
     let mut host = Host::default();
-    let rec = runtara_plug_durable::encode_value("store/get-order", br#"{"total":99}"#);
+    let rec = runtara_plug_durable::encode_value("store/get-order", br#"{"~m":[["total",99]]}"#);
     host.store.insert(b"order_e0".to_vec(), rec);
     let (ended, host) = run_once(&c, host, json!({}));
     assert_eq!(ended, Ended::Value(json!(99)));
     assert!(host.calls.is_empty());
+
+    // A record holds the exact encoding, an effect's as a step's: one in the import's plain
+    // JSON does not read, and the run stops.
+    let mut host = Host::default();
+    let rec = runtara_plug_durable::encode_value("store/get-order", br#"{"total":99}"#);
+    host.store.insert(b"order_e0".to_vec(), rec);
+    let (ended, _) = run_once(&c, host, json!({}));
+    match ended {
+        Ended::Aborted(val) => assert_eq!(val["code"], "RECORD_FORMAT_INCOMPATIBLE", "{val}"),
+        other => panic!("expected an abort, got {other:?}"),
+    }
+
+    // What an import answers is recorded in the exact encoding.
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Value(json!({"total": 7})));
+    let (ended, host) = run_once(&c, host, json!({"id": 1}));
+    assert_eq!(ended, Ended::Value(json!(7)));
+    let record = host.store.get(b"order_e0".as_slice()).unwrap();
+    let view = runtara_plug_durable::decode_record(record).unwrap();
+    assert_eq!(view.payload, br#"{"~m":[["total",7]]}"#);
 }
 
 #[test]
@@ -1267,37 +1312,46 @@ fn shapes_keys_cannot_follow_are_refused() {
 
     // A loop with no step around it: its passes would share one key.
     let bare_loop = GExpr::Loop {
-        prev: "_".to_string(),
-        index: None,
-        condition: Box::new(GExpr::Lit {
-            value: json!(false),
-        }),
-        limit: Some(2),
+        bindings: Vec::new(),
         body: Box::new(effect()),
+        track_path: true,
     };
     refused(&bare_loop, "no step around it");
 
     // An effect in a pure loop: its passes have no place in a key at all.
-    let pure_with_effect = GExpr::Iterate {
+    let pure_with_effect = GExpr::Loop {
         bindings: Vec::new(),
         body: Box::new(effect()),
+        track_path: false,
     };
     refused(&pure_with_effect, "pure loop");
 
     // A deadline in a pure loop reads the clock effect with no path entry.
-    let pure_with_deadline = GExpr::Iterate {
+    let pure_with_deadline = GExpr::Loop {
         bindings: Vec::new(),
         body: Box::new(GExpr::Deadline {
             millis: Box::new(GExpr::Lit { value: json!(100) }),
             body: Box::new(GExpr::Lit { value: json!(1) }),
         }),
+        track_path: false,
     };
     refused(&pure_with_deadline, "pure loop");
 
     // A parallel body that is no step: its number is left out of the key, so nothing would
     // tell the bodies apart.
     let unnamed_bodies = GExpr::Parallel {
-        bodies: vec![("a".to_string(), effect()), ("b".to_string(), effect())],
+        bodies: vec![
+            runtara_lisp_forms::ParallelBody {
+                name: "a".to_string(),
+                body: effect(),
+                defer_error: false,
+            },
+            runtara_lisp_forms::ParallelBody {
+                name: "b".to_string(),
+                body: effect(),
+                defer_error: false,
+            },
+        ],
     };
     refused(&unnamed_bodies, "parallel body");
 }
@@ -1317,7 +1371,7 @@ fn corrupt_payload_inside_valid_v1_envelope_aborts_past_try() {
     let effects = declarations(&["store/get-order"], &[]);
     let c = compiled_with(guarded_source, &effects, durable_runtime_bytes());
 
-    // Valid v1 envelope + matching provenance, but corrupt payload on group value,
+    // Valid envelope + matching provenance, but corrupt payload on group value,
     // group error, and site value must all fail closed with Abort (bypassing `try`).
     let bad_records = [
         (
@@ -1421,9 +1475,9 @@ fn parallel_wave_probes_all_branches_before_starting_effects() {
             [mail :as mail]))
 (defn run [data]
   (let [a (future (let [a1 (store/get-order {:id 1})]
-                    (store/get-order {:id (:next a1)} {:id "a2"})))
+                    ^{:id "a2"} (store/get-order {:id (:next a1)})))
         b (future (let [b1 (mail/send {:to "first"})]
-                    (mail/send {:to (:id b1)} {:id "b2"})))]
+                    ^{:id "b2"} (mail/send {:to (:id b1)})))]
     [@a @b]))
 "#;
     let two_wave_c = compiled_with(two_wave_source, &par_effects, durable_runtime_bytes());
@@ -1661,4 +1715,281 @@ fn recorded_group_error_preserves_exact_lisp_types_across_replay() {
     let (ended3, host) = run_once(&c, host, json!({}));
     assert_eq!(ended3, Ended::Value(expected));
     assert_eq!(host.calls.len(), calls_before);
+}
+
+#[test]
+fn hand_built_recur_arity_mismatch_refuses() {
+    let effects = declarations(&[], &[]);
+    let bad = GExpr::Loop {
+        bindings: vec![runtara_lisp_forms::GBinding {
+            pattern: runtara_lisp_forms::GPattern::Ident {
+                name: "x".to_string(),
+            },
+            value: GExpr::Lit { value: json!(0) },
+        }],
+        body: Box::new(GExpr::Recur {
+            args: vec![
+                GExpr::Lit { value: json!(1) },
+                GExpr::Lit { value: json!(2) },
+            ],
+        }),
+        track_path: false,
+    };
+    let compiled = compile_kernel(&bad, "bad-recur", &effects, durable_runtime_bytes()).unwrap();
+    let (ended, _) = run_once(&compiled, Host::default(), json!({}));
+    match ended {
+        Ended::Error(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("expected 1 argument(s), got 2"),
+                "unexpected error: {msg}"
+            );
+        }
+        other => panic!("expected refusal error, got {other:?}"),
+    }
+}
+
+#[test]
+fn prefix_metadata_on_effects_and_futures_compiles_and_runs() {
+    use runtara_lisp::{
+        EffectDeclaration, EffectImports, EffectInput, EffectName, EffectSignature, ImportName,
+    };
+
+    let src = r#"
+(ns meta.prefix
+  (:require [runtara.core :as wf]
+            [http :as http]
+            [store :as store]))
+
+(defn run [data]
+  (let [t    ^{:id "tick"} (wf/now)
+        post ^{:id "post-req"} (http/post "https://example.invalid" {:a 1})
+        fut  ^{:id "fetch-order" :name "Fetch order" :timeout-ms 100}
+             (future (let [o (store/get-order {:id 1})]
+                       (:total o)))]
+    {:t t :post post :fut @fut}))
+"#;
+
+    let mut effects = declarations(&["store/get-order"], &[("store/get-order", "id")]);
+    effects
+        .declare(EffectDeclaration {
+            name: EffectName::parse("http/post").unwrap(),
+            imports: EffectImports {
+                handed: None,
+                call: ImportName::new("effects", "http/post"),
+                start: None,
+            },
+            signature: EffectSignature {
+                inputs: vec![
+                    EffectInput {
+                        name: "url".into(),
+                        data_type: None,
+                        required: true,
+                    },
+                    EffectInput {
+                        name: "body".into(),
+                        data_type: None,
+                        required: true,
+                    },
+                ],
+            },
+            positional: vec!["url".into(), "body".into()],
+            kind: None,
+            clock: false,
+            starts_run: None,
+        })
+        .unwrap();
+
+    let compiled = compiled_with(src, &effects, durable_runtime_bytes());
+    let mut host = Host::default();
+    host.script("runtara.core/now", Answer::Value(json!(1000)));
+    host.script("http/post", Answer::Value(json!({"ok": true})));
+    host.script("runtara.core/now", Answer::Value(json!(1010)));
+    host.script("store/get-order", Answer::Value(json!({"total": 42})));
+    host.script("runtara.core/now", Answer::Value(json!(1050)));
+
+    let (ended, host) = run_once(&compiled, host, json!({}));
+    assert_eq!(
+        ended,
+        Ended::Value(json!({"t": 1000, "post": {"ok": true}, "fut": 42}))
+    );
+
+    // The trailing map `{:a 1}` was passed as positional `body`, NOT stripped as options!
+    let post_call = host
+        .calls
+        .iter()
+        .find(|c| c.effect == "http/post")
+        .expect("http/post called");
+    assert_eq!(
+        post_call.arguments,
+        json!({"input": {"url": "https://example.invalid", "body": {"a": 1}}})
+    );
+
+    // Durable keys reflect the prefix `:id` on zero-arg effect, multi-arg effect, and future.
+    let keys: Vec<String> = host
+        .store
+        .keys()
+        .map(|k| String::from_utf8(k.clone()).unwrap())
+        .collect();
+    assert!(keys.iter().any(|k| k == "tick"), "keys={keys:?}");
+    assert!(keys.iter().any(|k| k == "post-req"), "keys={keys:?}");
+    assert!(keys.iter().any(|k| k == "fetch-order"), "keys={keys:?}");
+    assert!(
+        compiled
+            .description
+            .steps
+            .iter()
+            .any(|s| s.step_id == "fetch-order" && s.name.as_deref() == Some("Fetch order")),
+        "steps={:?}",
+        compiled.description.steps
+    );
+
+    // When the host clock advances past the future's `:timeout-ms 100`, the call fails on deref.
+    let mut late_host = Host {
+        clock: 1000,
+        call_takes: 150,
+        ..Host::default()
+    };
+    late_host.script("http/post", Answer::Value(json!({"ok": true})));
+    let (late_ended, _) = run_once(&compiled, late_host, json!({}));
+    match late_ended {
+        Ended::Error(err) => {
+            assert_eq!(err["code"], "DEADLINE_EXCEEDED", "{err}");
+        }
+        other => panic!("expected DEADLINE_EXCEEDED on future deadline, got {other:?}"),
+    }
+}
+
+#[test]
+fn milestone_5_forms_composition_cycle_guard_and_description_metadata() {
+    use runtara_lisp::{EffectDeclaration, EffectImports, EffectSignature, ImportName};
+
+    // 1. TestForms composes `:on-error` + `:max-retries` on the same call:
+    //    retries run first, and after all attempts fail, `:on-error` catches the last error.
+    let composed_src = r#"
+(ns m5.composed
+  (:require [runtara.core :as wf]
+            [store :as store]))
+(defn run [data]
+  ^{:max-retries 2 :retry-delay-ms 10 :on-error (fn [e] {:recovered (:code e)})}
+  (store/get-order {:id 1}))
+"#;
+    let effects = declarations(&["store/get-order"], &[]);
+    let forms = TestForms::new(&effects);
+    let compiled = compile_with(composed_src, &effects, &forms, durable_runtime_bytes()).unwrap();
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Error(json!({"code": "E1"})));
+    host.script("store/get-order", Answer::Error(json!({"code": "E2"})));
+    host.script("store/get-order", Answer::Error(json!({"code": "E3"})));
+    let (ended, host) = run_once(&compiled, host, json!({}));
+    assert_eq!(ended, Ended::Value(json!({"recovered": "E3"})));
+    let store_calls = host
+        .calls
+        .iter()
+        .filter(|c| c.effect == "store/get-order")
+        .count();
+    assert_eq!(store_calls, 3, "expected initial attempt + 2 retries");
+
+    // 2. Non-function `:on-error` returns `LowerError::Arguments`.
+    let bad_on_error = r#"
+(ns m5.bad (:require [store :as store]))
+(defn run [data]
+  ^{:on-error 42} (store/get-order {:id 1}))
+"#;
+    let err = compile_with(bad_on_error, &effects, &forms, runtime_bytes()).unwrap_err();
+    assert!(
+        matches!(err, CompileError::Lower(LowerError::Arguments { .. })),
+        "expected LowerError::Arguments, got {err}"
+    );
+
+    // 3. Mutually recursive child workflows return a clean cycle error instead of overflowing.
+    let parent_src = r#"
+(ns m5.parent (:require [child.a :as a]))
+(defn run [data] (a/run {}))
+"#;
+    let mut cyclic_forms = TestForms::new(&effects);
+    cyclic_forms.children.insert(
+        "child.a".to_string(),
+        "(ns child.a (:require [child.b :as b]))\n(defn run [data] (b/run {}))\n".to_string(),
+    );
+    cyclic_forms.children.insert(
+        "child.b".to_string(),
+        "(ns child.b (:require [child.a :as a]))\n(defn run [data] (a/run {}))\n".to_string(),
+    );
+    let cycle_err = compile_with(parent_src, &effects, &cyclic_forms, runtime_bytes()).unwrap_err();
+    assert!(
+        matches!(cycle_err, CompileError::Lower(LowerError::Unsupported { ref what, .. }) if what.contains("cyclic")),
+        "expected cyclic child error, got {cycle_err}"
+    );
+
+    // 4. `Description` marks deadline-synthesized clock sites as `synthetic: true` (with no
+    //    source span) while authored sites carry source spans and `synthetic: false`, AND
+    //    `note_import` preserves every effect sharing a single Wasm import.
+    let shared_src = r#"
+(ns m5.desc
+  (:require [runtara.core :as wf]
+            [svc :as svc]))
+(defn run [data]
+  (let [t (wf/now)
+        xs ^{:timeout-ms 500} (mapv (fn [x] [(svc/a {:x x}) (svc/b {:x x})]) [1])]
+    {:t t :xs xs}))
+"#;
+    let mut shared_effects = declarations(&[], &[]);
+    for member in ["a", "b"] {
+        shared_effects
+            .declare(EffectDeclaration {
+                name: EffectName::new("svc", member),
+                imports: EffectImports {
+                    handed: None,
+                    call: ImportName::new("effects", "shared-dispatch"),
+                    start: None,
+                },
+                signature: EffectSignature::default(),
+                positional: Vec::new(),
+                kind: None,
+                clock: false,
+                starts_run: None,
+            })
+            .unwrap();
+    }
+    let desc = compile(shared_src, &shared_effects, runtime_bytes())
+        .unwrap()
+        .description;
+    let desc_json = desc.to_json();
+    // Authored `wf/now` has span + synthetic=false; deadline clock has span=null + synthetic=true.
+    let clock_sites: Vec<(usize, bool, bool)> = desc
+        .sites
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.effect == "runtara.core/now")
+        .map(|(i, _)| (i, desc.synthetic_sites[i], desc.site_spans[i].is_some()))
+        .collect();
+    assert_eq!(clock_sites.len(), 2, "clock_sites={clock_sites:?}");
+    assert!(
+        clock_sites
+            .iter()
+            .any(|(_, syn, has_span)| !syn && *has_span),
+        "expected authored clock site with span: {clock_sites:?}"
+    );
+    assert!(
+        clock_sites
+            .iter()
+            .any(|(_, syn, has_span)| *syn && !has_span),
+        "expected synthetic deadline clock site without span: {clock_sites:?}"
+    );
+    let syn_idx = clock_sites.iter().find(|(_, syn, _)| *syn).unwrap().0;
+    assert_eq!(desc_json["sites"][syn_idx]["synthetic"], json!(true));
+    assert_eq!(desc_json["sites"][syn_idx]["span"], json!(null));
+    // Shared import lists BOTH `svc/a` and `svc/b` in `effects`.
+    let shared_import = desc
+        .imports
+        .iter()
+        .find(|i| i.module == "effects" && i.name == "shared-dispatch")
+        .expect("shared import present");
+    let effect_names: Vec<String> = shared_import
+        .effects
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(effect_names, vec!["svc/a", "svc/b"]);
 }

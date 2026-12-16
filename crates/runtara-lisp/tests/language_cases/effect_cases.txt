@@ -14,8 +14,9 @@
 # and `runtara.core` for the effects one embedder declares under that name: `delay`
 # (positional: durationMs), `log` (level, message), `now`, `rand`, `rand-int` (n),
 # `random-uuid`, `get-state`, `set-state`, `wait-for-signal` and `wait-for-instances`
-# (instanceIds). `now` is declared as the clock, which a deadline reads. A call's arguments are the effect's `input`; the options map, when the call
-# has one, is passed on as written, less `:id` and `:name`, which name the step.
+# (instanceIds). `now` is declared as the clock, which a deadline reads. A call's arguments
+# are the effect's `input`. Its options are the `^{...}` metadata written before it: they are
+# passed on as written, less `:id` and `:name`, which name the step.
 #   --- input                    `data`, as JSON. Without it, {}.
 #   --- require                  `effect input` on each line: an input the effect requires.
 #   --- script                   what each effect answers, in order, for each effect:
@@ -82,9 +83,9 @@ mail/send {"input": {"subject": "Order 7", "to": "ann@example.com"}}
 
 === the items of a vector are called in order
 (defn run [data]
-  [(:n (store/get-order {:id 1} {:id "first"}))
-   (:n (store/get-order {:id 2} {:id "second"}))
-   (:n (store/get-order {:id 3} {:id "third"}))])
+  [(:n ^{:id "first"} (store/get-order {:id 1}))
+   (:n ^{:id "second"} (store/get-order {:id 2}))
+   (:n ^{:id "third"} (store/get-order {:id 3}))])
 --- script
 store/get-order => {"n": "first"}
 store/get-order => {"n": "second"}
@@ -122,7 +123,7 @@ mail/send {"input": {"to": "vip@example.com"}}
 
 === a call's options are passed on as written
 (defn run [data]
-  (:ok (store/get-order {:id 1} {:connection (:conn data) :timeout-ms 250})))
+  (:ok ^{:connection (:conn data) :timeout-ms 250} (store/get-order {:id 1})))
 --- input
 {"conn": "c-9"}
 --- script
@@ -131,6 +132,20 @@ store/get-order => {"ok": true}
 store/get-order {"input": {"id": 1}, "options": {"connection": "c-9", "timeout-ms": 250}}
 --- result
 = true
+
+=== a call in a threading form keeps its metadata
+(defn run [data]
+  (-> {:id (:id data)}
+      ^{:id "fetch" :connection "c-1"} (store/get-order)
+      :total))
+--- input
+{"id": 4}
+--- script
+store/get-order => {"total": 30}
+--- calls
+store/get-order {"input": {"id": 4}, "options": {"connection": "c-1"}}
+--- result
+= 30
 
 === an effect's value is destructured
 (defn run [data]
@@ -383,7 +398,7 @@ store/get-order {"input": {"id": 1}}
 === what was called before a suspension is not called again
 (defn run [data]
   (let [order  (store/get-order {:id 1})
-        answer (wf/wait-for-signal {} {:id "approval"})
+        answer ^{:id "approval"} (wf/wait-for-signal)
         sent   (mail/send {:to (:email order) :subject (:decision answer)})]
     (:id sent)))
 --- script
@@ -427,7 +442,7 @@ store/get-order {"input": {"id": 3}}
 === try does not catch a suspension
 (defn run [data]
   (try
-    (fn [] (:decision (wf/wait-for-signal {:timeout-ms 5000} {:id "approval"})))
+    (fn [] (:decision ^{:id "approval"} (wf/wait-for-signal {:timeout-ms 5000})))
     (fn [e] "caught")))
 --- script
 runtara.core/wait-for-signal ~> {"signal": "approval"}
@@ -492,7 +507,7 @@ runtara.core/get-state {"input": {}}
 
 === positional arguments are the inputs the declaration names
 (defn run [data]
-  (let [_ (wf/log :warning (str "low stock: " (:sku data)) {:context {:sku (:sku data)}})]
+  (let [_ ^{:context {:sku (:sku data)}} (wf/log :warning (str "low stock: " (:sku data)))]
     "logged"))
 --- input
 {"sku": "A-1"}
@@ -503,7 +518,7 @@ runtara.core/log {"input": {"level": "warning", "message": "low stock: A-1"}, "o
 
 === waiting for other runs is one call
 (defn run [data]
-  (let [settled (wf/wait-for-instances (:ids data) {:mode :any :deadline-ms 60000})]
+  (let [settled ^{:mode :any :deadline-ms 60000} (wf/wait-for-instances (:ids data))]
     (:resolution settled)))
 --- input
 {"ids": ["r1", "r2"]}
@@ -725,7 +740,7 @@ mail/send {"input": {"to": "a"}}
 
 === a future that suspends does not stop the others
 (defn run [data]
-  (let [answer (future (wf/wait-for-signal {} {:id "approval"}))
+  (let [answer (future ^{:id "approval"} (wf/wait-for-signal))
         order  (future (store/get-order {:id 1}))]
     [(:decision @answer) (:total @order)]))
 --- script
@@ -740,7 +755,7 @@ runtara.core/wait-for-signal {"input": {}}
 
 === futures that both suspend wake together
 (defn run [data]
-  (let [a (future (wf/wait-for-signal {} {:id "a"}))
+  (let [a (future ^{:id "a"} (wf/wait-for-signal))
         b (future (wf/delay 10))]
     [(:decision @a) @b]))
 --- script
@@ -770,6 +785,74 @@ store/get-order {"input": {"id": 1}}
 mail/send {"input": {"to": "a"}}
 --- result
 = ["GONE", "m-1"]
+
+=== a future no one reads fails its let when the let ends
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))
+        sent  (mail/send {:to "a"})]
+    (:id sent)))
+--- script
+store/get-order !> {"code": "GONE"}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+!code GONE
+
+=== a future read only on a path the run does not take fails its let when the let ends
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))
+        sent  (mail/send {:to "a"})]
+    (if (:skip data) (:id sent) (:total @audit))))
+--- input
+{"skip": true}
+--- script
+store/get-order !> {"code": "GONE"}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+!code GONE
+
+=== a future's failure caught where it is read does not fail its let again
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))]
+    (try (fn [] (:total @audit)) (fn [e] (str "caught " (:code e))))))
+--- script
+store/get-order !> {"code": "GONE"}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= "caught GONE"
+
+=== a future no one reads that succeeds leaves its let as it was
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))]
+    (:id (mail/send {:to "a"}))))
+--- script
+store/get-order => {"total": 3}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+= "m-1"
+
+=== a future no one reads fails its let even when it suspended first
+(defn run [data]
+  (let [audit (future (store/get-order {:id 1}))]
+    (:id (mail/send {:to "a"}))))
+--- script
+store/get-order ~> {"after": 1}
+store/get-order !> {"code": "LATE"}
+mail/send => {"id": "m-1"}
+--- calls, in any order
+store/get-order {"input": {"id": 1}}
+mail/send {"input": {"to": "a"}}
+--- result
+!code LATE
 
 === parallel items each run to where they wait
 (defn run [data]
@@ -833,6 +916,19 @@ store/get-order {"input": {"id": 1}}
 --- result
 = 2
 
+=== a deadline of no time is refused, and no call is made under it
+(defn run [data]
+  ^{:timeout-ms (:ms data)} (loop [n 0]
+    (if (< n 2)
+      (recur (+ n (:step (store/get-order {:id n}))))
+      n)))
+--- input
+{"ms": 0}
+--- calls
+runtara.core/now {"input": {}}
+--- result
+! {"category": "unknown", "code": null, "message": "a deadline needs the clock's time as a whole number and its own length as a positive whole number of milliseconds (> 0)", "severity": "error"}
+
 === a call made after the deadline fails, and the loop with it
 (defn run [data]
   ^{:timeout-ms 100} (loop [n 0]
@@ -874,7 +970,7 @@ mail/send {"input": {"to": "ops"}}
 
 === a call that fails is made again
 (defn run [data]
-  (:total (store/get-order {:id 1} {:max-retries 2 :retry-delay-ms 50})))
+  (:total ^{:max-retries 2 :retry-delay-ms 50} (store/get-order {:id 1})))
 --- script
 store/get-order !> {"code": "BUSY"}
 store/get-order => {"total": 5}
@@ -887,7 +983,7 @@ store/get-order {"input": {"id": 1}}
 
 === a call that keeps failing fails with its last error
 (defn run [data]
-  (:total (store/get-order {:id 1} {:max-retries 2 :retry-delay-ms 50})))
+  (:total ^{:max-retries 2 :retry-delay-ms 50} (store/get-order {:id 1})))
 --- script
 store/get-order !> {"code": "BUSY"}
 store/get-order !> {"code": "BUSY"}
@@ -903,7 +999,7 @@ store/get-order {"input": {"id": 1}}
 
 === a call that answers is made once, with the options that are not the form's
 (defn run [data]
-  (:total (store/get-order {:id 1} {:max-retries 2 :timeout-ms 100})))
+  (:total ^{:max-retries 2 :timeout-ms 100} (store/get-order {:id 1})))
 --- script
 store/get-order => {"total": 5}
 --- calls
@@ -913,7 +1009,7 @@ store/get-order {"input": {"id": 1}, "options": {"timeout-ms": 100}}
 
 === an attempt that failed is not made again after a suspension
 (defn run [data]
-  (:total (store/get-order {:id 1} {:max-retries 3 :retry-delay-ms 50})))
+  (:total ^{:max-retries 3 :retry-delay-ms 50} (store/get-order {:id 1})))
 --- script
 store/get-order !> {"code": "BUSY"}
 runtara.core/delay ~> {"timer": 50}
@@ -932,7 +1028,7 @@ store/get-order {"input": {"id": 1}}
 
 === a call's own handler gives its value when the call fails
 (defn run [data]
-  (let [order (store/get-order {:id 1} {:on-error (fn [err] {:total 0 :why (:code err)})})]
+  (let [order ^{:on-error (fn [err] {:total 0 :why (:code err)})} (store/get-order {:id 1})]
     [(:total order) (:why order)]))
 --- script
 store/get-order !> {"code": "GONE"}
@@ -943,7 +1039,7 @@ store/get-order {"input": {"id": 1}}
 
 === a call's own handler is not run when the call answers
 (defn run [data]
-  (:total (store/get-order {:id 1} {:on-error (fn [err] (:id (mail/send {:to "ops"})))})))
+  (:total ^{:on-error (fn [err] (:id (mail/send {:to "ops"})))} (store/get-order {:id 1})))
 --- script
 store/get-order => {"total": 4}
 --- calls
@@ -954,7 +1050,7 @@ store/get-order {"input": {"id": 1}}
 === a call's own handler may call effects, and may fail
 (defn run [data]
   (try
-    (fn [] (store/get-order {:id 1} {:on-error (fn [err] (let [sent (mail/send {:to "ops"})] (fail {:code "TOLD" :mail (:id sent)})))}))
+    (fn [] ^{:on-error (fn [err] (let [sent (mail/send {:to "ops"})] (fail {:code "TOLD" :mail (:id sent)})))} (store/get-order {:id 1}))
     (fn [e] [(:code e) (:mail e)])))
 --- script
 store/get-order !> {"code": "GONE"}
@@ -1012,8 +1108,8 @@ store/get-order {"input": {"id": 1}}
 (defn- dup [x] [x x])
 (defn- ignore [_] 42)
 (defn run [data]
-  [(dup (:n (store/get-order {:id 1} {:id "first"})))
-   (ignore (store/get-order {:id 2} {:id "second"}))])
+  [(dup (:n ^{:id "first"} (store/get-order {:id 1})))
+   (ignore ^{:id "second"} (store/get-order {:id 2}))])
 --- script
 store/get-order => {"n": 7}
 store/get-order => {"n": 8}
@@ -1042,9 +1138,9 @@ store/get-order {"input": {"id": 1}}
 === merge-with evaluates its map arguments left to right
 (defn run [data]
   (merge-with +
-    (store/get-order {:id 1} {:id "first"})
-    (store/get-order {:id 2} {:id "second"})
-    (store/get-order {:id 3} {:id "third"})))
+    ^{:id "first"} (store/get-order {:id 1})
+    ^{:id "second"} (store/get-order {:id 2})
+    ^{:id "third"} (store/get-order {:id 3})))
 --- script
 store/get-order => {"a": 1}
 store/get-order => {"a": 2}
@@ -1059,8 +1155,8 @@ store/get-order {"input": {"id": 3}}
 === reduce-kv evaluates init before map
 (defn run [data]
   (reduce-kv (fn [acc k v] (+ acc v))
-    (:start (store/get-order {:id 1} {:id "init"}))
-    (store/get-order {:id 2} {:id "values"})))
+    (:start ^{:id "init"} (store/get-order {:id 1}))
+    ^{:id "values"} (store/get-order {:id 2})))
 --- script
 store/get-order => {"start": 10}
 store/get-order => {"a": 1, "b": 2}
@@ -1083,13 +1179,25 @@ store/get-order {"input": {"id": 2}}
 --- result
 = "FIRST"
 
-=== a future in an :or default does not fail when the key is present
+=== a future read only in an :or default not taken fails its let when the let ends
 (defn run [data]
   (let [bad (future (store/get-order {:id 1}))
         {:keys [x] :or {x @bad}} {:x 42}]
     x))
 --- script
 store/get-order !> {"code": "BOOM"}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+!code BOOM
+
+=== a future read only in an :or default not taken that succeeds leaves its let as it was
+(defn run [data]
+  (let [ok (future (store/get-order {:id 1}))
+        {:keys [x] :or {x @ok}} {:x 42}]
+    x))
+--- script
+store/get-order => {"total": 1}
 --- calls
 store/get-order {"input": {"id": 1}}
 --- result
@@ -1122,3 +1230,68 @@ store/get-order => {"total": 10}
 store/get-order {"input": {"id": 1}}
 --- result
 = [5, -1, 2]
+
+=== an effectful loop can return a map with :__runtara_recur without looping
+(defn run [data]
+  (loop [i 0]
+    (let [r (store/get-order {:id i})]
+      r)))
+--- script
+store/get-order => {"__runtara_recur": [99]}
+--- calls
+store/get-order {"input": {"id": 0}}
+--- result
+= {"__runtara_recur": [99]}
+
+=== a future can return a map with :__runtara_future_error without raising
+(defn run [data]
+  (let [f (future (store/get-order {:id 1}))]
+    @f))
+--- script
+store/get-order => {"__runtara_future_error": {"code": "FAKE"}}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= {"__runtara_future_error": {"code": "FAKE"}}
+
+=== a failed future read conditionally inside a map, call arg, or empty callback only raises when reached
+(defn run [data]
+  (let [bad (future (store/get-order {:id 1}))
+        ok (future (store/get-order {:id 2}))
+        m {:v (if false @bad (:total @ok))}
+        s (str (if false @bad "safe"))
+        cb (mapv (fn [x] (+ x @bad)) [])
+        caught (try (fn [] (str (if true @bad "nope"))) (fn [e] (:code e)))]
+    [(:v m) s cb caught]))
+--- script
+store/get-order !> {"code": "FAIL_FUT"}
+store/get-order => {"total": 7}
+--- calls
+store/get-order {"input": {"id": 1}}
+store/get-order {"input": {"id": 2}}
+--- result
+= [7, "safe", [], "FAIL_FUT"]
+
+=== a retried call returning a map with :__retry does not falsely retry
+(defn run [data]
+  ^{:max-retries 2 :retry-delay-ms 50} (store/get-order {:id 1}))
+--- script
+store/get-order => {"__retry": true}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= {"__retry": true}
+
+=== an effectful loop evaluates pass-0 initializer and :or default once
+(defn run [data]
+  (loop [{:keys [x] :or {x 10}} (store/get-order {:id 1})
+         y (+ x 1)]
+    (if (= y 11)
+      (recur {:x 20} 0)
+      [x y])))
+--- script
+store/get-order => {}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= [20, 0]

@@ -627,15 +627,6 @@ fn simple_schema_conditions_are_published_and_others_warn() {
 
 /// One written example of every sugar head the parser records (`parse::SUGAR_HEADS`).
 const SUGAR_EXAMPLES: &[(&str, &str)] = &[
-    ("and", "(and (:a data) (:b data))"),
-    ("or", "(or (:a data) (:b data) 1)"),
-    ("when", "(when (:a data) 1)"),
-    ("when-not", "(when-not (:a data) 1)"),
-    ("if-not", "(if-not (:a data) 1 2)"),
-    ("if-let", "(if-let [x (:a data)] x 0)"),
-    ("when-let", "(when-let [x (:a data)] (inc x))"),
-    ("first", "(first (:items data))"),
-    ("second", "(second (:items data))"),
     ("update", "(update {:n 1} :n inc)"),
     ("update-in", "(update-in {:a {:b 1}} [:a :b] + 2)"),
     ("->", "(-> data :items first :k)"),
@@ -644,7 +635,6 @@ const SUGAR_EXAMPLES: &[(&str, &str)] = &[
     ("some->>", "(some->> (:items data) (mapv :k))"),
     ("cond->", "(cond-> 1 (:a data) inc)"),
     ("cond->>", "(cond->> (:items data) (:a data) (mapv :k))"),
-    ("vec", "(vec (:items data))"),
     ("map", "(map :k (:items data))"),
     ("remove", "(remove :v (:items data))"),
     ("keep", "(keep :k (:items data))"),
@@ -667,9 +657,6 @@ const SUGAR_EXAMPLES: &[(&str, &str)] = &[
     ("zipmap", "(zipmap [:a :b] [1 2])"),
     ("frequencies", "(frequencies (map :k (:items data)))"),
     ("into", "(into {} [[:a 1]])"),
-    ("set", "(set (map :k (:items data)))"),
-    ("name", "(name (:k data))"),
-    ("keyword", "(keyword (:k data))"),
     ("merge-with", "(merge-with + {:a 1} {:a 2})"),
     (
         "reduce-kv",
@@ -714,23 +701,22 @@ fn and_or_expand_to_let_and_if_so_an_effect_runs_only_when_reached() {
        (http/http-request {:url "x"} {:id "call"})))"#,
     )
     .expect("parses");
-    // `(and a b)` with `a` pure is `(if a b a)`: the call is only in the then-branch.
-    let Expr::If {
-        cond,
-        then_branch,
-        else_branch,
-    } = &wf.body.node
-    else {
-        panic!("expected an `if`, got {:?}", wf.body.node);
+    // `(and a b)` stays `Expr::And` in the surface tree and expands in the kernel so the
+    // second operand only runs when the first is truthy.
+    let Expr::And(items) = &wf.body.node else {
+        panic!("expected `And`, got {:?}", wf.body.node);
     };
-    assert!(matches!(cond.node, Expr::KeywordLookup { .. }));
-    assert!(matches!(then_branch.node, Expr::Call(_)));
-    assert!(matches!(
-        else_branch.as_deref().map(|e| &e.node),
-        Some(Expr::KeywordLookup { .. })
-    ));
+    assert_eq!(items.len(), 2);
+    assert!(matches!(items[0].node, Expr::KeywordLookup { .. }));
+    assert!(matches!(items[1].node, Expr::Call(_)));
+    let expanded = crate::kernel::expand(&wf.body);
+    let crate::kernel::KExpr::Let { bindings, body } = &expanded.node else {
+        panic!("expected kernel `let`, got {:?}", expanded.node);
+    };
+    assert_eq!(bindings.len(), 1);
+    assert!(matches!(body.node, crate::kernel::KExpr::If { .. }));
 
-    // A call as the tested value is bound once, then tested.
+    // A call as the tested value is bound once in the kernel, then tested.
     let wf = parse_workflow(
         r#"(ns workflow.and-or
   (:require [runtara.core :as wf]
@@ -740,12 +726,17 @@ fn and_or_expand_to_let_and_if_so_an_effect_runs_only_when_reached() {
   (or (http/http-request {:url "x"} {:id "call"}) (:fallback data)))"#,
     )
     .expect("parses");
-    let Expr::Let { bindings, body } = &wf.body.node else {
-        panic!("expected a `let`, got {:?}", wf.body.node);
+    assert!(matches!(wf.body.node, Expr::Or(_)));
+    let expanded = crate::kernel::expand(&wf.body);
+    let crate::kernel::KExpr::Let { bindings, body } = &expanded.node else {
+        panic!("expected kernel `let`, got {:?}", expanded.node);
     };
     assert_eq!(bindings.len(), 1);
-    assert!(matches!(bindings[0].value.node, Expr::Call(_)));
-    assert!(matches!(body.node, Expr::If { .. }));
+    assert!(matches!(
+        bindings[0].value.node,
+        crate::kernel::KExpr::Effect(_)
+    ));
+    assert!(matches!(body.node, crate::kernel::KExpr::If { .. }));
 }
 
 #[test]
@@ -766,9 +757,80 @@ fn pmap_and_metadata_make_a_split_and_format_stably() {
         "^{:parallelism 4\n           :timeout-ms 2000}\n         (pmap (fn [u] (http/http-request {:url u})) (:urls data))",
     );
     parses("^{:id \"each\"} (mapv (fn [u] (http/http-request {:url u})) (:urls data))");
-    // Metadata anywhere else is refused.
-    let err = parse_workflow(&wrap("^{:parallelism 2} (mapv inc [1 2])")).unwrap_err();
-    assert_eq!(err.code, "L010", "{err}");
+    // Metadata on a pure `mapv` is refused, as on any other form that is no step.
+    for body in ["^{:parallelism 2} (mapv inc [1 2])", "^{:id \"x\"} (+ 1 2)"] {
+        let err = parse_workflow(&wrap(body)).unwrap_err();
+        assert_eq!(err.code, "L010", "{body}: {err}");
+    }
+}
+
+#[test]
+fn a_pure_loop_or_mapping_form_takes_no_metadata() {
+    let wrap = |body: &str| format!("(ns workflow.t)\n(defn run [data]\n  {body})");
+    for body in [
+        "^{:timeout-ms 5} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
+        "^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
+        "^{:timeout-ms 5} (mapv (fn [x] (inc x)) [1 2])",
+        "^{:id \"m\" :name \"M\" :parallelism 2} (mapv (fn [x] (inc x)) [1 2])",
+        "^{:parallelism 2} (pmap (fn [x] (inc x)) [1 2])",
+        "(vec ^{:timeout-ms 5} (map-indexed (fn [i x] [i x]) [1 2]))",
+        "(vec ^{:id \"m\"} (map-indexed (fn [i x] [i x]) [1 2]))",
+        "(->> [1 2] ^{:id \"m\"} (mapv (fn [x] (inc x))))",
+    ] {
+        let err = parse_workflow(&wrap(body)).unwrap_err();
+        assert_eq!(err.code, "L010", "{body}: {err}");
+        assert!(err.message.contains("calls no effect"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn a_future_that_is_one_step_takes_one_id() {
+    let wrap = |body: &str| {
+        format!("(ns workflow.f (:require [store :as s]))\n(defn run [data]\n  {body})")
+    };
+    for body in [
+        r#"(let [r ^{:id "y"} (future ^{:id "x"} (s/get {}))] @r)"#,
+        r#"(let [r ^{:id "y"} (future (try (fn [] ^{:id "x"} (s/get {})) (fn [e] nil)))] @r)"#,
+    ] {
+        let err = parse_workflow(&wrap(body)).unwrap_err();
+        assert_eq!(err.code, "L012", "{body}: {err}");
+        assert!(
+            err.message.contains("`y`") && err.message.contains("`x`"),
+            "{err}"
+        );
+    }
+    // One `:id`, on either, names the step.
+    for (body, id) in [
+        (r#"(let [r ^{:id "y"} (future (s/get {}))] @r)"#, "y"),
+        (r#"(let [r (future ^{:id "x"} (s/get {}))] @r)"#, "x"),
+    ] {
+        let wf = parse_workflow(&wrap(body)).unwrap();
+        let ids: Vec<String> = crate::node_ids::step_ids(&wf)
+            .into_values()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, [id], "{body}");
+    }
+}
+
+#[test]
+fn metadata_in_a_threading_form_stays_on_its_step() {
+    let wrap = |body: &str| {
+        format!("(ns workflow.th (:require [store :as s]))\n(defn run [data]\n  {body})")
+    };
+    for body in [
+        r#"(-> {:id 1} ^{:id "fetch" :conn "c"} (s/get) :total)"#,
+        r#"(->> {:id 1} ^{:id "fetch" :conn "c"} (s/get) :total)"#,
+        r#"(some-> {:id 1} ^{:id "fetch" :conn "c"} (s/get) :total)"#,
+        r#"(cond-> {:id 1} true ^{:id "fetch" :conn "c"} (s/get))"#,
+    ] {
+        let wf = parse_workflow(&wrap(body)).unwrap_or_else(|d| panic!("{body}: {d}"));
+        let ids: Vec<String> = crate::node_ids::step_ids(&wf)
+            .into_values()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, ["fetch"], "{body}");
+    }
 }
 
 #[test]
@@ -803,12 +865,13 @@ fn loop_and_recur_parse_format_project_and_refuse_a_misplaced_recur() {
     };
     assert_eq!(l.bindings.len(), 2);
     assert_eq!(l.id.as_deref(), Some("pages"));
-    // In the kernel it is the durable while, unbounded in iterations.
+    // In the kernel it is an effectful loop keeping its bindings and `recur` directly.
     let k = crate::kernel::expand(&bindings[0].value);
-    let crate::kernel::KExpr::Control(crate::kernel::Control::While(w)) = k.node else {
+    let crate::kernel::KExpr::Control(crate::kernel::Control::Loop(kl)) = k.node else {
         panic!()
     };
-    assert_eq!(w.max_iterations, Some(std::num::NonZeroU32::MAX));
+    assert_eq!(kl.bindings.len(), 2);
+    assert_eq!(kl.id.as_deref(), Some("pages"));
 
     let refused = |body: &str| parse_workflow(&wrap(body)).unwrap_err();
     // A loop with no effect in it is a pure expression, not a step: in the kernel it keeps
@@ -824,7 +887,12 @@ fn loop_and_recur_parse_format_project_and_refuse_a_misplaced_recur() {
         crate::kernel::expand(&bindings[0].value).node,
         crate::kernel::KExpr::Loop { .. }
     ));
+    // Metadata on a pure `loop` is refused; on a loop that is a step, an unknown option is.
     let err = refused("^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))");
+    assert_eq!(err.code, "L010", "{err}");
+    let err = refused(
+        "^{:bogus 1} (loop [i 0] (let [r (http/http-request {:url \"x\"})] (if (:done r) i (recur (inc i)))))",
+    );
     assert_eq!(err.code, "L021", "{err}");
     // `recur` only in tail position, with one value per binding.
     let err = refused("(loop [i 0] (let [r (http/http-request {:url \"x\"})] (inc (recur i))))");
@@ -919,64 +987,32 @@ fn futures_overlap_later_steps_and_fail_where_they_are_read() {
     let names: Vec<&str> = branches.iter().map(|b| b.name.node.as_str()).collect();
     assert_eq!(names, ["ok", "bad", MAIN_BRANCH]);
     assert_eq!(bindings[1].pattern.single_name(), Some("between"));
-    // Every future keeps its failure as its value.
-    for b in &branches[..2] {
-        assert!(matches!(b.value.node, KExpr::Control(Control::Try { .. })));
-    }
-    // The re-raise for `@bad` is inside the `try` that reads it, so its handler catches it.
-    fn tries_with_rethrow(e: &KExpr, inside_user_try: bool, found: &mut bool) {
-        let user_try =
-            matches!(e, KExpr::Control(Control::Try { error_var, .. }) if error_var.node == "err");
-        if matches!(
-            e,
-            KExpr::Pure {
-                op: crate::ast::PureOp::Fail,
-                ..
-            }
-        ) {
-            assert!(inside_user_try, "a re-raise outside the reading try");
-            *found = true;
-        }
-        for c in e.children() {
-            tries_with_rethrow(&c.node, inside_user_try || user_try, found);
-        }
-    }
-    let KExpr::Let { body, .. } = &k.node else {
-        panic!()
-    };
-    let mut found = false;
-    let KExpr::Let {
-        bindings: after, ..
-    } = &body.node
-    else {
-        panic!("{:?}", body.node)
-    };
-    tries_with_rethrow(&after[0].value.node, false, &mut found);
-    assert!(found, "no re-raise for @bad");
+    // Future branches are not wrapped in synthetic `try` sentinels; deferred errors are
+    // handled natively by `RValue::DeferredError` and `deref`.
+    assert!(!matches!(
+        branches[0].value.node,
+        KExpr::Control(Control::Try { .. })
+    ));
+    assert!(!matches!(
+        branches[1].value.node,
+        KExpr::Control(Control::Try { .. })
+    ));
 
-    // A future read inside a callback has no single place to fail: refused, unless the
-    // callback declares it.
-    let refused = |body: &str| parse_workflow(&src.replace("[@ok between caught]", body));
-    let err = refused("(mapv (fn [x] (+ x @ok)) [1 2])").unwrap_err();
-    assert_eq!(err.code, "L010", "{err}");
-    // A read under a condition inside a value computed at once: the other branch does not read
-    // the future, and Runtara cannot raise its error under the condition there.
-    let err = refused("(str (if (:a data) 0 @ok))").unwrap_err();
-    assert_eq!(err.code, "L010", "{err}");
-    // Under a condition where a step can stand, it is read where the branch reads it.
-    refused("(if (:a data) 0 @ok)").unwrap();
-    refused("(let [v (if (:a data) 0 @ok)] (str v))").unwrap();
-    refused("(mapv (fn [x] (let [f (future (wf/log :info \"x\"))] @f)) [1 2])").unwrap();
-
-    // `@future` inside reduce, reduce-kv, merge-with, and effect-call fn args is also refused.
+    // With native `DeferredError`, `@future` is allowed inside callbacks and under
+    // conditions inside call arguments and maps.
+    let with_body = |body: &str| parse_workflow(&src.replace("[@ok between caught]", body));
+    with_body("(mapv (fn [x] (+ x @ok)) [1 2])").unwrap();
+    with_body("(str (if (:a data) 0 @ok))").unwrap();
+    with_body("(if (:a data) 0 @ok)").unwrap();
+    with_body("(let [v (if (:a data) 0 @ok)] (str v))").unwrap();
+    with_body("(mapv (fn [x] (let [f (future (wf/log :info \"x\"))] @f)) [1 2])").unwrap();
     for body in [
         "(reduce (fn [acc x] (+ acc x @ok)) 0 [1 2])",
         "(reduce-kv (fn [acc k v] (+ acc v @ok)) 0 {:a 1})",
         "(merge-with (fn [a b] (+ a b @ok)) {:a 1} {:a 2})",
         "(wf/log :info (fn [] @ok))",
     ] {
-        let err = refused(body).unwrap_err();
-        assert_eq!(err.code, "L010", "{body}: {err}");
+        with_body(body).unwrap_or_else(|e| panic!("{body}: {e}"));
     }
 }
 

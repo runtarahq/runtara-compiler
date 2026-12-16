@@ -94,9 +94,6 @@ pub struct Group {
     pub parent: Option<u32>,
     /// Where the step ID came from.
     pub id_from: IdFrom,
-    /// The step this one continues, where it is a copy of another made to carry on its work.
-    /// The compiler makes no such copy: it is `None` in every table the compiler writes.
-    pub continuation_of: Option<String>,
     /// Whether any downstream expression reads this step's value (conservative: `true` if
     /// bound to any referenced local, destructured, or in a used tail/argument position).
     pub result_used: bool,
@@ -148,7 +145,6 @@ impl Tables {
                     "path": entries_json(&g.path),
                     "parent": g.parent,
                     "idFrom": g.id_from.as_str(),
-                    "continuationOf": g.continuation_of,
                     "resultUsed": g.result_used,
                     "caught": g.caught,
                 })
@@ -231,10 +227,6 @@ impl Tables {
                         _ => IdFrom::Derived,
                     },
                 },
-                continuation_of: group
-                    .get("continuationOf")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
                 // Fail-closed defaults for older tables: assume used and caught.
                 result_used: group
                     .get("resultUsed")
@@ -454,7 +446,6 @@ mod tests {
                 path: vec![Entry::Pass(3), Entry::Branch],
                 parent: Some(3),
                 id_from: IdFrom::Name,
-                continuation_of: Some("order-1".to_string()),
                 result_used: true,
                 caught: false,
             }],
@@ -508,7 +499,6 @@ mod tests {
             path,
             parent,
             id_from: IdFrom::Name,
-            continuation_of: None,
             result_used: true,
             caught: false,
         };

@@ -279,10 +279,8 @@ fn every_effect_case_gives_its_result_with_no_plug_and_with_the_durable_plug() {
             };
             let declared = declarations_that_start(&effects, &required, start);
             // The forms an embedder would supply: here, the test host's.
-            let forms = TestForms {
-                effects: &declared,
-                children: case.children.clone(),
-            };
+            let mut forms = TestForms::new(&declared);
+            forms.children = case.children.clone();
             // A program that begins its own file has its own requires.
             let source = match case.program.trim_start().starts_with("(ns") {
                 true => case.program.clone(),

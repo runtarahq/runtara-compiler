@@ -8,7 +8,7 @@
   ;; Even wrapped in `(try ...)`, a legacy v0 / corrupt record aborts with status 3
   ;; (`RECORD_FORMAT_INCOMPATIBLE`) instead of being caught or silently re-run.
   (let [charge (try
-                 (fn [] (billing/charge {:amount (:amount data)} {:id "charge-deposit"}))
+                 (fn [] ^{:id "charge-deposit"} (billing/charge {:amount (:amount data)}))
                  (fn [e] {:chargeId "swallowed-error"}))
-        _      (wf/delay 86400000 {:id "wait-settle"})]
+        _      ^{:id "wait-settle"} (wf/delay 86400000)]
     {:charge (:chargeId charge)}))

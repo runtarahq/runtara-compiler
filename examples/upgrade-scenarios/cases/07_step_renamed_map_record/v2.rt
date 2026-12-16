@@ -7,7 +7,7 @@
 (defn run [data]
   ;; Renamed `:id "send-welcome"` -> `:id "welcome-email"` (same `mail/send` effect):
   ;; shadow detects orphaned `send-welcome` with matching provenance and offers `map`.
-  (let [welcome (mail/send {:to (:email data) :subject "Welcome"} {:id "welcome-email"})
-        _       (wf/delay 86400000 {:id "wait-followup"})
-        follow  (mail/send {:to (:email data) :subject (str "Re: " (:messageId welcome))} {:id "send-followup"})]
+  (let [welcome ^{:id "welcome-email"} (mail/send {:to (:email data) :subject "Welcome"})
+        _       ^{:id "wait-followup"} (wf/delay 86400000)
+        follow  ^{:id "send-followup"} (mail/send {:to (:email data) :subject (str "Re: " (:messageId welcome))})]
     {:welcome (:messageId welcome) :followup (:messageId follow)}))

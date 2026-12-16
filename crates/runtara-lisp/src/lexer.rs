@@ -447,6 +447,14 @@ impl<'a> Lexer<'a> {
             )
             .with_hint("use a plain single-colon keyword like `:status`"));
         }
+        if name.contains(':') {
+            return Err(Diagnostic::error(
+                "L003",
+                format!("malformed keyword `:{name}` cannot contain `:`"),
+                Span::new(start, self.pos, line, col),
+            )
+            .with_hint("use a plain single-colon keyword like `:status`"));
+        }
         Ok(name.to_string())
     }
 

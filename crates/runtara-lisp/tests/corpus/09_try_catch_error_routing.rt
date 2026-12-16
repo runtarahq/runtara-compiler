@@ -9,15 +9,14 @@
 (defn run [data]
   (try
     (fn []
-      (let [resp (http/http-request
-                   {:url (:url data)}
-                   {:max-retries 3 :retry-delay-ms 500})]
+      (let [resp ^{:max-retries 3 :retry-delay-ms 500}
+                 (http/http-request {:url (:url data)})]
         {:ok true :body (:body resp)}))
     (fn [err]
       (cond
         (= (:category err) "transient")
         (do
-          (wf/log :warning (str "Transient error: " (:message err)) {:id "warn-transient"})
+          ^{:id "warn-transient"} (wf/log :warning (str "Transient error: " (:message err)))
           {:ok false :retryable true :code (:code err)})
         :else
         (fail {:category "permanent"

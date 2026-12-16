@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use runtara_lisp::EffectName;
 use runtara_lisp::pure_expr::{CollOp, PureExprIr, PureExprOp, PureLetPattern};
+use runtara_lisp::span::Span;
 use serde_json::Value;
 
 pub use runtara_lisp::node_ids::IdFrom;
@@ -24,6 +25,8 @@ pub struct EffectCall {
     /// What the call asks of the host beside its inputs, such as a time limit: an expression
     /// that gives a map.
     pub options: Option<Box<GExpr>>,
+    /// Source span of the call, when lowered from source. Kept off-Wasm for `Description`.
+    pub span: Option<Span>,
 }
 
 /// The step a group is, when it has a name. Its effects belong to that step, and a plug may
@@ -41,6 +44,8 @@ pub struct Step {
     /// Where the id came from: a name (the step's `:id`, or the name it is bound to), or what
     /// the step does. A name to show is `name`.
     pub id_from: IdFrom,
+    /// Source span of the step, when lowered from source. Kept off-Wasm for `Description`.
+    pub span: Option<Span>,
 }
 
 /// What a group does when its body fails: `body` runs with the error bound to `error`, and
@@ -61,18 +66,31 @@ pub enum GPattern {
     Keys {
         keys: Vec<String>,
         defaults: BTreeMap<String, GExpr>,
+        as_name: Option<String>,
     },
     Vector {
         items: Vec<GPattern>,
         rest: Option<Box<GPattern>>,
+        as_name: Option<String>,
     },
 }
 
-/// One binding of a `let`.
+/// One binding of a `let` or `loop`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GBinding {
     pub pattern: GPattern,
     pub value: GExpr,
+}
+
+/// One body of a [`GExpr::Parallel`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParallelBody {
+    pub name: String,
+    pub body: GExpr,
+    /// When `true` (a `future` branch), failures are captured as an `RValue::DeferredError`
+    /// and surfaced when dereferenced (`@name`). When `false` (e.g. main-line bindings
+    /// overlapped with futures), a failure fails the `Parallel` form immediately.
+    pub defer_error: bool,
 }
 
 /// An expression of the general kernel. The pure forms are [`PureExprIr`]'s, with the same
@@ -105,11 +123,6 @@ pub enum GExpr {
     Entries {
         entries: Vec<(GExpr, GExpr)>,
     },
-    GetKey {
-        key: String,
-        target: Box<GExpr>,
-        default: Option<Box<GExpr>>,
-    },
     Call {
         op: PureExprOp,
         args: Vec<GExpr>,
@@ -126,14 +139,19 @@ pub enum GExpr {
         bindings: Vec<GBinding>,
         body: Box<GExpr>,
     },
-    /// A loop with no effect in it. The bindings are bound as a `let`'s; the body's value
-    /// is the loop's, unless a tail of it is a [`GExpr::Recur`]. It is not a step and has no
-    /// place in the path: [`GExpr::Loop`] is the loop that is.
-    Iterate {
+    /// A `loop`: bindings are bound as a `let`'s on pass 0; the body's value is the loop's
+    /// unless a tail of it is a [`GExpr::Recur`], which re-binds the patterns and runs the
+    /// body again.
+    ///
+    /// When `track_path` is `true`, each pass is an entry in the path of the effects inside
+    /// it (so the loop must sit inside a step `Group`). When `false`, the loop is pure and
+    /// has no place in the path.
+    Loop {
         bindings: Vec<GBinding>,
         body: Box<GExpr>,
+        track_path: bool,
     },
-    /// In tail position of a [`GExpr::Iterate`]: its bindings are bound again, one to each
+    /// In tail position of a [`GExpr::Loop`]: its bindings are bound again, one to each
     /// argument, and the body runs again.
     Recur {
         args: Vec<GExpr>,
@@ -150,19 +168,6 @@ pub enum GExpr {
     /// Inside another deadline, the sooner expiry holds.
     Deadline {
         millis: Box<GExpr>,
-        body: Box<GExpr>,
-    },
-    /// Repetition. `prev` is bound to the last iteration's value (`nil` before the first)
-    /// and `index` to the iteration's number, from 0. While `condition` holds, and fewer than
-    /// `limit` iterations have run, the body runs again. The loop's value is the last
-    /// iteration's, or `nil` when none ran.
-    ///
-    /// Each iteration is an entry in the path of the effects inside it.
-    Loop {
-        prev: String,
-        index: Option<String>,
-        condition: Box<GExpr>,
-        limit: Option<u32>,
         body: Box<GExpr>,
     },
     /// One run of the body for each item of a collection, in order, with `item` bound and
@@ -184,14 +189,15 @@ pub enum GExpr {
     ///
     /// Each body is an entry in the path. A body that suspends does not stop the others:
     /// every body runs until it ends or suspends, and then the form suspends with what would
-    /// wake each of those waiting. A body that fails fails the form at once.
+    /// wake each of those waiting. A body with `defer_error == true` captures its failure as
+    /// a deferred error; one with `defer_error == false` fails the form at once.
     ///
     /// Where the embedder's effects can be started, the calls of the bodies overlap: the
     /// bodies first run ahead of their turn, each as far as a call whose outcome is not
     /// known, which is started; the form waits for those, and goes round again until nothing
     /// more starts. Then the bodies run in order, each call answered by what was started.
     Parallel {
-        bodies: Vec<(String, GExpr)>,
+        bodies: Vec<ParallelBody>,
     },
     /// The one container: a body, with an optional name and an optional handler.
     ///
@@ -252,7 +258,7 @@ impl GExpr {
             match p {
                 GPattern::Wildcard | GPattern::Ident { .. } => {}
                 GPattern::Keys { defaults, .. } => defaults.values().for_each(each),
-                GPattern::Vector { items, rest } => {
+                GPattern::Vector { items, rest, .. } => {
                     for item in items {
                         pattern(item, each);
                     }
@@ -275,12 +281,6 @@ impl GExpr {
                     each(value);
                 }
             }
-            Self::GetKey {
-                target, default, ..
-            } => {
-                each(target);
-                default.iter().for_each(|d| each(d));
-            }
             Self::Call { args, .. } => args.iter().for_each(each),
             Self::Coll {
                 body,
@@ -292,7 +292,7 @@ impl GExpr {
                 init.iter().for_each(|i| each(i));
                 each(body);
             }
-            Self::Let { bindings, body } | Self::Iterate { bindings, body } => {
+            Self::Let { bindings, body } | Self::Loop { bindings, body, .. } => {
                 for binding in bindings {
                     each(&binding.value);
                     pattern(&binding.pattern, &mut each);
@@ -317,19 +317,13 @@ impl GExpr {
                 each(millis);
                 each(body);
             }
-            Self::Loop {
-                condition, body, ..
-            } => {
-                each(condition);
-                each(body);
-            }
             Self::Each {
                 collection, body, ..
             } => {
                 each(collection);
                 each(body);
             }
-            Self::Parallel { bodies } => bodies.iter().for_each(|(_, body)| each(body)),
+            Self::Parallel { bodies } => bodies.iter().for_each(|b| each(&b.body)),
             Self::Group { body, handler, .. } => {
                 each(body);
                 handler.iter().for_each(|h| each(&h.body));
@@ -349,7 +343,7 @@ impl GExpr {
                 GPattern::Keys { defaults, .. } => {
                     defaults.values_mut().for_each(|d| d.walk_mut(f));
                 }
-                GPattern::Vector { items, rest } => {
+                GPattern::Vector { items, rest, .. } => {
                     for item in items {
                         pattern(item, f);
                     }
@@ -374,12 +368,6 @@ impl GExpr {
                     value.walk_mut(f);
                 }
             }
-            Self::GetKey {
-                target, default, ..
-            } => {
-                target.walk_mut(f);
-                default.iter_mut().for_each(|d| d.walk_mut(f));
-            }
             Self::Call { args, .. } => args.iter_mut().for_each(|a| a.walk_mut(f)),
             Self::Coll {
                 body,
@@ -391,7 +379,7 @@ impl GExpr {
                 init.iter_mut().for_each(|i| i.walk_mut(f));
                 body.walk_mut(f);
             }
-            Self::Let { bindings, body } | Self::Iterate { bindings, body } => {
+            Self::Let { bindings, body } | Self::Loop { bindings, body, .. } => {
                 for binding in bindings {
                     binding.value.walk_mut(f);
                     pattern(&mut binding.pattern, f);
@@ -416,19 +404,13 @@ impl GExpr {
                 millis.walk_mut(f);
                 body.walk_mut(f);
             }
-            Self::Loop {
-                condition, body, ..
-            } => {
-                condition.walk_mut(f);
-                body.walk_mut(f);
-            }
             Self::Each {
                 collection, body, ..
             } => {
                 collection.walk_mut(f);
                 body.walk_mut(f);
             }
-            Self::Parallel { bodies } => bodies.iter_mut().for_each(|(_, b)| b.walk_mut(f)),
+            Self::Parallel { bodies } => bodies.iter_mut().for_each(|b| b.body.walk_mut(f)),
             Self::Group { body, handler, .. } => {
                 body.walk_mut(f);
                 handler.iter_mut().for_each(|h| h.body.walk_mut(f));
@@ -463,7 +445,7 @@ impl GExpr {
                 GPattern::Keys { defaults, .. } => {
                     defaults.values_mut().for_each(|d| d.replace_refs(with));
                 }
-                GPattern::Vector { items, rest } => {
+                GPattern::Vector { items, rest, .. } => {
                     for item in items {
                         pattern(item, with);
                     }
@@ -489,12 +471,6 @@ impl GExpr {
                     value.replace_refs(with);
                 }
             }
-            Self::GetKey {
-                target, default, ..
-            } => {
-                target.replace_refs(with);
-                default.iter_mut().for_each(|d| d.replace_refs(with));
-            }
             Self::Call { args, .. } => args.iter_mut().for_each(|a| a.replace_refs(with)),
             Self::Coll {
                 body,
@@ -506,7 +482,7 @@ impl GExpr {
                 init.iter_mut().for_each(|i| i.replace_refs(with));
                 body.replace_refs(with);
             }
-            Self::Let { bindings, body } | Self::Iterate { bindings, body } => {
+            Self::Let { bindings, body } | Self::Loop { bindings, body, .. } => {
                 for binding in bindings {
                     binding.value.replace_refs(with);
                     pattern(&mut binding.pattern, with);
@@ -531,19 +507,13 @@ impl GExpr {
                 millis.replace_refs(with);
                 body.replace_refs(with);
             }
-            Self::Loop {
-                condition, body, ..
-            } => {
-                condition.replace_refs(with);
-                body.replace_refs(with);
-            }
             Self::Each {
                 collection, body, ..
             } => {
                 collection.replace_refs(with);
                 body.replace_refs(with);
             }
-            Self::Parallel { bodies } => bodies.iter_mut().for_each(|(_, b)| b.replace_refs(with)),
+            Self::Parallel { bodies } => bodies.iter_mut().for_each(|b| b.body.replace_refs(with)),
             Self::Group { body, handler, .. } => {
                 body.replace_refs(with);
                 handler.iter_mut().for_each(|h| h.body.replace_refs(with));
@@ -557,16 +527,26 @@ impl From<&PureLetPattern> for GPattern {
         match pattern {
             PureLetPattern::Wildcard => Self::Wildcard,
             PureLetPattern::Ident { name } => Self::Ident { name: name.clone() },
-            PureLetPattern::Keys { keys, defaults } => Self::Keys {
+            PureLetPattern::Keys {
+                keys,
+                defaults,
+                as_name,
+            } => Self::Keys {
                 keys: keys.clone(),
                 defaults: defaults
                     .iter()
                     .map(|(key, default)| (key.clone(), default.into()))
                     .collect(),
+                as_name: as_name.clone(),
             },
-            PureLetPattern::Vector { items, rest } => Self::Vector {
+            PureLetPattern::Vector {
+                items,
+                rest,
+                as_name,
+            } => Self::Vector {
                 items: items.iter().map(Into::into).collect(),
                 rest: rest.as_deref().map(|rest| Box::new(rest.into())),
+                as_name: as_name.clone(),
             },
         }
     }
@@ -588,26 +568,11 @@ impl From<&PureExprIr> for GExpr {
             PureExprIr::Local { name } => Self::Local { name: name.clone() },
             PureExprIr::Vector { items } => Self::Vector { items: all(items) },
             PureExprIr::Set { items } => Self::Set { items: all(items) },
-            PureExprIr::Map { entries } => Self::Entries {
-                entries: entries
-                    .iter()
-                    .map(|(key, value)| (Self::string(key), value.into()))
-                    .collect(),
-            },
             PureExprIr::Entries { entries } => Self::Entries {
                 entries: entries
                     .iter()
                     .map(|(key, value)| (key.into(), value.into()))
                     .collect(),
-            },
-            PureExprIr::GetKey {
-                key,
-                target,
-                default,
-            } => Self::GetKey {
-                key: key.clone(),
-                target: boxed(target),
-                default: default.as_deref().map(boxed),
             },
             PureExprIr::Call { op, args } => Self::Call {
                 op: *op,
@@ -645,7 +610,7 @@ impl From<&PureExprIr> for GExpr {
                 then_branch: boxed(then_branch),
                 else_branch: else_branch.as_deref().map(boxed),
             },
-            PureExprIr::Loop { bindings, body } => Self::Iterate {
+            PureExprIr::Loop { bindings, body } => Self::Loop {
                 bindings: bindings
                     .iter()
                     .map(|binding| GBinding {
@@ -654,6 +619,7 @@ impl From<&PureExprIr> for GExpr {
                     })
                     .collect(),
                 body: boxed(body),
+                track_path: false,
             },
             PureExprIr::Recur { args } => Self::Recur { args: all(args) },
             PureExprIr::Try {

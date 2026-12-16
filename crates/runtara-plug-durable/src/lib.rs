@@ -10,7 +10,9 @@
 //! - An error is recorded as a value is, so a call that failed is not made again.
 //! - A group's outcome is recorded when its body ends, and its body is skipped after.
 //! - "Not yet" records nothing and suspends the program.
-//! - Every record is wrapped in a versioned v1 envelope carrying its provenance (`meta`),
+//! - Every record's payload is the runtime's exact encoding of the value or the error, an
+//!   effect's as a group's.
+//! - Every record is wrapped in a versioned v2 envelope carrying its provenance (`meta`),
 //!   and `Durable` fails closed (`Abort`) on corrupt, unversioned, unknown-version, or
 //!   provenance-mismatched records.
 //!
@@ -31,11 +33,12 @@ use runtara_lisp_rt::hook::{
 };
 use runtara_lisp_rt::tables;
 
-/// Current binary envelope version for durable records.
+/// Current binary envelope version for durable records. Version 2 holds every payload in the
+/// runtime's exact encoding; version 1 held an effect's as its import's JSON, and is refused.
 ///
 /// Layout:
-/// `[version: u8 = 0x01] [kind: u8 = b'v'|b'e'|b's'] [meta_len: u16 LE] [meta: UTF-8] [payload]`
-pub const RECORD_VERSION: u8 = 1;
+/// `[version: u8 = 0x02] [kind: u8 = b'v'|b'e'|b's'] [meta_len: u16 LE] [meta: UTF-8] [payload]`
+pub const RECORD_VERSION: u8 = 2;
 
 const KIND_VALUE: u8 = b'v';
 const KIND_ERROR: u8 = b'e';
@@ -49,7 +52,7 @@ pub enum RecordKind {
     Skipped,
 }
 
-/// Decoded view over a v1 durable record envelope.
+/// Decoded view over a durable record envelope of the current `RECORD_VERSION`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordView<'a> {
     pub version: u8,
@@ -58,7 +61,7 @@ pub struct RecordView<'a> {
     pub payload: &'a [u8],
 }
 
-/// Why a stored record could not be decoded as a valid v1 durable record.
+/// Why a stored record could not be decoded as a valid durable record of the current `RECORD_VERSION`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordError {
     Empty,
@@ -115,22 +118,22 @@ fn encode_record(kind: u8, meta: &str, payload: &[u8]) -> Vec<u8> {
     record
 }
 
-/// Encode a v1 value record carrying `meta` provenance.
+/// Encode a value record carrying `meta` provenance.
 pub fn encode_value(meta: &str, payload: &[u8]) -> Vec<u8> {
     encode_record(KIND_VALUE, meta, payload)
 }
 
-/// Encode a v1 error record carrying `meta` provenance.
+/// Encode an error record carrying `meta` provenance.
 pub fn encode_error(meta: &str, payload: &[u8]) -> Vec<u8> {
     encode_record(KIND_ERROR, meta, payload)
 }
 
-/// Encode a v1 skipped sentinel record carrying `meta` provenance.
+/// Encode a skipped sentinel record carrying `meta` provenance.
 pub fn encode_skipped(meta: &str) -> Vec<u8> {
     encode_record(KIND_SKIPPED, meta, &[])
 }
 
-/// Decode a v1 durable record envelope. Fails closed on empty, legacy/unversioned,
+/// Decode a durable record envelope of the current version. Fails closed on empty, legacy/unversioned,
 /// unknown-version, truncated, or invalid records.
 pub fn decode_record(bytes: &[u8]) -> Result<RecordView<'_>, RecordError> {
     let Some((&version, rest)) = bytes.split_first() else {
@@ -421,7 +424,6 @@ mod tests {
             path,
             parent,
             id_from: tables::IdFrom::Name,
-            continuation_of: None,
             result_used: true,
             caught: false,
         };
@@ -569,8 +571,16 @@ mod tests {
     #[test]
     fn incompatible_or_mismatched_records_abort_fail_closed() {
         let mut plug = plug();
-        // Empty, legacy v0, and corrupt records all fail closed.
-        for bad in [&b""[..], &b"v1"[..], &b"?x"[..], &[2, b'v', 0, 0][..]] {
+        // Empty, legacy v0, corrupt, version 1 (an effect's payload as its import's JSON)
+        // and unknown-version records all fail closed.
+        let v1 = [&[1, b'v', 15, 0][..], b"store/get-order", b"{\"total\":1}"].concat();
+        for bad in [
+            &b""[..],
+            &b"v1"[..],
+            &b"?x"[..],
+            &v1[..],
+            &[3, b'v', 0, 0][..],
+        ] {
             plug.store().put(b"each-order~0.charge_e0", bad);
             let Before::Abort(payload) = plug.before_effect(SITE, None, b"{}") else {
                 panic!("expected abort for {bad:?}");

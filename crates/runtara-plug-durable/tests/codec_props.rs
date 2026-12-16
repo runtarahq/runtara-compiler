@@ -1,6 +1,6 @@
 // Copyright (C) 2026 SyncMyOrders Sp. z o.o.
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Property tests for the v1 durable record envelope codec and fail-closed `Durable` hooks.
+//! Property tests for the durable record envelope codec and fail-closed `Durable` hooks.
 
 use std::collections::BTreeMap;
 
@@ -42,7 +42,6 @@ fn setup_tables(effect: &str, kind: &str) {
             path: Vec::new(),
             parent: None,
             id_from: tables::IdFrom::Name,
-            continuation_of: None,
             result_used: true,
             caught: false,
         }],
@@ -100,7 +99,7 @@ proptest! {
         meta in arb_meta(),
         payload in prop::collection::vec(any::<u8>(), 0..64),
         raw in prop::collection::vec(any::<u8>(), 0..128),
-        bad_version in any::<u8>().prop_filter("not v1", |v| *v != RECORD_VERSION),
+        bad_version in any::<u8>().prop_filter("not the current version", |v| *v != RECORD_VERSION),
         bad_kind in any::<u8>().prop_filter("not v/e/s", |k| !matches!(*k, b'v' | b'e' | b's')),
         extra in prop::collection::vec(any::<u8>(), 1..16),
     ) {

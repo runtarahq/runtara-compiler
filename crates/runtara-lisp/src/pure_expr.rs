@@ -110,12 +110,6 @@ pub enum PureExprOp {
     TimeBetween,
     TimeRound,
     TimeField,
-    // Derivations of a journaled random value (internal: `wf/rand`,
-    // `wf/rand-int`, `wf/random-uuid` lower to a Journal step recording 128
-    // random bits as a 32-hex-digit string, then one of these).
-    JournalRandDouble,
-    JournalRandInt,
-    JournalRandomUuid,
     // Core functions, on language values
     First,
     Second,
@@ -124,6 +118,7 @@ pub enum PureExprOp {
     PrStr,
     NoMatchingClause,
     Deref,
+    RaiseUnread,
     SetPred,
     CollPred,
     IntegerPred,
@@ -151,6 +146,8 @@ pub enum PureLetPattern {
         keys: Vec<String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         defaults: BTreeMap<String, PureExprIr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_name: Option<String>,
     },
     Vector {
         #[cfg_attr(feature = "utoipa", schema(no_recursion))]
@@ -158,6 +155,8 @@ pub enum PureLetPattern {
         #[cfg_attr(feature = "utoipa", schema(no_recursion))]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rest: Option<Box<PureLetPattern>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_name: Option<String>,
     },
 }
 
@@ -170,7 +169,7 @@ impl PureLetPattern {
                     def.collect_refs_into(out);
                 }
             }
-            Self::Vector { items, rest } => {
+            Self::Vector { items, rest, .. } => {
                 for item in items {
                     item.collect_refs_into(out);
                 }
@@ -273,15 +272,13 @@ impl PureExprOp {
             Self::TimeBetween => Op::TimeBetween,
             Self::TimeRound => Op::TimeRound,
             Self::TimeField => Op::TimeField,
-            Self::JournalRandDouble => Op::JournalRandDouble,
-            Self::JournalRandInt => Op::JournalRandInt,
-            Self::JournalRandomUuid => Op::JournalRandomUuid,
             Self::First => Op::First,
             Self::Second => Op::Second,
             Self::NumEq => Op::NumEq,
             Self::PrStr => Op::PrStr,
             Self::NoMatchingClause => Op::NoMatchingClause,
             Self::Deref => Op::Deref,
+            Self::RaiseUnread => Op::RaiseUnread,
             Self::SetPred => Op::SetPred,
             Self::CollPred => Op::CollPred,
             Self::IntegerPred => Op::IntegerPred,
@@ -378,20 +375,9 @@ pub enum PureExprIr {
     Vector { items: Vec<PureExprIr> },
     /// Set literal constructor (evaluated as array; used with `contains?`).
     Set { items: Vec<PureExprIr> },
-    /// Map with string keys (`name` → value), as the compiler builds them.
-    Map {
-        entries: BTreeMap<String, PureExprIr>,
-    },
     /// Map literal: keys of any kind, in source order.
     Entries {
         entries: Vec<(PureExprIr, PureExprIr)>,
-    },
-    /// Keyword lookup `(:key target default?)`.
-    GetKey {
-        key: String,
-        target: Box<PureExprIr>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        default: Option<Box<PureExprIr>>,
     },
     /// Pure operator invocation.
     Call {
@@ -460,23 +446,10 @@ impl PureExprIr {
                     item.collect_refs_into(out);
                 }
             }
-            Self::Map { entries } => {
-                for val in entries.values() {
-                    val.collect_refs_into(out);
-                }
-            }
             Self::Entries { entries } => {
                 for (k, val) in entries {
                     k.collect_refs_into(out);
                     val.collect_refs_into(out);
-                }
-            }
-            Self::GetKey {
-                target, default, ..
-            } => {
-                target.collect_refs_into(out);
-                if let Some(def) = default {
-                    def.collect_refs_into(out);
                 }
             }
             Self::Call { args, .. } | Self::Recur { args } => {

@@ -50,6 +50,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use runtara_lisp::pure_expr::{CollOp, PureExprOp};
+use runtara_lisp::span::Span;
 use runtara_lisp::{CoreType, EffectDeclarations, EffectName, HandedImport, ImportName};
 use runtara_lisp_forms::{EffectCall, GBinding, GExpr, GPattern, Handler, Step};
 use runtara_lisp_rt::tables::{self, Entry, Tables};
@@ -124,7 +125,7 @@ pub enum Role {
 pub(crate) struct Imported {
     pub(crate) module: String,
     pub(crate) name: String,
-    pub(crate) effect: Option<EffectName>,
+    pub(crate) effects: Vec<EffectName>,
     pub(crate) role: Role,
 }
 
@@ -136,6 +137,13 @@ pub(crate) struct Module<'d> {
     /// Whether the runtime module has a plug. Without one, nothing is emitted for a group.
     pub(crate) has_plug: bool,
     pub(crate) tables: Tables,
+    /// Source span for each step in `tables.groups` (off-Wasm, for `Description`).
+    pub(crate) step_spans: Vec<Option<Span>>,
+    /// Source span for each site in `tables.sites` (off-Wasm, for `Description`).
+    pub(crate) site_spans: Vec<Option<Span>>,
+    /// Whether each site in `tables.sites` was synthesized by the compiler (e.g. a deadline
+    /// clock read), kept off-Wasm for `Description`.
+    pub(crate) synthetic_sites: Vec<bool>,
     /// Whether any declared effect can be started: then a parallel form runs its bodies
     /// ahead to start their calls before it runs them in order.
     pub(crate) ahead: bool,
@@ -175,6 +183,9 @@ impl<'d> Module<'d> {
             effects,
             has_plug,
             tables: Tables::default(),
+            step_spans: Vec::new(),
+            site_spans: Vec::new(),
+            synthetic_sites: Vec::new(),
             out: program.scratch(8),
             site_ordinals: BTreeMap::new(),
             undeclared: Vec::new(),
@@ -234,17 +245,23 @@ impl<'d> Module<'d> {
         program.import(&name.module, &name.name, signature)
     }
 
-    /// Note a function the program imports, once: effects may share one.
+    /// Note a function the program imports, preserving every effect that shares one import.
     fn note_import(&mut self, name: &ImportName, effect: Option<&EffectName>, role: Role) {
-        if !self
+        if let Some(known) = self
             .imported
-            .iter()
-            .any(|known| known.module == name.module && known.name == name.name)
+            .iter_mut()
+            .find(|known| known.module == name.module && known.name == name.name)
         {
+            if let Some(effect) = effect
+                && !known.effects.contains(effect)
+            {
+                known.effects.push(effect.clone());
+            }
+        } else {
             self.imported.push(Imported {
                 module: name.module.clone(),
                 name: name.name.clone(),
-                effect: effect.cloned(),
+                effects: effect.cloned().into_iter().collect(),
                 role,
             });
         }
@@ -282,6 +299,7 @@ impl<'d> Module<'d> {
         group: Option<&u32>,
         need_start: bool,
         path: &[Entry],
+        synthetic: bool,
     ) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
         let name = &call.effect;
         let Some(declared) = self
@@ -349,6 +367,8 @@ impl<'d> Module<'d> {
                 })
                 .collect(),
         });
+        self.site_spans.push(call.span);
+        self.synthetic_sites.push(synthetic);
         Some((import, start, self.tables.sites.len() as u32 - 1, handed))
     }
 
@@ -392,10 +412,10 @@ impl<'d> Module<'d> {
             path: path.to_vec(),
             parent,
             id_from: step.id_from,
-            continuation_of: None,
             result_used: liveness.result_used,
             caught: liveness.caught,
         });
+        self.step_spans.push(step.span);
         self.tables.groups.len() as u32 - 1
     }
 }
@@ -458,12 +478,14 @@ pub(crate) struct Emit<'a, 'd> {
     in_ahead_depth: u32,
 }
 
-/// A pure loop being emitted.
+/// A loop being emitted.
 struct Iterating {
     /// How many blocks were open inside the wasm loop when it was opened.
     opened_at: u32,
     /// The local each binding's value is carried in.
     carried: Vec<u32>,
+    /// The pass-counter local when `track_path == true`, incremented by `recur`.
+    counter: Option<u32>,
 }
 
 impl<'a, 'd> Emit<'a, 'd> {
@@ -542,7 +564,11 @@ impl<'a, 'd> Emit<'a, 'd> {
         given
     }
 
-    fn site(&mut self, call: &EffectCall) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
+    fn site(
+        &mut self,
+        call: &EffectCall,
+        synthetic: bool,
+    ) -> Option<(u32, Option<u32>, u32, Option<u32>)> {
         let level = self.ids.len();
         let need_start = self.in_ahead_depth > 0;
         let given = self.given(level, &mut |emit| {
@@ -552,6 +578,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 emit.groups.last(),
                 need_start,
                 &emit.path_groups,
+                synthetic,
             ))
         });
         match given {
@@ -829,10 +856,6 @@ impl<'a, 'd> Emit<'a, 'd> {
                 ]);
                 return;
             }
-            (PureExprOp::Deref, [inner]) => {
-                self.expr(inner, depth);
-                return;
-            }
             (PureExprOp::Eq | PureExprOp::Ne, [a, b]) => {
                 if let Some((other, target_handle)) = fixed_handle_lit(b)
                     .map(|h| (a, h))
@@ -855,7 +878,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             }
             (PureExprOp::Get, [target, key]) => {
                 if let Some(name) = static_string_key(key) {
-                    self.get_key(name, target, None, depth);
+                    self.get_key(name, target, depth);
                     return;
                 }
             }
@@ -938,11 +961,6 @@ impl<'a, 'd> Emit<'a, 'd> {
                 self.op(I::I32Const(entries.len() as i32));
                 self.rt("rt_map");
             }
-            GExpr::GetKey {
-                key,
-                target,
-                default,
-            } => self.get_key(key, target, default.as_deref(), depth),
             GExpr::Call { op, args } => self.emit_call(*op, args, depth),
             GExpr::Coll {
                 op,
@@ -980,20 +998,17 @@ impl<'a, 'd> Emit<'a, 'd> {
                 }
                 self.op(I::End);
             }
-            GExpr::Effect(call) => self.effect(call, depth),
+            GExpr::Effect(call) => self.effect(call, false, depth),
             GExpr::Group {
                 step,
                 handler,
                 body,
             } => self.group(expr, step.as_ref(), handler.as_ref(), body, depth),
             GExpr::Loop {
-                prev,
-                index,
-                condition,
-                limit,
+                bindings,
                 body,
-            } => self.repeat(prev, index.as_deref(), condition, *limit, body, depth),
-            GExpr::Iterate { bindings, body } => self.iterate(bindings, body, depth),
+                track_path,
+            } => self.iterate(bindings, body, *track_path, depth),
             GExpr::Recur { args } => self.recur(args, depth),
             GExpr::Each {
                 item,
@@ -1018,8 +1033,8 @@ impl<'a, 'd> Emit<'a, 'd> {
 
     /// An effect call: the runtime begins it, this code calls the import unless the runtime
     /// says not to, and the runtime ends it.
-    fn effect(&mut self, call: &EffectCall, depth: u32) {
-        let Some((import, start, site, handed)) = self.site(call) else {
+    fn effect(&mut self, call: &EffectCall, synthetic: bool, depth: u32) {
+        let Some((import, start, site, handed)) = self.site(call, synthetic) else {
             // Refused, and noted: emit something valid and go on to find more.
             self.op(I::I32Const(NIL));
             return;
@@ -1114,7 +1129,9 @@ impl<'a, 'd> Emit<'a, 'd> {
                 effect: clock,
                 input: Box::new(GExpr::map([])),
                 options: None,
+                span: None,
             },
+            true,
             depth,
         );
         self.ops([I::LocalSet(now), I::LocalGet(now), I::LocalGet(length)]);
@@ -1135,107 +1152,52 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.free(&[now, length]);
     }
 
-    /// A loop: the body again while the condition holds, each iteration in a scope of its own
-    /// that only its value survives, and under its own entry in the path.
-    fn repeat(
-        &mut self,
-        prev: &str,
-        index: Option<&str>,
-        condition: &GExpr,
-        limit: Option<u32>,
-        body: &GExpr,
-        depth: u32,
-    ) {
-        let [carried, count, position, value] = std::array::from_fn(|_| self.local());
-        // The value carried is under a handle of the loop's own, as `reduce`'s is.
-        self.ops([
-            I::I32Const(NIL),
-            I::LocalSet(carried),
-            I::I32Const(0),
-            I::LocalSet(count),
-        ]);
-        self.enter_path();
-        let in_scope = self.bound.len();
-        if prev != "_" {
-            self.bound.push((prev.to_string(), carried));
-        }
-        if let Some(index) = index.filter(|name| *name != "_") {
-            self.bound.push((index.to_string(), position));
-        }
-        // Inside the loop, `br 1` ends it and `br 0` starts the next iteration.
-        self.ops([I::Block(BlockType::Empty), I::Loop(BlockType::Empty)]);
-        if let Some(limit) = limit {
-            self.ops([
-                I::LocalGet(count),
-                I::I32Const(limit as i32),
-                I::I32GeU,
-                I::BrIf(1),
-            ]);
-        }
-        self.set_path(count);
-        self.rt("rt_scope_enter");
-        if index.is_some() {
-            self.ops([I::LocalGet(count), I::I64ExtendI32U]);
-            self.rt("rt_long");
-            self.op(I::LocalSet(position));
-        }
-        self.expr(condition, depth);
-        self.emit_falsy();
-        self.op(I::If(BlockType::Empty));
-        self.leave_scope_with_nothing();
-        self.ops([I::Br(2), I::End]);
-        self.expr(body, depth);
-        self.op(I::LocalSet(value));
-        self.ops([I::LocalGet(carried), I::LocalGet(value)]);
-        self.rt("rt_scope_leave_replace");
-        self.ops([
-            I::LocalSet(carried),
-            I::LocalGet(count),
-            I::I32Const(1),
-            I::I32Add,
-            I::LocalSet(count),
-            I::Br(0),
-            I::End,
-            I::End,
-        ]);
-        self.bound.truncate(in_scope);
-        self.leave_path();
-        self.op(I::LocalGet(carried));
-        self.free(&[carried, count, position, value]);
-    }
-
-    /// A loop with no effect in it. Each binding's value is carried in a local, under a
-    /// handle of the loop's own, as `reduce`'s is. A pass runs in a handle scope that only
-    /// what it gives survives: the loop's value, or the values a `recur` binds next.
-    fn iterate(&mut self, bindings: &[GBinding], body: &GExpr, depth: u32) {
+    /// A loop (`track_path == false` for pure loops, `track_path == true` for effectful loop
+    /// steps). Each binding's value is carried in a local under a handle of the loop's own;
+    /// pass 0 evaluates initializers in order while subsequent passes bind from the `recur`
+    /// values, so each pattern (including `:or` defaults) is emitted and evaluated once per pass.
+    fn iterate(&mut self, bindings: &[GBinding], body: &GExpr, track_path: bool, depth: u32) {
         let in_scope = self.bound.len();
         let mut locals = Vec::new();
         let carried: Vec<u32> = bindings.iter().map(|_| self.local()).collect();
+        let first = self.local();
         let result = self.local();
+        let counter = track_path.then(|| self.local());
         // The form's scope: it holds what is carried, and only the result leaves it.
         self.rt("rt_scope_enter");
-        // The first values are bound as a `let`'s: each sees the names before it.
-        // Skip binding the last pattern before the loop since no later initializer can read it
-        // and the loop body binds every pattern on pass 0.
-        for (idx, (binding, value)) in bindings.iter().zip(&carried).enumerate() {
-            self.expr(&binding.value, depth);
-            self.rt("rt_dup");
-            self.op(I::LocalSet(*value));
-            if idx + 1 < bindings.len() {
-                self.bind(&binding.pattern, *value, depth, &mut locals);
-            }
+        self.ops([I::I32Const(1), I::LocalSet(first)]);
+        for value in &carried {
+            self.ops([I::I32Const(NIL), I::LocalSet(*value)]);
         }
-        self.bound.truncate(in_scope);
+        if let Some(count) = counter {
+            self.ops([I::I32Const(0), I::LocalSet(count)]);
+            self.enter_path();
+        }
         // The block gives the loop's value. Inside the wasm loop, a `recur` branches back
         // to its start.
         self.ops([I::Block(BlockType::Result(I32)), I::Loop(BlockType::Empty)]);
-        self.rt("rt_scope_enter");
-        for (binding, value) in bindings.iter().zip(&carried) {
-            self.bind(&binding.pattern, *value, depth, &mut locals);
+        if let Some(count) = counter {
+            self.set_path(count);
         }
+        self.rt("rt_scope_enter");
+        for (binding, carried_local) in bindings.iter().zip(&carried) {
+            let val = self.local();
+            locals.push(val);
+            self.ops([I::LocalGet(first), I::If(BlockType::Result(I32))]);
+            self.expr(&binding.value, depth);
+            self.ops([
+                I::Else,
+                I::LocalGet(*carried_local),
+                I::End,
+                I::LocalSet(val),
+            ]);
+            self.bind(&binding.pattern, val, depth, &mut locals);
+        }
+        self.ops([I::I32Const(0), I::LocalSet(first)]);
         self.iterating.push(Iterating {
             opened_at: self.nesting,
             carried: carried.clone(),
+            counter,
         });
         self.expr(body, depth);
         self.iterating.pop();
@@ -1254,17 +1216,22 @@ impl<'a, 'd> Emit<'a, 'd> {
             I::End,
         ]);
         self.op(I::LocalSet(result));
+        if counter.is_some() {
+            self.leave_path();
+        }
         self.survivor(result, depth);
         self.leave_scope();
         self.op(I::LocalGet(result));
         locals.extend(carried);
+        locals.push(first);
         locals.push(result);
+        locals.extend(counter);
         self.free(&locals);
     }
 
-    /// `recur`, in tail position of the innermost pure loop: the arguments are evaluated in
+    /// `recur`, in tail position of the innermost loop: the arguments are evaluated in
     /// the pass's scope and survive it, each takes the place of the value its binding
-    /// carried, and the loop starts again.
+    /// carried, the path counter (if tracked) advances, and the loop starts again.
     fn recur(&mut self, args: &[GExpr], depth: u32) {
         let Some(looped) = self.iterating.last() else {
             // The parser refuses a `recur` outside a loop; the kernel can be built by hand.
@@ -1275,8 +1242,37 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.op(I::I32Const(NIL));
             return;
         };
-        let (opened_at, carried) = (looped.opened_at, looped.carried.clone());
-        let count = args.len().min(carried.len());
+        let (opened_at, carried, counter) =
+            (looped.opened_at, looped.carried.clone(), looped.counter);
+        if args.len() != carried.len() {
+            self.text(&format!(
+                "`recur` expected {} argument(s), got {}",
+                carried.len(),
+                args.len()
+            ));
+            self.rt("rt_refuse");
+            self.op(I::Drop);
+            self.fail();
+            self.op(I::I32Const(NIL));
+            return;
+        }
+        let bump_counter = |emit: &mut Self| {
+            if let Some(count) = counter {
+                emit.ops([
+                    I::LocalGet(count),
+                    I::I32Const(1),
+                    I::I32Add,
+                    I::LocalSet(count),
+                ]);
+            }
+        };
+        let count = args.len();
+        if count == 0 {
+            self.leave_scope_with_nothing();
+            bump_counter(self);
+            self.op(I::Br(self.nesting - opened_at));
+            return;
+        }
         if count == 1 {
             let next = self.local();
             self.expr(&args[0], depth);
@@ -1284,11 +1280,12 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.ops([I::LocalGet(carried[0]), I::LocalGet(next)]);
             self.rt("rt_scope_leave_replace");
             self.op(I::LocalSet(carried[0]));
+            bump_counter(self);
             self.op(I::Br(self.nesting - opened_at));
             self.free(&[next]);
             return;
         }
-        self.places_of(&args[..count], depth);
+        self.places_of(args, depth);
         let next: Vec<u32> = (0..count).map(|_| self.local()).collect();
         for (k, local) in next.iter().enumerate() {
             let at = (depth + k as u32) * 4;
@@ -1304,14 +1301,25 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.rt("rt_release");
             self.ops([I::LocalGet(*new), I::LocalSet(*old)]);
         }
+        bump_counter(self);
         self.op(I::Br(self.nesting - opened_at));
         self.free(&next);
     }
 
     /// A body that may suspend without stopping its siblings: its value in `value`, or `nil`
-    /// there and 1 in `waiting` when it suspended. A body that fails fails the form.
+    /// there and 1 in `waiting` when it suspended. When `defer_error` is true (a `future`
+    /// branch), a catchable failure is captured as an `RValue::DeferredError` in `value`
+    /// instead of failing the form immediately; suspensions and aborts still propagate.
     /// `scopes` holds how many handle scopes were open when the form began.
-    fn overlapping(&mut self, body: &GExpr, value: u32, waiting: u32, scopes: u32, depth: u32) {
+    fn overlapping(
+        &mut self,
+        body: &GExpr,
+        value: u32,
+        waiting: u32,
+        scopes: u32,
+        defer_error: bool,
+        depth: u32,
+    ) {
         self.op(I::Block(BlockType::Empty));
         self.catch();
         self.expr(body, depth);
@@ -1322,9 +1330,16 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.rt("rt_scope_unwind");
         self.rt("rt_suspension_hold");
         self.ops([I::I32Eqz, I::If(BlockType::Empty)]);
-        self.fail();
+        if defer_error {
+            self.rt("rt_defer_error");
+            self.ops([I::LocalTee(value), I::I32Eqz, I::If(BlockType::Empty)]);
+            self.fail();
+            self.ops([I::End, I::Br(1), I::End]);
+        } else {
+            self.fail();
+            self.op(I::End);
+        }
         self.ops([
-            I::End,
             I::I32Const(1),
             I::LocalSet(waiting),
             I::I32Const(NIL),
@@ -1450,7 +1465,7 @@ impl<'a, 'd> Emit<'a, 'd> {
     }
 
     /// Bodies that may overlap, run in order. Each is an entry in the path.
-    fn parallel(&mut self, bodies: &[(String, GExpr)], depth: u32) {
+    fn parallel(&mut self, bodies: &[runtara_lisp_forms::ParallelBody], depth: u32) {
         let [waiting, scopes, entry, result] = std::array::from_fn(|_| self.local());
         let values: Vec<u32> = bodies.iter().map(|_| self.local()).collect();
         self.ops([I::I32Const(0), I::LocalSet(waiting)]);
@@ -1461,32 +1476,32 @@ impl<'a, 'd> Emit<'a, 'd> {
         let needs_waves = self.module.ahead
             && bodies
                 .iter()
-                .any(|(_, body)| self.module.has_startable_effect(body));
+                .any(|b| self.module.has_startable_effect(&b.body));
         self.waves(
             needs_waves,
             |emit, wave| {
-                for (k, (_, body)) in bodies.iter().enumerate() {
+                for (k, b) in bodies.iter().enumerate() {
                     emit.ops([I::I32Const(k as i32), I::LocalSet(entry)]);
                     emit.set_path(entry);
-                    emit.ahead_body(body, wave, depth);
+                    emit.ahead_body(&b.body, wave, depth);
                 }
             },
             |emit| {
-                for (k, (_, body)) in bodies.iter().enumerate() {
+                for (k, b) in bodies.iter().enumerate() {
                     emit.ops([I::I32Const(k as i32), I::LocalSet(entry)]);
                     emit.set_path(entry);
-                    emit.overlapping(body, values[k], waiting, scopes, depth);
+                    emit.overlapping(&b.body, values[k], waiting, scopes, b.defer_error, depth);
                 }
             },
         );
         self.leave_path();
         self.suspend_if(waiting);
         // The map of each body's value under its name.
-        for (k, (name, _)) in bodies.iter().enumerate() {
+        for (k, b) in bodies.iter().enumerate() {
             let at = depth + 2 * k as u32;
             self.uses(at + 2);
             self.op(I::LocalGet(STACK));
-            self.string(name);
+            self.string(&b.name);
             self.op(store(at * 4));
             self.ops([
                 I::LocalGet(STACK),
@@ -1592,7 +1607,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             emit.op(I::LocalSet(scopes));
             bind(emit, at);
             if overlap {
-                emit.overlapping(body, value, waiting, scopes, depth);
+                emit.overlapping(body, value, waiting, scopes, false, depth);
             } else {
                 emit.expr(body, depth);
                 emit.op(I::LocalSet(value));
@@ -1821,24 +1836,12 @@ impl<'a, 'd> Emit<'a, 'd> {
         }
     }
 
-    /// `(:key target default?)`: the default only when there is nothing under the key.
-    fn get_key(&mut self, key: &str, target: &GExpr, default: Option<&GExpr>, depth: u32) {
-        let Some(default) = default else {
-            self.expr(target, depth);
-            self.text(key);
-            self.op(I::I32Const(NIL));
-            self.rt("rt_get_key");
-            return;
-        };
-        let found = self.local();
+    /// `(:key target)`: fast-path keyword lookup with nil default.
+    fn get_key(&mut self, key: &str, target: &GExpr, depth: u32) {
         self.expr(target, depth);
         self.text(key);
-        self.op(I::I32Const(0));
+        self.op(I::I32Const(NIL));
         self.rt("rt_get_key");
-        self.ops([I::LocalTee(found), I::I32Eqz, I::If(BlockType::Result(I32))]);
-        self.expr(default, depth);
-        self.ops([I::Else, I::LocalGet(found), I::End]);
-        self.free(&[found]);
     }
 
     /// Bind `pattern` to the value in the local `value`. Locals taken are added to `taken`,
@@ -1847,7 +1850,11 @@ impl<'a, 'd> Emit<'a, 'd> {
         match pattern {
             GPattern::Wildcard => {}
             GPattern::Ident { name } => self.bound.push((name.clone(), value)),
-            GPattern::Keys { keys, defaults } => {
+            GPattern::Keys {
+                keys,
+                defaults,
+                as_name,
+            } => {
                 // Defaults see the scope before the pattern binds anything (matching `pure_ir.rs`).
                 let mut bound_keys = Vec::with_capacity(keys.len());
                 for key in keys {
@@ -1877,9 +1884,16 @@ impl<'a, 'd> Emit<'a, 'd> {
                     self.op(I::LocalSet(local));
                     bound_keys.push((key.clone(), local));
                 }
+                if let Some(name) = as_name {
+                    self.bound.push((name.clone(), value));
+                }
                 self.bound.extend(bound_keys);
             }
-            GPattern::Vector { items, rest } => {
+            GPattern::Vector {
+                items,
+                rest,
+                as_name,
+            } => {
                 self.op(I::LocalGet(value));
                 self.rt("rt_positional");
                 self.test();
@@ -1904,6 +1918,9 @@ impl<'a, 'd> Emit<'a, 'd> {
                     self.rt("rt_tail");
                     self.op(I::LocalSet(local));
                     self.bind(rest, local, depth, taken);
+                }
+                if let Some(name) = as_name {
+                    self.bound.push((name.clone(), value));
                 }
             }
         }
@@ -2177,11 +2194,7 @@ fn static_string_key(expr: &GExpr) -> Option<&str> {
 /// Whether calling `op` with `argc` live handles can never return an `OpError`.
 fn infallible_op(op: PureExprOp, argc: usize) -> bool {
     match op {
-        PureExprOp::Not
-        | PureExprOp::Eq
-        | PureExprOp::Ne
-        | PureExprOp::PrStr
-        | PureExprOp::Deref => true,
+        PureExprOp::Not | PureExprOp::Eq | PureExprOp::Ne | PureExprOp::PrStr => true,
         PureExprOp::Some
         | PureExprOp::NilPred
         | PureExprOp::Boolean
@@ -2216,14 +2229,6 @@ fn count_ref_roots<'a>(expr: &'a GExpr, in_loop: bool, counts: &mut BTreeMap<&'a
             for (k, v) in entries {
                 count_ref_roots(k, in_loop, counts);
                 count_ref_roots(v, in_loop, counts);
-            }
-        }
-        GExpr::GetKey {
-            target, default, ..
-        } => {
-            count_ref_roots(target, in_loop, counts);
-            if let Some(default) = default {
-                count_ref_roots(default, in_loop, counts);
             }
         }
         GExpr::Call { args, .. } => {
@@ -2273,13 +2278,7 @@ fn count_ref_roots<'a>(expr: &'a GExpr, in_loop: bool, counts: &mut BTreeMap<&'a
                 count_ref_roots(&handler.body, in_loop, counts);
             }
         }
-        GExpr::Loop {
-            condition, body, ..
-        } => {
-            count_ref_roots(condition, true, counts);
-            count_ref_roots(body, true, counts);
-        }
-        GExpr::Iterate { bindings, body } => {
+        GExpr::Loop { bindings, body, .. } => {
             for binding in bindings {
                 count_ref_roots(&binding.value, in_loop, counts);
                 count_pattern_ref_roots(&binding.pattern, in_loop, counts);
@@ -2293,8 +2292,8 @@ fn count_ref_roots<'a>(expr: &'a GExpr, in_loop: bool, counts: &mut BTreeMap<&'a
             count_ref_roots(body, true, counts);
         }
         GExpr::Parallel { bodies } => {
-            for (_, body) in bodies {
-                count_ref_roots(body, in_loop, counts);
+            for b in bodies {
+                count_ref_roots(&b.body, in_loop, counts);
             }
         }
         GExpr::Deadline { millis, body } => {
@@ -2316,7 +2315,7 @@ fn count_pattern_ref_roots<'a>(
                 count_ref_roots(expr, in_loop, counts);
             }
         }
-        GPattern::Vector { items, rest } => {
+        GPattern::Vector { items, rest, .. } => {
             for item in items {
                 count_pattern_ref_roots(item, in_loop, counts);
             }

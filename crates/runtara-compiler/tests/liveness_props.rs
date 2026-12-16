@@ -128,33 +128,33 @@ fn emit_binding(var: &str, call: &str, shape: BindingShape) -> (String, Option<S
 }
 
 fn render_workflow(shape: &WorkflowShape) -> String {
-    let (b1, r1) = emit_binding("s1", "(store/fetch {:k 1} {:id \"s1\"})", shape.s1);
+    let (b1, r1) = emit_binding("s1", "^{:id \"s1\"} (store/fetch {:k 1})", shape.s1);
     let call2 = if shape.s2_in_try {
-        "(try (fn [] (mail/notify {:k 2} {:id \"s2\"})) (fn [e] {:caught true}))"
+        "(try (fn [] ^{:id \"s2\"} (mail/notify {:k 2})) (fn [e] {:caught true}))"
     } else {
-        "(mail/notify {:k 2} {:id \"s2\"})"
+        "^{:id \"s2\"} (mail/notify {:k 2})"
     };
     let (b2, r2) = emit_binding("s2", call2, shape.s2);
 
     let b3 = if shape.s3_in_branch {
         format!(
-            "_ (if {} (audit/log {{:k 3}} {{:id \"s3\"}}) nil)",
+            "_ (if {} ^{{:id \"s3\"}} (audit/log {{:k 3}}) nil)",
             shape.branch_flag
         )
     } else {
-        "_ (audit/log {:k 3} {:id \"s3\"})".to_string()
+        "_ ^{:id \"s3\"} (audit/log {:k 3})".to_string()
     };
 
     let mapv_binding = if shape.use_mapv_result {
-        "rows (mapv (fn [x] (store/fetch {:k x} {:id \"item\"})) [10])"
+        "rows (mapv (fn [x] ^{:id \"item\"} (store/fetch {:k x})) [10])"
     } else {
-        "_ ^{:id \"rows\"} (mapv (fn [x] (store/fetch {:k x} {:id \"item\"})) [10])"
+        "_ ^{:id \"rows\"} (mapv (fn [x] ^{:id \"item\"} (store/fetch {:k x})) [10])"
     };
 
     let fut_binding = if shape.use_future_result {
-        "pf (let [fa (future (mail/notify {:k 4} {:id \"fa\"}))]\n             @fa)"
+        "pf (let [fa (future ^{:id \"fa\"} (mail/notify {:k 4}))]\n             @fa)"
     } else {
-        "_ (let [fa (future (mail/notify {:k 4} {:id \"fa\"}))]\n            @fa)"
+        "_ (let [fa (future ^{:id \"fa\"} (mail/notify {:k 4}))]\n            @fa)"
     };
 
     let mut out_items: Vec<String> = Vec::new();
@@ -170,7 +170,7 @@ fn render_workflow(shape: &WorkflowShape) -> String {
     if shape.use_future_result {
         out_items.push("pf".to_string());
     }
-    out_items.push("(audit/log {:final true} {:id \"fin\"})".to_string());
+    out_items.push("^{:id \"fin\"} (audit/log {:final true})".to_string());
 
     format!(
         "(ns liveness.props\n\
@@ -268,7 +268,7 @@ proptest! {
                 json!({"n": 12345, "extra": [1, 2]}),
             )
             .expect("decodes");
-            let alt_bytes = runtara_lisp_rt::value::encode_exact_to_string(&alt_rval);
+            let alt_bytes = runtara_lisp_rt::value::encode_exact_to_string(&alt_rval).expect("a value with an exact form");
             let alt_val = encode_value(&meta, alt_bytes.as_bytes());
             alt_host.store.insert(key, alt_val);
             let (alt_ended, alt_host) =
@@ -297,7 +297,7 @@ proptest! {
             let meta = group_meta(&s2.kind, s2.effect.as_deref());
             let err_rval =
                 runtara_lisp_rt::value::decode_owned(json!({"code": "FAIL_S2"})).expect("decodes");
-            let err_bytes = runtara_lisp_rt::value::encode_exact_to_string(&err_rval);
+            let err_bytes = runtara_lisp_rt::value::encode_exact_to_string(&err_rval).expect("an error with an exact form");
             err_host.store.insert(
                 b"s2".to_vec(),
                 runtara_plug_durable::encode_error(&meta, err_bytes.as_bytes()),

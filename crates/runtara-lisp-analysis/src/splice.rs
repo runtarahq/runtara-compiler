@@ -23,7 +23,6 @@ use std::collections::HashMap;
 use crate::format::{FmtRecord, Formatted, RecKind, format_workflow_recorded};
 use crate::notes::ResolvedRun;
 use runtara_lisp::ast::LispWorkflow;
-use runtara_lisp::sexpr::{SExpr, for_each_collection, parse_many_sexprs};
 
 /// Whether a splice kept the source outside the edited forms, or fell back to a full format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,12 +81,14 @@ pub fn construct_source_start(source: &str, wf: &LispWorkflow, key: usize) -> Op
     ctx.src_pos[idx].map(|p| p.start)
 }
 
-/// Where an old construct is in some text: its note's start, its own start, and its end.
+/// Where an old construct is in some text: its note's start, its own start, its end,
+/// and the end of any trailing inline comment on the same line.
 #[derive(Debug, Clone, Copy)]
 struct Pos {
     outer: usize,
     start: usize,
     end: usize,
+    outer_end: usize,
 }
 
 struct Ctx<'a> {
@@ -113,24 +114,6 @@ impl<'a> Ctx<'a> {
         old: &'a Formatted,
         new: &'a Formatted,
     ) -> Option<Self> {
-        let forms = parse_many_sexprs(src).ok()?;
-        // The span of the form before each form, within the same collection: a binding's
-        // pattern is the form before its value.
-        let mut prev: HashMap<usize, usize> = HashMap::new();
-        // A futures branch's value is the body of its `(future ...)`: the branch is the name
-        // and that whole form, so a branch put after it goes after its closing paren.
-        let mut future_form: HashMap<usize, (usize, usize)> = HashMap::new();
-        for_each_collection(&forms, &mut |enclosing, children| {
-            for pair in children.windows(2) {
-                prev.insert(pair[1].span.start, pair[0].span.start);
-            }
-            if let (Some(form), [head, body, ..]) = (enclosing, children)
-                && matches!(&head.node, SExpr::Symbol(s) if s == "future")
-            {
-                future_form.insert(body.span.start, (form.start, form.end));
-            }
-        });
-
         let (old_children, old_roots) = children_of(&old.records);
         let (new_children, new_roots) = children_of(&new.records);
 
@@ -143,11 +126,8 @@ impl<'a> Ctx<'a> {
                     RecKind::Config(s)
                     | RecKind::Helper(s)
                     | RecKind::Run(s)
-                    | RecKind::Expr(s) => (s.start, s.end),
-                    RecKind::Binding { key, value } => match future_form.get(&value.start) {
-                        Some(&(start, end)) => (prev.get(&start).copied().unwrap_or(key), end),
-                        None => (prev.get(&value.start).copied().unwrap_or(key), value.end),
-                    },
+                    | RecKind::Expr(s)
+                    | RecKind::Binding { span: s, .. } => (s.start, s.end),
                     RecKind::Entry { key, value } => (key.start, value.end),
                     RecKind::CaseArm { lit, value } => (lit.start, value.end),
                 };
@@ -167,7 +147,23 @@ impl<'a> Ctx<'a> {
                     .map(|run| run.span.start)
                     .min()
                     .unwrap_or(start);
-                Some(Pos { outer, start, end })
+                let outer_end = runs
+                    .iter()
+                    .filter(|run| {
+                        run.span.start >= end
+                            && key.is_some()
+                            && run.key == key
+                            && run.lines.first().is_some_and(|(_, s)| !*s)
+                    })
+                    .map(|run| run.span.end)
+                    .max()
+                    .unwrap_or(end);
+                Some(Pos {
+                    outer,
+                    start,
+                    end,
+                    outer_end,
+                })
             })
             .collect();
 
@@ -273,6 +269,18 @@ impl<'a> Ctx<'a> {
             .collect::<Vec<_>>()
             .join("\n\n");
         let mut prefix = self.src[..pos.start].to_string();
+        // If `o` already has an exterior note directly above `pos.start`, separate the lifted
+        // interior note with a blank line so reparsing keeps them as two distinct runs rather
+        // than merging them with a single newline.
+        if pos.outer < pos.start {
+            let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
+            if prefix[line_start..].trim().is_empty() {
+                let indent = prefix[line_start..].to_string();
+                prefix.truncate(line_start);
+                prefix.push('\n');
+                prefix.push_str(&indent);
+            }
+        }
         let outer = crate::format::write_note_block(&mut prefix, &note);
         let start = outer.min(pos.start);
         let block = prefix[start..].to_string();
@@ -325,6 +333,7 @@ impl<'a> Ctx<'a> {
                 outer: r.outer,
                 start: r.start,
                 end: r.end,
+                outer_end: r.end,
             }
         };
         let Some(sim_edits) = self.simulated(oc, nc, &pairs, &canon_pos) else {
@@ -415,9 +424,9 @@ impl<'a> Ctx<'a> {
             if let Some((la, lb)) = prev {
                 let l = pos(oc[la])?;
                 let end = if dels.is_empty() {
-                    l.end
+                    l.outer_end
                 } else {
-                    pos(oc[del_to - 1])?.end
+                    pos(oc[del_to - 1])?.outer_end
                 };
                 let body = if ins.is_empty() {
                     String::new()
@@ -430,7 +439,7 @@ impl<'a> Ctx<'a> {
                     )
                 };
                 edits.push(Edit {
-                    start: l.end,
+                    start: l.outer_end,
                     end,
                     text: body,
                 });
@@ -830,6 +839,10 @@ mod tests {
                 ParallelBinding {
                     name: Spanned::new("z".into(), Span::default()),
                     value: Spanned::new(Expr::Int(0), Span::default()),
+                    form_span: Span::default(),
+                    id: None,
+                    step_name: None,
+                    timeout_ms: None,
                 },
             );
             let Expr::Map(entries) = &mut body.node else {

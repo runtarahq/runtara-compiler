@@ -7,12 +7,14 @@
 //! effect's import itself, unless "before effect" gave an outcome to use in its place. A plug
 //! never calls an import: it is built before any effect is declared.
 //!
-//! In one execution of a program, each of the two effect calls is made exactly once for a
-//! given site and path that a call reaches.
+//! In one execution of a program, `before_effect` is called once for each reached site and
+//! path, and `after_effect` is called once for each call that runs its import (i.e. when
+//! `before_effect` returned [`Before::Run`] and the call passed its required-input check).
 //!
-//! A call that fails its required-input check does not reach the hook: neither call is made
-//! for it. The check reads only the call's inputs, so it gives the same on every run and
-//! there is nothing to record. A plug sees the failure as the outcome of the call's group.
+//! Required inputs are checked only after `before_effect` returns [`Before::Run`], so a
+//! recorded outcome, skip, or abort replays before validating newly required inputs. When a
+//! required-input check fails, the import is not called and `after_effect` is not invoked: a
+//! plug sees the failure as the outcome of the call's group.
 //!
 //! Not yet stable: the hook is fixed when the compiler's interface is.
 
@@ -27,7 +29,8 @@ pub struct Place<'a> {
     pub path: &'a [u32],
 }
 
-/// What an effect gave: a value or an error, as the bytes the host returned.
+/// What an effect gave: a value or an error, in the exact encoding. The runtime reads the
+/// JSON an import answered once, as it arrives; a plug is given, and gives back, this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Value(Vec<u8>),

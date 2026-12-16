@@ -205,6 +205,10 @@ proptest! {
                         branches.push(ParallelBinding {
                             name: Spanned::new("f_new".into(), Span::default()),
                             value: Spanned::new(Expr::Int(new_int), Span::default()),
+                            form_span: Span::default(),
+                            id: None,
+                            step_name: None,
+                            timeout_ms: None,
                         });
                     } else if let Expr::Map(entries) = &mut body.node {
                         entries.push((

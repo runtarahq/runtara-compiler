@@ -11,10 +11,9 @@
         tier     (if (>= (:total order) 100) "gold" "standard")
         discount (if (= tier "gold") 15 0)
         ;; Finished step's inputs changed: v1's record is served as-is ("what's done is done").
-        welcome  (mail/send {:to (:email order)
-                             :subject (str "Welcome v2 (" tier ")")}
-                            {:id "send-welcome"})
-        _        (wf/delay 3600000 {:id "wait-followup"})]
+        welcome  ^{:id "send-welcome"} (mail/send {:to (:email order)
+                             :subject (str "Welcome v2 (" tier ")")})
+        _        ^{:id "wait-followup"} (wf/delay 3600000)]
     {:welcome (:messageId welcome)
      :tier tier
      :payable (- (:total order) discount)}))

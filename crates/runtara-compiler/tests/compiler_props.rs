@@ -190,8 +190,8 @@ proptest! {
     ) {
         let src = r#"(ns t (:require [runtara.core :as wf] [store :as store]))
 (defn run [data]
-  (let [a (future (:v (store/get-order {:id 1} {:id "one"})))
-        b (future (:v (store/get-order {:id 2} {:id "two"})))
+  (let [a (future (:v ^{:id "one"} (store/get-order {:id 1})))
+        b (future (:v ^{:id "two"} (store/get-order {:id 2})))
         xs ^{:parallelism 2} (pmap (fn [id] (:v (store/get-order {:id id}))) [3 4 5])]
     (+ @a @b (reduce + 0 xs))))
 "#;

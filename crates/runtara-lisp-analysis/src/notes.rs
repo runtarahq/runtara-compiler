@@ -19,7 +19,7 @@
 //!
 //! [`note_anchors`]: crate::format::note_anchors
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use runtara_lisp::ast::LispWorkflow;
 use runtara_lisp::lexer::Comment;
@@ -77,8 +77,8 @@ pub fn attach(
     if comments.is_empty() {
         return Vec::new();
     }
-    let anchors = crate::format::note_anchors(wf);
-    let runs = resolve(forms, comments, &anchors);
+    let anchor_spans = crate::format::note_anchor_spans(wf);
+    let runs = resolve_with_spans(forms, comments, &anchor_spans);
     for run in &runs {
         let slot = match run.key {
             Some(key) => wf.notes.entry(key).or_default(),
@@ -98,6 +98,17 @@ pub fn resolve(
     comments: &[Comment],
     anchors: &BTreeSet<usize>,
 ) -> Vec<ResolvedRun> {
+    let spans: BTreeMap<usize, Span> = anchors.iter().map(|&k| (k, Span::default())).collect();
+    resolve_with_spans(forms, comments, &spans)
+}
+
+/// Resolve each comment run using anchor spans so inline trailing comments (`!starts_line`)
+/// stay attached to the construct on their own line.
+pub fn resolve_with_spans(
+    forms: &[Spanned<SExpr>],
+    comments: &[Comment],
+    anchor_spans: &BTreeMap<usize, Span>,
+) -> Vec<ResolvedRun> {
     let mut collections: Vec<Span> = Vec::new();
     for_each_collection(forms, &mut |enclosing, _| {
         if let Some(span) = enclosing {
@@ -108,16 +119,24 @@ pub fn resolve(
 
     let mut runs = group_runs(comments);
     for run in &mut runs {
-        run.key = resolve_one(run.span, &collections, &top_starts, anchors);
+        let starts_line = run.lines.first().is_none_or(|(_, s)| *s);
+        run.key = resolve_one(
+            run.span,
+            starts_line,
+            &collections,
+            &top_starts,
+            anchor_spans,
+        );
     }
     runs
 }
 
 fn resolve_one(
     run: Span,
+    starts_line: bool,
     collections: &[Span],
     top_starts: &[usize],
-    anchors: &BTreeSet<usize>,
+    anchor_spans: &BTreeMap<usize, Span>,
 ) -> Option<usize> {
     let mut chain: Vec<Span> = collections
         .iter()
@@ -127,15 +146,51 @@ fn resolve_one(
     chain.sort_by_key(|c| c.end - c.start);
 
     let Some(innermost) = chain.first() else {
+        if !starts_line {
+            let mut last_outer: Option<(usize, Span)> = None;
+            for (&k, &sp) in anchor_spans.range(..run.start) {
+                if sp.line == run.line && sp.line != 0 {
+                    if let Some((_, prev_sp)) = last_outer
+                        && sp.start >= prev_sp.start
+                        && sp.end <= prev_sp.end
+                    {
+                        continue;
+                    }
+                    last_outer = Some((k, sp));
+                }
+            }
+            if let Some((prev, _)) = last_outer {
+                return Some(prev);
+            }
+        }
         // Between top-level forms: the next form, when it can carry a note.
         let next = top_starts.iter().copied().find(|s| *s >= run.end)?;
-        return anchors.contains(&next).then_some(next);
+        return anchor_spans.contains_key(&next).then_some(next);
     };
-    if let Some(next) = anchors.range(run.end..innermost.end).next() {
-        return Some(*next);
+    if !starts_line {
+        // Inline trailing comment (`code ; note`): attach to the last outermost anchor inside
+        // the same enclosing collection that starts on the same line before the comment.
+        let mut last_outer: Option<(usize, Span)> = None;
+        for (&k, &sp) in anchor_spans.range((innermost.start + 1)..run.start) {
+            if sp.line == run.line && sp.line != 0 {
+                if let Some((_, prev_sp)) = last_outer
+                    && sp.start >= prev_sp.start
+                    && sp.end <= prev_sp.end
+                {
+                    continue;
+                }
+                last_outer = Some((k, sp));
+            }
+        }
+        if let Some((same_line, _)) = last_outer {
+            return Some(same_line);
+        }
+    }
+    if let Some((&next, _)) = anchor_spans.range(run.end..innermost.end).next() {
+        return Some(next);
     }
     chain
         .iter()
         .map(|c| c.start)
-        .find(|start| *start != 0 && anchors.contains(start))
+        .find(|start| *start != 0 && anchor_spans.contains_key(start))
 }

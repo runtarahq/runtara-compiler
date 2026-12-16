@@ -47,6 +47,7 @@ impl Forms for ConfirmDelayForm {
             effect: EffectName::parse("runtara.core/delay").expect("valid effect name"),
             input: Box::new(GExpr::map([("durationMs", delay_ms.clone())])),
             options: None,
+            span: Some(call.at),
         });
         let body = GExpr::Let {
             bindings: vec![
@@ -99,8 +100,6 @@ fn decl(
         positional: positional.iter().map(|s| (*s).to_string()).collect(),
         kind: None,
         clock: false,
-        may_suspend: matches!(name, "runtara.core/delay" | "runtara.core/wait-for-signal"),
-        operation_scoped: false,
         starts_run: None,
     }
 }

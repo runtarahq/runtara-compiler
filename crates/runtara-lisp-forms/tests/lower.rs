@@ -27,8 +27,6 @@ fn declare(effects: &[(&str, &[&str], Option<&str>)]) -> EffectDeclarations {
                 positional: positional.iter().map(|p| (*p).to_string()).collect(),
                 kind: kind.map(str::to_string),
                 clock: false,
-                may_suspend: false,
-                operation_scoped: false,
                 starts_run: None,
             })
             .unwrap();
@@ -137,8 +135,8 @@ fn the_corpus_lowers_where_its_forms_have_a_lowering() {
         [
             "01_linear_agent: crm/get-order customer, crm/get-order",
             "02_branching_if_case_cond: ",
-            "03_parallel_fanout_join: try __runtara_future_err, crm/get-order order, \
-             crm/get-order, try __runtara_future_err, warehouse/reserve stock, \
+            "03_parallel_fanout_join: crm/get-order order, \
+             crm/get-order, warehouse/reserve stock, \
              warehouse/reserve",
             "04_split_nested_and_options: Each batches, Each reserve-lines, warehouse/reserve \
              reserve-sku, warehouse/reserve",
@@ -166,7 +164,7 @@ fn positional_arguments_are_the_inputs_the_declaration_names() {
     assert_eq!(keys(&delay.input), ["durationMs"]);
     assert_eq!(delay.options, None);
 
-    let log = only_call("(wf/log :info \"hi\" {:context {:k 1}})");
+    let log = only_call("^{:context {:k 1}} (wf/log :info \"hi\")");
     assert_eq!(keys(&log.input), ["level", "message"]);
     assert_eq!(keys(&log.options.unwrap()), ["context"]);
     // Fewer arguments than names: the rest are not given.
@@ -180,7 +178,7 @@ fn positional_arguments_are_the_inputs_the_declaration_names() {
 #[test]
 fn with_no_positional_inputs_the_one_argument_is_the_inputs() {
     let call =
-        only_call("(store/get-order {:id (:id data)} {:connection (:c data) :timeout-ms 500})");
+        only_call("^{:connection (:c data) :timeout-ms 500} (store/get-order {:id (:id data)})");
     assert_eq!(keys(&call.input), ["id"]);
     // Options are passed on as written.
     assert_eq!(keys(&call.options.unwrap()), ["connection", "timeout-ms"]);
@@ -196,10 +194,10 @@ fn with_no_positional_inputs_the_one_argument_is_the_inputs() {
 #[test]
 fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
     for (body, expected) in [
-        ("(wf/delay 5 {:id \"nap\"})", "Delay nap"),
+        ("^{:id \"nap\"} (wf/delay 5)", "Delay nap"),
         ("(wf/delay 5)", "Delay delay"),
         (
-            "(wf/get-state {} {:id \"before\"})",
+            "^{:id \"before\"} (wf/get-state)",
             "runtara.core/get-state before",
         ),
         (
@@ -207,7 +205,7 @@ fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
             "store/get-order o",
         ),
         (
-            "(let [o (store/get-order {:id 1} {:id \"fetch\"})] (:total o))",
+            "(let [o ^{:id \"fetch\"} (store/get-order {:id 1})] (:total o))",
             "store/get-order fetch",
         ),
     ] {
@@ -215,7 +213,7 @@ fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
         assert_eq!(outline(&lowered)[0], expected, "{body}");
     }
     let GExpr::Group { step, .. } = lower(&workflow(
-        "(wf/delay 5 {:id \"nap\" :name \"A short nap\"})",
+        "^{:id \"nap\" :name \"A short nap\"} (wf/delay 5)",
     ))
     .unwrap() else {
         panic!("not a group");
@@ -231,7 +229,7 @@ fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
     };
     assert_eq!(step.unwrap().id_from, IdFrom::Derived);
     // An `:id` that is no step ID is refused, with the nearest one that is.
-    let error = lower(&workflow("(wf/delay 5 {:id \"Long Nap!\"})")).unwrap_err();
+    let error = lower(&workflow("^{:id \"Long Nap!\"} (wf/delay 5)")).unwrap_err();
     assert!(
         matches!(&error, LowerError::StepId { id, nearest, .. }
             if id == "Long Nap!" && nearest == "long-nap"),
@@ -246,15 +244,15 @@ fn a_step_takes_its_id_and_name_from_the_options_or_its_binding() {
 fn a_step_is_never_named_as_a_construct_that_is_no_step() {
     for (body, expected) in [
         (
-            "(try (fn [] (wf/delay 1 {:id \"try-it\"})) (fn [e] (wf/delay 2 {:id \"recover\"})))",
+            "(try (fn [] ^{:id \"try-it\"} (wf/delay 1)) (fn [e] ^{:id \"recover\"} (wf/delay 2)))",
             vec!["try e", "Delay try-it", "Delay recover"],
         ),
         (
-            "(let [kept (try (fn [] (wf/delay 1 {:id \"try-it\"})) (fn [e] (wf/delay 2 {:id \"recover\"})))] kept)",
+            "(let [kept (try (fn [] ^{:id \"try-it\"} (wf/delay 1)) (fn [e] ^{:id \"recover\"} (wf/delay 2)))] kept)",
             vec!["try e", "Delay try-it", "Delay recover"],
         ),
         (
-            "(if (:a data) (try (fn [] (wf/delay 1 {:id \"try-it\"})) (fn [e] (wf/delay 2 {:id \"recover\"}))) (wf/delay 3))",
+            "(if (:a data) (try (fn [] ^{:id \"try-it\"} (wf/delay 1)) (fn [e] ^{:id \"recover\"} (wf/delay 2))) (wf/delay 3))",
             vec!["try e", "Delay try-it", "Delay recover", "Delay delay"],
         ),
     ] {
@@ -273,7 +271,7 @@ fn a_step_is_never_named_as_a_construct_that_is_no_step() {
                 .span(step)
                 .unwrap_or_else(|| panic!("{body}: no `{step}`"));
             assert!(
-                source[span.start..span.end].starts_with("(wf/delay"),
+                source[span.start..span.end].contains("(wf/delay"),
                 "{body}: `{step}` is not a call"
             );
         }
@@ -382,7 +380,8 @@ fn lower_with_twice(body: &str) -> Result<GExpr, LowerError> {
 #[test]
 fn an_embedder_s_form_takes_a_call_no_effect_is_declared_for() {
     let lowered =
-        lower_with_twice("(flow/twice (fn [n] (store/get-order {:id n})) {:id \"both\"})").unwrap();
+        lower_with_twice("^{:id \"both\"} (flow/twice (fn [n] (store/get-order {:id n})))")
+            .unwrap();
     // The form's step, and its function's body in it twice: the same step, two sites.
     assert_eq!(
         outline(&lowered),
@@ -408,7 +407,7 @@ fn an_embedder_s_form_takes_a_call_no_effect_is_declared_for() {
 #[test]
 fn with_no_form_to_take_it_a_function_is_refused_and_so_is_an_unknown_call() {
     let error = lower(&workflow(
-        "(store/get-order {:id 1} {:on-error (fn [e] 0)})",
+        "^{:on-error (fn [e] 0)} (store/get-order {:id 1})",
     ))
     .unwrap_err();
     assert!(matches!(error, LowerError::Arguments { .. }), "{error}");
@@ -485,7 +484,7 @@ fn a_reserved_id_is_never_a_step_s() {
     );
     for named in [
         "(let [start (control/start {:workflowId \"w\"})] start)",
-        "(wf/log :info \"a\" {:id \"finish\"})",
+        "^{:id \"finish\"} (wf/log :info \"a\")",
     ] {
         let refused = lower(&source(named)).unwrap_err();
         assert!(
@@ -499,4 +498,24 @@ fn a_reserved_id_is_never_a_step_s() {
             "{refused}"
         );
     }
+}
+
+#[test]
+fn future_binding_names_normalize_to_step_ids_and_unwrap_try() {
+    let source = workflow(
+        "(let [order_info (future (store/get-order {:id 1}))\n\
+               safe_order (future (try (fn [] (store/get-order {:id 2})) (fn [e] {:err e})))]\n\
+           [@order_info @safe_order])",
+    );
+    let lowered = lower(&source).unwrap();
+    assert_eq!(
+        outline(&lowered),
+        [
+            "store/get-order order-info",
+            "store/get-order",
+            "try e",
+            "store/get-order safe-order",
+            "store/get-order",
+        ]
+    );
 }

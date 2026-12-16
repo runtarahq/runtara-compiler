@@ -156,15 +156,13 @@ macro_rules! for_each_operator {
             TimeBetween "time-between" => time_between,
             TimeRound "time-round" => time_round,
             TimeField "time-field" => time_field,
-            JournalRandDouble "journal-rand-double" => journal_rand_double,
-            JournalRandInt "journal-rand-int" => journal_rand_int,
-            JournalRandomUuid "journal-random-uuid" => journal_random_uuid,
             First "first" => first,
             Second "second" => second,
             NumEq "==" => num_eq,
             PrStr "pr-str" => pr_str,
             NoMatchingClause "no-matching-clause" => no_matching_clause,
             Deref "deref" => deref,
+            RaiseUnread "raise-unread" => raise_unread,
             SetPred "set-pred" => set_pred,
             CollPred "coll-pred" => coll_pred,
             IntegerPred "integer-pred" => integer_pred,
@@ -375,7 +373,40 @@ pub fn str(vals: Vec<RValue>) -> Res {
 
 /// `deref`.
 pub fn deref(vals: Vec<RValue>) -> Res {
-    Ok(arg(&vals, 0))
+    if vals.len() != 1 {
+        return Err(invalid(
+            "deref",
+            format!("expected 1 argument, got {}", vals.len()),
+        ));
+    }
+    match vals.into_iter().next().unwrap() {
+        RValue::DeferredError(deferred) => Err(raised(&deferred.raise())),
+        v => Ok(v),
+    }
+}
+
+/// `raise-unread`: at the end of a `let`, one of its futures. A failure no `@` has raised is
+/// raised here; anything else gives `nil`.
+pub fn raise_unread(vals: Vec<RValue>) -> Res {
+    if vals.len() != 1 {
+        return Err(invalid(
+            "future",
+            format!("expected 1 argument, got {}", vals.len()),
+        ));
+    }
+    match vals.into_iter().next().unwrap() {
+        RValue::DeferredError(deferred) if !deferred.was_raised() => Err(raised(&deferred.raise())),
+        _ => Ok(RValue::Nil),
+    }
+}
+
+/// A failure raised with `error`, as `fail` raises it. An error that has no stored form is
+/// refused instead.
+fn raised(error: &RValue) -> OpError {
+    match value::encode_exact(error) {
+        Ok(error) => OpError::Raised(error),
+        Err(refused) => invalid("fail", refused.0),
+    }
 }
 
 /// `no-matching-clause`.
@@ -1322,34 +1353,16 @@ pub fn time_field(vals: Vec<RValue>) -> Res {
     }
 }
 
-/// `journal-rand-double`.
-pub fn journal_rand_double(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::random::rand_double(&vals)
-}
-
-/// `journal-rand-int`.
-pub fn journal_rand_int(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::random::rand_int(&vals)
-}
-
-/// `journal-random-uuid`.
-pub fn journal_random_uuid(vals: Vec<RValue>) -> Res {
-    json_form(&vals)?;
-    crate::random::random_uuid(&vals)
-}
-
 /// `fail`: raise the argument as an error. It never gives a value.
 pub fn fail(vals: Vec<RValue>) -> Res {
-    Err(OpError::Raised(value::encode_exact(&arg(&vals, 0))))
+    Err(raised(&arg(&vals, 0)))
 }
 
 // ============================================================================
 // What the operators share
 // ============================================================================
 
-/// The functions of `runtara.time`, `str/split`, `str/replace` and the random derivations take
+/// The functions of `runtara.time`, `str/split` and `str/replace` take
 /// only values that have a JSON form: an argument with none (an integer beyond 64 bits, a map
 /// whose keys collide as JSON) is refused, whether or not the function would read it.
 fn json_form(vals: &[RValue]) -> Result<(), OpError> {
@@ -1912,7 +1925,7 @@ mod tests {
         let functions: HashSet<_> = Op::ALL.iter().map(|op| op.function_name()).collect();
         assert_eq!(names.len(), Op::ALL.len());
         assert_eq!(functions.len(), Op::ALL.len());
-        assert_eq!(Op::ALL.len(), 105);
+        assert_eq!(Op::ALL.len(), 103);
     }
 
     #[test]

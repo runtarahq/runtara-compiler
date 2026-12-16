@@ -242,20 +242,20 @@ fn unrelated_operators_do_not_pull_each_other_in_when_pruned() {
         validate(&linked.bytes);
         linked
     };
-    let uuid = link_one_op("rt_op_journal_random_uuid");
+    let str_op = link_one_op("rt_op_str");
     let time_parse = link_one_op("rt_op_time_parse");
-    // `journal-random-uuid` must not pull in `runtara.time` (`jiff`), and individual
+    // `str` must not pull in `runtara.time` (`jiff`), and individual
     // `time/*` operators must not pull each other in either.
     assert!(
-        uuid.kept_functions + 150 < time_parse.kept_functions,
-        "journal_random_uuid kept {} funcs vs time_parse {} funcs",
-        uuid.kept_functions,
+        str_op.kept_functions + 150 < time_parse.kept_functions,
+        "str kept {} funcs vs time_parse {} funcs",
+        str_op.kept_functions,
         time_parse.kept_functions
     );
     assert!(
-        uuid.runtime_code_bytes + 30_000 < time_parse.runtime_code_bytes,
-        "journal_random_uuid kept {} bytes vs time_parse {} bytes",
-        uuid.runtime_code_bytes,
+        str_op.runtime_code_bytes + 30_000 < time_parse.runtime_code_bytes,
+        "str kept {} bytes vs time_parse {} bytes",
+        str_op.runtime_code_bytes,
         time_parse.runtime_code_bytes
     );
     let time_round = link_one_op("rt_op_time_round");

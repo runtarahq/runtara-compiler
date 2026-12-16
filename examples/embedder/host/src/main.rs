@@ -42,7 +42,7 @@ const WORKFLOW: &str = r#"
   (let [ticket (ids/next {})
         price (shop/price {:sku (:sku data)})
         _     (wf/log :info (str "priced " (:sku data)))
-        stock (shop/stock {:sku (:sku data)} {:fallback (fn [err] {:left 0 :why (:code err)})})
+        stock ^{:fallback (fn [err] {:left 0 :why (:code err)})} (shop/stock {:sku (:sku data)})
         road  (freight/road {:grams (:grams data)})
         air   (freight/air {:grams (:grams data)})]
     {:ticket ticket
@@ -105,8 +105,6 @@ fn effect(name: &str, module: &str, import: &str, positional: &[&str]) -> Effect
         positional: positional.iter().map(|name| (*name).to_string()).collect(),
         kind: None,
         clock: false,
-        may_suspend: false,
-        operation_scoped: false,
         starts_run: None,
     }
 }

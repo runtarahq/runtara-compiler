@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value;
 
-use crate::ast::{Expr, LetPattern, MapKey, PathExpr};
-use crate::kernel::{Control, KExpr, Lit, expand_expr};
+use crate::ast::{Expr, LetPattern, LispHelper, MapKey};
+use crate::kernel::{Control, KExpr, Lit, expand_expr, expand_expr_with_helpers};
 use crate::pure_expr::{PureExprIr, PureExprOp, PureLetBinding, PureLetPattern};
 
 /// Why an expression has no pure lowering: it contains an effectful form.
@@ -21,9 +21,8 @@ pub struct EffectfulInPureContext {
     pub form: &'static str,
 }
 
-/// Resolves a path whose root is not a local of the expression (`data`, `variables`, a step
-/// binding, ...) to the IR that reads it.
-pub type ResolvePath<'a> = dyn Fn(&PathExpr) -> PureExprIr + 'a;
+/// Resolves a free variable name (`data`, `variables`, a step binding, ...) to the IR that reads it.
+pub type ResolvePath<'a> = dyn Fn(&str) -> PureExprIr + 'a;
 
 /// The name of the effectful form `expr` is, if it is one.
 pub fn effectful_form_name(expr: &Expr) -> Option<&'static str> {
@@ -36,7 +35,7 @@ pub fn kernel_form_name(expr: &KExpr) -> Option<&'static str> {
         KExpr::Control(Control::Parallel(_)) => "future",
         KExpr::Control(Control::Try { .. }) => "try",
         KExpr::Control(Control::Split(_)) => "mapv",
-        KExpr::Control(Control::While(_)) => "loop",
+        KExpr::Control(Control::Loop(_)) => "loop",
         KExpr::Effect(_) => "a call of an effect",
         _ => return None,
     })
@@ -51,7 +50,17 @@ pub fn expr_to_pure_ir(
     resolve: &ResolvePath<'_>,
     locals: &HashSet<String>,
 ) -> Lowered {
-    kernel_to_pure_ir(&expand_expr(expr), resolve, locals)
+    expr_to_pure_ir_with_helpers(expr, &[], resolve, locals)
+}
+
+/// Lower a pure surface expression with file-local `defn-` helpers.
+pub fn expr_to_pure_ir_with_helpers(
+    expr: &Expr,
+    helpers: &[LispHelper],
+    resolve: &ResolvePath<'_>,
+    locals: &HashSet<String>,
+) -> Lowered {
+    kernel_to_pure_ir(&expand_expr_with_helpers(expr, helpers), resolve, locals)
 }
 
 /// The IR of a literal.
@@ -97,7 +106,7 @@ pub fn kernel_to_pure_ir(
     };
     Ok(match expr {
         KExpr::Lit(lit) => lit_to_pure_ir(lit),
-        KExpr::Ref(name) => path_to_pure_ir(&PathExpr::from_symbol(name), resolve, locals),
+        KExpr::Ref(name) => var_to_pure_ir(name, resolve, locals),
         KExpr::Vector(items) => PureExprIr::Vector {
             items: lower_all(items, locals)?,
         },
@@ -118,7 +127,6 @@ pub fn kernel_to_pure_ir(
                 })
                 .collect::<Result<_, _>>()?,
         },
-        KExpr::Helper { inlined, .. } => lower(&inlined.node, locals)?,
         KExpr::Pure { op, args } => PureExprIr::Call {
             op: op.to_pure_expr_op(),
             args: lower_all(args, locals)?,
@@ -166,7 +174,7 @@ pub fn kernel_to_pure_ir(
         } => {
             let params: Vec<String> = f.params.iter().map(|p| p.node.clone()).collect();
             let mut inner = locals.clone();
-            inner.extend(params.iter().cloned());
+            inner.extend(params.iter().filter(|p| p.as_str() != "_").cloned());
             let body = Box::new(lower(&f.body.node, &inner)?);
             let collection = Box::new(lower(&collection.node, locals)?);
             PureExprIr::Coll {
@@ -212,14 +220,21 @@ pub fn let_pattern_to_pure_ir(
     locals: &mut HashSet<String>,
 ) -> Result<PureLetPattern, EffectfulInPureContext> {
     Ok(match pattern {
-        LetPattern::Wildcard => PureLetPattern::Wildcard,
+        LetPattern::Wildcard(_) => PureLetPattern::Wildcard,
         LetPattern::Ident(s) => {
-            locals.insert(s.node.clone());
+            if s.node != "_" {
+                locals.insert(s.node.clone());
+            }
             PureLetPattern::Ident {
                 name: s.node.clone(),
             }
         }
-        LetPattern::Keys { keys, defaults } => {
+        LetPattern::Keys {
+            keys,
+            defaults,
+            as_name,
+            ..
+        } => {
             // Defaults see the scope before the pattern binds anything.
             let mut ir_defaults = BTreeMap::new();
             for (k, def_expr) in defaults {
@@ -228,19 +243,32 @@ pub fn let_pattern_to_pure_ir(
                     kernel_to_pure_ir(&def_expr.node, resolve, locals)?,
                 );
             }
+            if let Some(a) = as_name
+                && a.node != "_"
+            {
+                locals.insert(a.node.clone());
+            }
             let keys = keys
                 .iter()
                 .map(|k| {
-                    locals.insert(k.node.clone());
+                    if k.node != "_" {
+                        locals.insert(k.node.clone());
+                    }
                     k.node.clone()
                 })
                 .collect();
             PureLetPattern::Keys {
                 keys,
                 defaults: ir_defaults,
+                as_name: as_name.as_ref().map(|a| a.node.clone()),
             }
         }
-        LetPattern::Vector { items, rest } => {
+        LetPattern::Vector {
+            items,
+            rest,
+            as_name,
+            ..
+        } => {
             let mut ir_items = Vec::with_capacity(items.len());
             for item in items {
                 ir_items.push(let_pattern_to_pure_ir(item, resolve, locals)?);
@@ -249,28 +277,28 @@ pub fn let_pattern_to_pure_ir(
                 Some(r) => Some(Box::new(let_pattern_to_pure_ir(r, resolve, locals)?)),
                 None => None,
             };
+            if let Some(a) = as_name
+                && a.node != "_"
+            {
+                locals.insert(a.node.clone());
+            }
             PureLetPattern::Vector {
                 items: ir_items,
                 rest,
+                as_name: as_name.as_ref().map(|a| a.node.clone()),
             }
         }
     })
 }
 
-fn path_to_pure_ir(
-    p: &PathExpr,
-    resolve: &ResolvePath<'_>,
-    locals: &HashSet<String>,
-) -> PureExprIr {
-    if !locals.contains(&p.root) {
-        return resolve(p);
-    }
-    get_chain(
+fn var_to_pure_ir(name: &str, resolve: &ResolvePath<'_>, locals: &HashSet<String>) -> PureExprIr {
+    if locals.contains(name) {
         PureExprIr::Local {
-            name: p.root.clone(),
-        },
-        &p.segments,
-    )
+            name: name.to_string(),
+        }
+    } else {
+        resolve(name)
+    }
 }
 
 /// `base` followed by a `get` per path segment: a numeric segment indexes a vector, any other is

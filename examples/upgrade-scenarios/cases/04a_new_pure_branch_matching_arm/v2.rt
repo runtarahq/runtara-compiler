@@ -10,8 +10,8 @@
   ;; New pure guard before the wait: for normal amounts, replay takes the same arm as v1.
   (let [fraud? (> (:amount data) 10000)
         charge (if fraud?
-                 (crm/flag-review {:amount (:amount data)} {:id "flag-fraud"})
-                 (billing/charge {:amount (:amount data)} {:id "charge-deposit"}))
-        _      (wf/delay 86400000 {:id "wait-ship"})
-        ship   (shipping/create {:charge (:chargeId charge)} {:id "create-shipment"})]
+                 ^{:id "flag-fraud"} (crm/flag-review {:amount (:amount data)})
+                 ^{:id "charge-deposit"} (billing/charge {:amount (:amount data)}))
+        _      ^{:id "wait-ship"} (wf/delay 86400000)
+        ship   ^{:id "create-shipment"} (shipping/create {:charge (:chargeId charge)})]
     {:fraud fraud? :charge (:chargeId charge) :shipment (:trackingId ship)}))

@@ -121,6 +121,7 @@ impl FormCall<'_> {
             effect: self.effect.clone(),
             input: Box::new(input),
             options: (!options.is_empty()).then(|| Box::new(GExpr::Entries { entries: options })),
+            span: Some(self.at),
         }))
     }
 

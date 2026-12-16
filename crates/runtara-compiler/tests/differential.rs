@@ -353,8 +353,8 @@ fn bounded_parallelism_with_suspension_caps_in_flight_items() {
 fn nested_parallel_forms_with_start_and_suspension_complete_and_replay() {
     let src = r#"(ns t (:require [runtara.core :as wf] [store :as store]))
 (defn run [data]
-  (let [a (future (let [x (:v (store/get-order {:id 1} {:id "one"}))]
-                    (+ x (:v (store/get-order {:id 2} {:id "two"})))))
+  (let [a (future (let [x (:v ^{:id "one"} (store/get-order {:id 1}))]
+                    (+ x (:v ^{:id "two"} (store/get-order {:id 2})))))
         b (future (pmap (fn [id] (:v (store/get-order {:id id}))) [10 20]))]
     {:a @a :b @b}))
 "#;
@@ -475,13 +475,10 @@ fn mixed_start_and_non_start_effects_exercise_rt_effect_deferred() {
                     data_type: None,
                     required: true,
                 }],
-                output: None,
             },
             positional: Vec::new(),
             kind: None,
             clock: false,
-            may_suspend: false,
-            operation_scoped: false,
             starts_run: None,
         })
         .unwrap();
@@ -493,15 +490,10 @@ fn mixed_start_and_non_start_effects_exercise_rt_effect_deferred() {
                 call: ImportName::new("effects", "mail/send"),
                 start: None,
             },
-            signature: EffectSignature {
-                inputs: Vec::new(),
-                output: None,
-            },
+            signature: EffectSignature { inputs: Vec::new() },
             positional: Vec::new(),
             kind: None,
             clock: false,
-            may_suspend: false,
-            operation_scoped: false,
             starts_run: None,
         })
         .unwrap();
@@ -534,10 +526,10 @@ fn mixed_start_and_non_start_effects_exercise_rt_effect_deferred() {
 fn durable_replay_with_start_waves_never_double_puts_store_keys() {
     let src = r#"(ns t (:require [runtara.core :as wf] [store :as store]))
 (defn run [data]
-  (let [a (future (let [x (:v (store/get-order {:id 1} {:id "one"}))]
+  (let [a (future (let [x (:v ^{:id "one"} (store/get-order {:id 1}))]
                     (+ x (or (wf/delay 1) 0))))
-        b (future (let [y (:v (store/get-order {:id 2} {:id "two"}))]
-                    (+ y (:v (store/get-order {:id 3} {:id "three"})))))]
+        b (future (let [y (:v ^{:id "two"} (store/get-order {:id 2}))]
+                    (+ y (:v ^{:id "three"} (store/get-order {:id 3})))))]
     (+ @a @b)))
 "#;
     let engine = Engine::default();

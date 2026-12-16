@@ -58,12 +58,14 @@ fn echo_step(step_id: &str, effect: &str, arg: GExpr) -> GExpr {
             effect: Some(effect.to_string()),
             name: None,
             id_from: IdFrom::Name,
+            span: None,
         }),
         handler: None,
         body: Box::new(GExpr::Effect(EffectCall {
             effect: EffectName::parse(effect).expect("valid effect"),
             input: Box::new(GExpr::map([("v", arg)])),
             options: None,
+            span: None,
         })),
     }
 }
@@ -186,12 +188,17 @@ fn arb_program() -> impl Strategy<Value = GExpr> {
                         pattern: GPattern::Ident {
                             name: "dead_ok".to_string(),
                         },
-                        value: GExpr::GetKey {
-                            key: "missing".to_string(),
-                            target: Box::new(GExpr::Ref {
-                                path: "data".to_string(),
-                            }),
-                            default: Some(Box::new(lit_i64(7))),
+                        value: GExpr::Call {
+                            op: PureExprOp::Get,
+                            args: vec![
+                                GExpr::Ref {
+                                    path: "data".to_string(),
+                                },
+                                GExpr::Kw {
+                                    name: "missing".to_string(),
+                                },
+                                lit_i64(7),
+                            ],
                         },
                     }
                 };
@@ -217,11 +224,13 @@ fn arb_program() -> impl Strategy<Value = GExpr> {
                                     ("b".to_string(), vec_default),
                                     ("unused_k".to_string(), lit_i64(99)),
                                 ]),
+                                as_name: None,
                             },
                         ],
                         rest: Some(Box::new(GPattern::Ident {
                             name: "rest_v".to_string(),
                         })),
+                        as_name: None,
                     },
                     value: GExpr::Vector {
                         items: vec![
@@ -245,17 +254,22 @@ fn arb_program() -> impl Strategy<Value = GExpr> {
                 let step2 = if use_parallel {
                     GExpr::Parallel {
                         bodies: vec![
-                            ("p1".to_string(), echo_step("p1", "echo/a", p2)),
-                            (
-                                "p2".to_string(),
-                                echo_step(
+                            runtara_lisp_forms::ParallelBody {
+                                name: "p1".to_string(),
+                                body: echo_step("p1", "echo/a", p2),
+                                defer_error: false,
+                            },
+                            runtara_lisp_forms::ParallelBody {
+                                name: "p2".to_string(),
+                                body: echo_step(
                                     "p2",
                                     "echo/b",
                                     GExpr::Local {
                                         name: if use_inner_b { "b" } else { "a" }.to_string(),
                                     },
                                 ),
-                            ),
+                                defer_error: false,
+                            },
                         ],
                     }
                 } else {
@@ -312,12 +326,16 @@ fn arb_program() -> impl Strategy<Value = GExpr> {
                         step: None,
                         handler: Some(Handler {
                             error: "err".to_string(),
-                            body: Box::new(GExpr::GetKey {
-                                key: "message".to_string(),
-                                target: Box::new(GExpr::Local {
-                                    name: "err".to_string(),
-                                }),
-                                default: None,
+                            body: Box::new(GExpr::Call {
+                                op: PureExprOp::Get,
+                                args: vec![
+                                    GExpr::Local {
+                                        name: "err".to_string(),
+                                    },
+                                    GExpr::Kw {
+                                        name: "message".to_string(),
+                                    },
+                                ],
                             }),
                         }),
                         body: Box::new(core),

@@ -53,7 +53,6 @@ fn arb_valid_tables() -> impl Strategy<Value = Tables> {
                     path,
                     parent,
                     id_from: if named { IdFrom::Name } else { IdFrom::Derived },
-                    continuation_of: None,
                     result_used,
                     caught,
                 });
@@ -124,7 +123,6 @@ proptest! {
             path,
             parent: None,
             id_from: IdFrom::Name,
-            continuation_of: None,
             result_used: true,
             caught: false,
         };
