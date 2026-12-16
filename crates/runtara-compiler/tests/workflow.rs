@@ -1181,11 +1181,31 @@ fn recorded_effect_replays_before_required_input_check() {
     // With the in-progress effect record `order_e0` already in the store (no group record `order`),
     // replay uses the recorded outcome before `required::check` runs.
     let mut host = Host::default();
-    let rec = runtara_plug_durable::encode_value("store/get-order", br#"{"total":99}"#);
+    let rec = runtara_plug_durable::encode_value("store/get-order", br#"{"~m":[["total",99]]}"#);
     host.store.insert(b"order_e0".to_vec(), rec);
     let (ended, host) = run_once(&c, host, json!({}));
     assert_eq!(ended, Ended::Value(json!(99)));
     assert!(host.calls.is_empty());
+
+    // A record holds the exact encoding, an effect's as a step's: one in the import's plain
+    // JSON does not read, and the run stops.
+    let mut host = Host::default();
+    let rec = runtara_plug_durable::encode_value("store/get-order", br#"{"total":99}"#);
+    host.store.insert(b"order_e0".to_vec(), rec);
+    let (ended, _) = run_once(&c, host, json!({}));
+    match ended {
+        Ended::Aborted(val) => assert_eq!(val["code"], "RECORD_FORMAT_INCOMPATIBLE", "{val}"),
+        other => panic!("expected an abort, got {other:?}"),
+    }
+
+    // What an import answers is recorded in the exact encoding.
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Value(json!({"total": 7})));
+    let (ended, host) = run_once(&c, host, json!({"id": 1}));
+    assert_eq!(ended, Ended::Value(json!(7)));
+    let record = host.store.get(b"order_e0".as_slice()).unwrap();
+    let view = runtara_plug_durable::decode_record(record).unwrap();
+    assert_eq!(view.payload, br#"{"~m":[["total",7]]}"#);
 }
 
 #[test]
@@ -1351,7 +1371,7 @@ fn corrupt_payload_inside_valid_v1_envelope_aborts_past_try() {
     let effects = declarations(&["store/get-order"], &[]);
     let c = compiled_with(guarded_source, &effects, durable_runtime_bytes());
 
-    // Valid v1 envelope + matching provenance, but corrupt payload on group value,
+    // Valid envelope + matching provenance, but corrupt payload on group value,
     // group error, and site value must all fail closed with Abort (bypassing `try`).
     let bad_records = [
         (

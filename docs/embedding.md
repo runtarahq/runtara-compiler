@@ -254,10 +254,10 @@ always give what running them in order gives. Whether their calls overlap is
 the embedder's choice: they do where effects have a `start` import.
 
 A future's failure is raised where `@` reads it, and a handler there may
-catch it. A future that nothing in its `let` reads is read once the `let`
-has its value: its failure fails the `let` there, after what the `let`
-did, and validation warns of it (`W098`). A future read only on a path the
-run does not take is not read, and its failure is not raised.
+catch it. A failure no `@` raised during the run, because nothing reads the
+future or the run took no path that does, is raised once the `let` has its
+value: it fails the `let` there, after what the `let` did. Validation warns
+of a future nothing reads (`W098`).
 
 - A **start import** has the call import's parameters without `out`, and
   returns a ticket: a 32-bit integer the host chooses.
@@ -285,9 +285,11 @@ run does not take is not read, and its failure is not raised.
 ### Deadlines
 
 `^{:timeout-ms n}` on a `loop`, a `future`, or a mapping form over an effect is a
-deadline around it. `n` is a positive whole number of milliseconds: `0` or
-less is refused when the deadline is entered, before any call under it, and
-validation refuses a constant one (`E147`).
+deadline around it. `n` is a positive whole number of milliseconds. One
+written as a literal is checked when the program is parsed, as any option's
+literal is; validation refuses a constant it can fold (`E147`); one computed
+as the program runs is refused when the deadline is entered, before any call
+under it.
 
 - On entry the module calls the effect declared as the clock, as it calls
   any effect, and adds `n`: that is the expiry. Under a durable plug the
@@ -380,11 +382,16 @@ module's two imports are that store:
   and length at `out`; 0 when it has not;
 - `put(key: i32, key_len: i32, value: i32, value_len: i32)`.
 
-Each record is stored in a versioned binary envelope (version `1`):
+Each record is stored in a versioned binary envelope (version `2`):
 `[version: u8][kind: u8 ('v'|'e'|'s')][meta_len: u16 LE][meta: UTF-8][payload]`,
 where `meta` carries provenance (the effect name for an effect site, or
 `"{kind}:{effect}"` for a group when `effect` is present and differs from
-`kind`, else `kind`) and kind
+`kind`, else `kind`) and `payload` is the value or the error in the
+runtime's exact encoding, an effect's as a step's: JSON in which a map is
+`{"~m": [[key, value], ...]}`, a set `{"~s": [...]}`, an integer beyond 64
+bits `{"~n": "digits"}`, and a whole double beyond 2^53 `{"~f": n}`. The
+runtime reads the JSON an import answered once, as it arrives, so a plug
+is given and records the exact encoding. Kind
 `'s'` marks a skipped step whose value is `nil`. `Durable` fails closed
 with `Abort` (`RECORD_FORMAT_INCOMPATIBLE` or
 `RECORD_PROVENANCE_MISMATCH`) if a stored record is empty, unversioned,
@@ -638,10 +645,9 @@ A workflow using any of these does not compile, and says so:
 - metadata options other than those accepted by the form (`:id`, `:name`,
   and embedder options on effect calls; `:id`, `:name`, `:parallelism`,
   `:timeout-ms` on mapping forms `mapv`, `pmap`, and `map-indexed`; `:id`,
-  `:name`, and `:timeout-ms` on `loop` and `future`; on a pure `loop` or
-  `mapv`, which is no step, `:id`, `:name` and `:parallelism` parse and
-  emit a validation warning `W008`, and `:timeout-ms` does not parse;
-  metadata anywhere else does not parse);
+  `:name`, and `:timeout-ms` on `loop` and `future`; a `loop` or mapping
+  form that calls no effect is no step, and takes no metadata, as no other
+  form that is no step does);
 - an `:id` on a `future` whose body is one step that has an `:id` of its
   own: the future is that step, and its ID is given once;
 - a function as an argument or an option of a call that no form of the

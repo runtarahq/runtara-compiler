@@ -340,6 +340,9 @@ pub enum PureOp {
     /// `@x` / `(deref x)` of a future bound in the same `let`: the future's value. Only the
     /// parser makes it, around a future's name.
     Deref,
+    /// At the end of a `let` with futures, one of them: its failure, if no `@` raised it, is
+    /// raised there; anything else gives `nil`. Internal; no symbol names it.
+    RaiseUnread,
     SetPred,
     CollPred,
     IntegerPred,
@@ -451,6 +454,7 @@ impl PureOp {
         Self::PrStr,
         Self::NoMatchingClause,
         Self::Deref,
+        Self::RaiseUnread,
         Self::SetPred,
         Self::CollPred,
         Self::IntegerPred,
@@ -557,6 +561,7 @@ impl PureOp {
             Self::PrStr => "pr-str",
             Self::NoMatchingClause => "case",
             Self::Deref => "deref",
+            Self::RaiseUnread => "future",
             Self::SetPred => "set?",
             Self::CollPred => "coll?",
             Self::IntegerPred => "integer?",
@@ -995,6 +1000,7 @@ impl PureOp {
             Self::PrStr => E::PrStr,
             Self::NoMatchingClause => E::NoMatchingClause,
             Self::Deref => E::Deref,
+            Self::RaiseUnread => E::RaiseUnread,
             Self::SetPred => E::SetPred,
             Self::CollPred => E::CollPred,
             Self::IntegerPred => E::IntegerPred,
@@ -1510,17 +1516,6 @@ pub struct SplitExpr {
     pub body: Box<Spanned<Expr>>,
 }
 
-/// The options of `^{...}` metadata on a form that is not a step (a pure mapping form): they
-/// have no effect, and are kept as written.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnusedMeta {
-    /// The span of the outermost `^{...}` map.
-    pub span: Span,
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub parallelism: Option<Parallelism>,
-}
-
 /// `(loop [binding init ...] body)`. Each `recur` in tail position starts the next iteration
 /// with new bindings; any other tail value is the loop's value.
 ///
@@ -1614,9 +1609,6 @@ pub enum Expr {
         body: Box<Spanned<Expr>>,
         collection: Box<Spanned<Expr>>,
         init: Option<Box<Spanned<Expr>>>,
-        /// `^{...}` metadata written on a pure `mapv`/`pmap`/`map-indexed`: it has no effect,
-        /// and is kept so validation can warn of it and the formatter can write it back.
-        unused_meta: Option<UnusedMeta>,
     },
 
     // Structured control flow

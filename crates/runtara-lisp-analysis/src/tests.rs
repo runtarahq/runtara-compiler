@@ -925,38 +925,33 @@ fn reads_inside_a_step_in_a_pure_position_are_not_dropped() {
 }
 
 #[test]
-fn formatting_keeps_metadata_on_a_pure_mapping_form() {
-    let src = "(ns t.a)\n\n(defn run [data]\n  ^{:id \"m\" :name \"M\" :parallelism 2} (mapv (fn [x] (inc x)) [1 2]))\n";
-    let wf = parse_workflow(src).unwrap();
-    let out = format_workflow(&wf);
-    assert!(
-        out.contains(r#"^{:id "m" :name "M" :parallelism 2}"#),
-        "{out}"
-    );
-    let again = format_workflow(&parse_workflow(&out).unwrap());
-    assert_eq!(again, out);
-    // The warning survives formatting.
-    let codes: Vec<String> = validate_workflow(&parse_workflow(&out).unwrap(), None)
-        .into_iter()
-        .map(|d| d.code)
-        .collect();
-    assert!(codes.iter().any(|c| c == "W008"), "{codes:?}");
-}
-
-#[test]
-fn a_deadline_of_no_time_is_e147() {
-    for body in [
-        r#"^{:timeout-ms 0} (loop [i 0] (let [r (crm/poll {:i i})] (if (:done r) i (recur (inc i)))))"#,
-        r#"(let [r ^{:timeout-ms 0} (future (crm/fetch {:id 1}))] @r)"#,
-        r#"^{:timeout-ms 0} (mapv (fn [x] (crm/fetch {:id x})) [1 2])"#,
-    ] {
+fn a_deadline_of_no_time_is_refused_where_it_can_be_seen() {
+    let check = |body: &str| {
         let src = format!("(ns t.d (:require [crm :as crm]))\n(defn run [data]\n  {body})");
-        let wf = parse_workflow(&src).unwrap_or_else(|d| panic!("{body}: {d}"));
-        let codes: Vec<String> = validate_workflow(&wf, None)
-            .into_iter()
-            .map(|d| d.code)
-            .collect();
-        assert!(codes.iter().any(|c| c == "E147"), "{body}: {codes:?}");
+        parse_workflow(&src).map(|wf| {
+            validate_workflow(&wf, None)
+                .into_iter()
+                .map(|d| d.code)
+                .collect::<Vec<String>>()
+        })
+    };
+    let forms = [
+        r#"^{:timeout-ms T} (loop [i 0] (let [r (crm/poll {:i i})] (if (:done r) i (recur (inc i)))))"#,
+        r#"(let [r ^{:timeout-ms T} (future (crm/fetch {:id 1}))] @r)"#,
+        r#"^{:timeout-ms T} (mapv (fn [x] (crm/fetch {:id x})) [1 2])"#,
+    ];
+    for form in forms {
+        // A literal is the parser's to check, as any option's literal is.
+        for literal in ["0", "-5", "1.5", "\"100\"", "nil"] {
+            let err = check(&form.replace('T', literal)).unwrap_err();
+            assert_eq!(err.code, "L023", "{form} {literal}: {err}");
+        }
+        // A constant validation folds is validation's.
+        let codes = check(&form.replace('T', "(- 5 5)")).unwrap();
+        assert!(codes.iter().any(|c| c == "E147"), "{form}: {codes:?}");
+        // One known only when the program runs is the runtime's.
+        let codes = check(&form.replace('T', "(:ms data)")).unwrap();
+        assert!(!codes.iter().any(|c| c == "E147"), "{form}: {codes:?}");
     }
 }
 
@@ -1438,13 +1433,11 @@ fn pmap_and_metadata_make_a_split_and_format_stably() {
     .unwrap_err();
     assert_eq!(err.code, "L021", "{err}");
 
-    // Metadata on a pure `mapv` parses and emits a validation warning `W008`, while
-    // metadata on non-step expressions like `(+ 1 2)` is refused at parse time.
-    let pure_mapv = parse_workflow(&wrap("^{:parallelism 2} (mapv inc [1 2])")).unwrap();
-    let diags = validate_workflow(&pure_mapv, None);
-    assert!(diags.iter().any(|d| d.code == "W008"), "{diags:#?}");
-    let err = parse_workflow(&wrap("^{:id \"x\"} (+ 1 2)")).unwrap_err();
-    assert_eq!(err.code, "L010", "{err}");
+    // Metadata on a pure `mapv` is refused, as on any form that is no step, like `(+ 1 2)`.
+    for body in ["^{:parallelism 2} (mapv inc [1 2])", "^{:id \"x\"} (+ 1 2)"] {
+        let err = parse_workflow(&wrap(body)).unwrap_err();
+        assert_eq!(err.code, "L010", "{body}: {err}");
+    }
 }
 
 #[test]
@@ -1510,12 +1503,8 @@ fn loop_and_recur_parse_format_project_and_refuse_a_misplaced_recur() {
         runtara_lisp::kernel::expand(&bindings[0].value).node,
         runtara_lisp::kernel::KExpr::Loop { .. }
     ));
-    let pure_with_meta = parse_workflow(&wrap(
-        "^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))",
-    ))
-    .unwrap();
-    let diags = validate_workflow(&pure_with_meta, None);
-    assert!(diags.iter().any(|d| d.code == "W008"), "{diags:#?}");
+    let err = refused("^{:id \"count\"} (loop [i 0] (if (< i 3) (recur (inc i)) i))");
+    assert_eq!(err.code, "L010", "{err}");
     // `recur` only in tail position, with one value per binding.
     let err = refused("(loop [i 0] (let [r (http/http-request {:url \"x\"})] (inc (recur i))))");
     assert_eq!(err.code, "L010", "{err}");

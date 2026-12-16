@@ -99,7 +99,7 @@ proptest! {
         meta in arb_meta(),
         payload in prop::collection::vec(any::<u8>(), 0..64),
         raw in prop::collection::vec(any::<u8>(), 0..128),
-        bad_version in any::<u8>().prop_filter("not v1", |v| *v != RECORD_VERSION),
+        bad_version in any::<u8>().prop_filter("not the current version", |v| *v != RECORD_VERSION),
         bad_kind in any::<u8>().prop_filter("not v/e/s", |k| !matches!(*k, b'v' | b'e' | b's')),
         extra in prop::collection::vec(any::<u8>(), 1..16),
     ) {

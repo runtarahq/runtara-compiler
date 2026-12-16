@@ -335,7 +335,7 @@ export! {
         with(|runtime| match (runtime.raised.take(), runtime.error.take()) {
             // An error the program raised with `fail`, where nothing caught it.
             (Some(Raised::Error(error)), _) => {
-                let text = String::from_utf8_lossy(&bytes_of_error(&error)).into_owned();
+                let text = String::from_utf8_lossy(&json_of_error(&error)).into_owned();
                 runtime.handles.put(RValue::Str(text.into()))
             }
             (None, Some(reason)) => runtime.handles.put(RValue::Str(reason.into())),
@@ -758,9 +758,9 @@ fn refusal_error(reason: &str) -> RValue {
     RValue::Map(map)
 }
 
-/// An error an effect returned, as a value. An object is the error as it is. Anything else
-/// is only a text.
-fn error_of_bytes(bytes: &[u8]) -> RValue {
+/// An error an effect's import returned, as a value. An object is the error as it is.
+/// Anything else is only a text.
+fn error_of_answer(bytes: &[u8]) -> RValue {
     match serde_json::from_slice::<Value>(bytes) {
         Ok(json @ Value::Object(_)) => {
             value::decode_owned(json).unwrap_or_else(|e| refusal_error(&e.0))
@@ -768,6 +768,43 @@ fn error_of_bytes(bytes: &[u8]) -> RValue {
         Ok(Value::String(text)) => refusal_error(&text),
         _ => refusal_error(&String::from_utf8_lossy(bytes)),
     }
+}
+
+/// What an import answered, as the runtime keeps it, a plug is given it and a record holds
+/// it: the value or the error in the exact encoding, as a group's outcome is. The import's
+/// JSON is read once, here; a value that does not read is an error from then on.
+fn answered(status: i32, bytes: Vec<u8>) -> Answer {
+    let outcome = match status {
+        0 => {
+            let read = serde_json::from_slice::<Value>(&bytes)
+                .map_err(|e| format!("an effect's value is not JSON: {e}"))
+                .and_then(|json| value::decode_owned(json).map_err(|e| e.0))
+                .and_then(|v| value::encode_exact_to_string(&v).map_err(|e| e.0));
+            match read {
+                Ok(text) => Outcome::Value(text.into_bytes()),
+                Err(reason) => Outcome::Error(bytes_of_error(&refusal_error(&reason))),
+            }
+        }
+        1 => Outcome::Error(bytes_of_error(&error_of_answer(&bytes))),
+        2 => return Answer::NotYet(bytes),
+        other => Outcome::Error(bytes_of_error(&error_value(
+            "EFFECT_STATUS",
+            &format!("an effect's import returned the status {other}"),
+        ))),
+    };
+    Answer::Outcome(outcome)
+}
+
+/// An outcome's value or error, read from its exact encoding.
+fn read_outcome(bytes: &[u8]) -> Result<RValue, String> {
+    serde_json::from_slice::<Value>(bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|json| value::decode_exact_owned(json).map_err(|e| e.0))
+}
+
+/// An error outcome as the value it raises.
+fn error_of_outcome(bytes: &[u8]) -> RValue {
+    read_outcome(bytes).unwrap_or_else(|reason| refusal_error(&reason))
 }
 
 /// `error` with the id of the step it came from as `stepId`, where it is a map that has
@@ -802,11 +839,21 @@ fn record_format_abort(message: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// An error value as the bytes a plug or the embedder is given: its JSON.
-fn bytes_of_error(error: &RValue) -> Vec<u8> {
+/// An error value as the embedder is given it, when it ends the program: its JSON.
+fn json_of_error(error: &RValue) -> Vec<u8> {
     match value::encode_to_string(error) {
         Ok(json) => json.into_bytes(),
         Err(e) => value::encode_to_string(&refusal_error(&e.0))
+            .expect("an error of strings encodes")
+            .into_bytes(),
+    }
+}
+
+/// An error value as the bytes of an outcome: its exact encoding.
+fn bytes_of_error(error: &RValue) -> Vec<u8> {
+    match value::encode_exact_to_string(error) {
+        Ok(text) => text.into_bytes(),
+        Err(e) => value::encode_exact_to_string(&refusal_error(&e.0))
             .expect("an error of strings encodes")
             .into_bytes(),
     }
@@ -1011,14 +1058,14 @@ export! {
                 }
             }
             Before::Use(outcome) => {
-                // Fail closed with an uncatchable abort if a recorded value payload is corrupt.
-                if let Outcome::Value(ref bytes) = outcome
-                    && let Err(reason) = serde_json::from_slice::<Value>(bytes)
-                        .map_err(|e| e.to_string())
-                        .and_then(|json| value::decode_owned(json).map(|_| ()).map_err(|e| e.0))
-                {
+                // Fail closed with an uncatchable abort if a recorded payload is corrupt.
+                let (what, bytes) = match &outcome {
+                    Outcome::Value(bytes) => ("value", bytes),
+                    Outcome::Error(bytes) => ("error", bytes),
+                };
+                if let Err(reason) = read_outcome(bytes) {
                     let payload = record_format_abort(&format!(
-                        "a recorded effect's value does not read: {reason}"
+                        "a recorded effect's {what} does not read: {reason}"
                     ));
                     with(|runtime| {
                         runtime.raised = Some(Raised::Aborted(payload));
@@ -1082,15 +1129,7 @@ export! {
         let bytes = unsafe { slice(ptr.cast_const(), len) }.to_vec();
         // SAFETY: the bytes came from `rt_alloc(len)`.
         unsafe { rt_free(ptr, len) };
-        let answer = match status {
-            0 => Answer::Outcome(Outcome::Value(bytes)),
-            1 => Answer::Outcome(Outcome::Error(bytes)),
-            2 => Answer::NotYet(bytes),
-            other => Answer::Outcome(Outcome::Error(bytes_of_error(&error_value(
-                "EFFECT_STATUS",
-                &format!("an effect's import returned the status {other}"),
-            )))),
-        };
+        let answer = answered(status, bytes);
         with(|runtime| {
             if let Some(call) = runtime.call.as_mut() {
                 call.answer = Some(answer);
@@ -1113,17 +1152,12 @@ export! {
         // Ahead of its turn the plug is not told: "after effect" is called in order.
         if with(|runtime| !runtime.ahead.is_empty()) {
             let raised = match call.answer {
-                Some(Answer::Outcome(Outcome::Value(bytes))) => {
-                    let decoded = serde_json::from_slice::<Value>(&bytes)
-                        .ok()
-                        .and_then(|json| value::decode_owned(json).ok());
-                    match decoded {
-                        Some(value) => return with(|runtime| runtime.handles.put(value)),
-                        None => Raised::Ahead,
-                    }
-                }
+                Some(Answer::Outcome(Outcome::Value(bytes))) => match read_outcome(&bytes) {
+                    Ok(value) => return with(|runtime| runtime.handles.put(value)),
+                    Err(_) => Raised::Ahead,
+                },
                 Some(Answer::Outcome(Outcome::Error(bytes))) => {
-                    Raised::Error(with_step_id(error_of_bytes(&bytes), call.site))
+                    Raised::Error(with_step_id(error_of_outcome(&bytes), call.site))
                 }
                 _ => Raised::Ahead,
             };
@@ -1161,17 +1195,12 @@ export! {
             ),
         });
         let raised = match after {
-            After::Continue(Outcome::Value(bytes)) => {
-                let decoded = serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|e| format!("an effect's value is not JSON: {e}"))
-                    .and_then(|json| value::decode_owned(json).map_err(|e| e.0));
-                match decoded {
-                    Ok(value) => return with(|runtime| runtime.handles.put(value)),
-                    Err(reason) => Raised::Error(refusal_error(&reason)),
-                }
-            }
+            After::Continue(Outcome::Value(bytes)) => match read_outcome(&bytes) {
+                Ok(value) => return with(|runtime| runtime.handles.put(value)),
+                Err(reason) => Raised::Error(refusal_error(&reason)),
+            },
             After::Continue(Outcome::Error(bytes)) => {
-                Raised::Error(with_step_id(error_of_bytes(&bytes), call.site))
+                Raised::Error(with_step_id(error_of_outcome(&bytes), call.site))
             }
             After::Suspend => Raised::Suspended(match wake {
                 Some(wake) => vec![wake],
@@ -1354,15 +1383,7 @@ export! {
         let bytes = unsafe { slice(ptr.cast_const(), len) }.to_vec();
         // SAFETY: the bytes came from `rt_alloc(len)`.
         unsafe { rt_free(ptr, len) };
-        let answer = match status {
-            0 => Answer::Outcome(Outcome::Value(bytes)),
-            1 => Answer::Outcome(Outcome::Error(bytes)),
-            2 => Answer::NotYet(bytes),
-            other => Answer::Outcome(Outcome::Error(bytes_of_error(&error_value(
-                "EFFECT_STATUS",
-                &format!("an effect's import returned the status {other}"),
-            )))),
-        };
+        let answer = answered(status, bytes);
         with(|runtime| {
             for entry in runtime.tickets.values_mut() {
                 if matches!(entry, Ticketed::Started(started) if *started == ticket) {
@@ -1404,7 +1425,7 @@ export! {
         with(|runtime| match runtime.raised.take() {
             Some(Raised::Error(error)) => {
                 runtime.error = None;
-                runtime.handles.put(RValue::DeferredError(Box::new(error)))
+                runtime.handles.put(RValue::deferred(error))
             }
             Some(other) => {
                 runtime.raised = Some(other);
@@ -1413,7 +1434,7 @@ export! {
             None => match runtime.error.take() {
                 Some(reason) => runtime
                     .handles
-                    .put(RValue::DeferredError(Box::new(refusal_error(&reason)))),
+                    .put(RValue::deferred(refusal_error(&reason))),
                 None => NO_HANDLE,
             },
         })
@@ -1455,13 +1476,13 @@ export! {
                     if serde_json::from_slice::<Value>(&bytes).is_ok() {
                         bytes
                     } else {
-                        bytes_of_error(&refusal_error(&String::from_utf8_lossy(&bytes)))
+                        json_of_error(&refusal_error(&String::from_utf8_lossy(&bytes)))
                     }
                 }
-                (Some(Raised::Error(error)), _) => bytes_of_error(&error),
-                (None, Some(reason)) => bytes_of_error(&refusal_error(&reason)),
+                (Some(Raised::Error(error)), _) => json_of_error(&error),
+                (None, Some(reason)) => json_of_error(&refusal_error(&reason)),
                 (Some(Raised::Ahead), _) | (None, None) => {
-                    bytes_of_error(&refusal_error("the program gave no value"))
+                    json_of_error(&refusal_error("the program gave no value"))
                 }
             };
             let s = String::from_utf8(text)
@@ -2204,11 +2225,38 @@ macro_rules! export_operator {
             }
             let h = handles[0];
             with(|runtime| match runtime.handles.get(h).cloned() {
-                Some(RValue::DeferredError(err)) => {
-                    runtime.raised = Some(Raised::Error(*err));
+                Some(RValue::DeferredError(deferred)) => {
+                    runtime.raised = Some(Raised::Error(deferred.raise()));
                     NO_HANDLE
                 }
                 Some(v) => runtime.handles.put(v),
+                None => {
+                    runtime.error = Some(format!("handle {h} is not live"));
+                    NO_HANDLE
+                }
+            })
+        }
+    };
+    (raise_unread, $name:literal) => {
+        #[doc = concat!("`", $name, "`: a future's failure that no `@` raised is raised here.")]
+        #[cfg_attr(target_arch = "wasm32", unsafe(export_name = "rt_op_raise_unread"))]
+        pub unsafe extern "C" fn raise_unread(args: *const Handle, len: u32) -> Handle {
+            // SAFETY: the caller's promise, as the module states it.
+            let handles = unsafe { slice(args, len) };
+            if handles.len() != 1 {
+                return give(Err(OpError::Invalid {
+                    op: $name,
+                    message: format!("expected 1 argument, got {}", handles.len()),
+                }
+                .to_string()));
+            }
+            let h = handles[0];
+            with(|runtime| match runtime.handles.get(h) {
+                Some(RValue::DeferredError(deferred)) if !deferred.was_raised() => {
+                    runtime.raised = Some(Raised::Error(deferred.raise()));
+                    NO_HANDLE
+                }
+                Some(_) => NIL,
                 None => {
                     runtime.error = Some(format!("handle {h} is not live"));
                     NO_HANDLE
@@ -2990,7 +3038,7 @@ mod tests {
             // recorded, and the body runs again rather than replay a value in its place.
             let deferred = with(|runtime| {
                 runtime.handles.put(RValue::Vector(
-                    vec![RValue::DeferredError(Box::new(RValue::Str("boom".into())))].into(),
+                    vec![RValue::deferred(RValue::Str("boom".into()))].into(),
                 ))
             });
             assert_eq!(rt_group_enter(5, std::ptr::null(), 0), 0);

@@ -257,13 +257,12 @@ pub fn language_reference() -> String {
          loop bindings may destructure (including `:as` and `:or`), and `recur` gives each binding its next \
          value in tail position only. A `loop` that calls an effect is a step and takes metadata \
          options (`:id`, `:name`, `:timeout-ms`); one that calls none is a pure expression, \
-         allowed in a helper and in a callback. On a pure `loop` or `mapv`, `:id` and `:name` have \
-         no effect (a validation warning), and `:timeout-ms` does not compile: a pure form has no \
-         deadline. Nothing limits how long \
+         allowed in a helper and in a callback, and takes no metadata: a `loop` or mapping form \
+         that calls no effect is no step. Nothing limits how long \
          a loop runs. There is no recursion. Parallel work is \
          `(let [a ^{:id \"...\"} (future ...) b (future ...)] {:a @a :b @b})`: the futures of one `let` run \
-         together, each read with `@`, where its failure is raised. A future never read fails \
-         its `let` when the `let` ends, if it failed. A future that is one step is that step, and takes one \
+         together, each read with `@`, where its failure is raised. A failure no `@` raised \
+         fails its `let` when the `let` ends. A future that is one step is that step, and takes one \
          `:id`: on the `future` or on the step, not both.\n\n\
          Literals include arbitrary-precision integers (`1N`) and regex literals (`#\"...\"`, \
          accepted only as the delimiter of `str/split`). Some expressions are refused: NaN, \
