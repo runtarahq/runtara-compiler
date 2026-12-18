@@ -448,6 +448,7 @@ mod tests {
                 group("save", None, vec![]),
                 group("notify", None, vec![]),
             ],
+            fails: Vec::new(),
             carried: None,
         });
         Durable::new(Memory::default())

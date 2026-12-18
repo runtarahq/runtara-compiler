@@ -45,6 +45,7 @@ fn setup_tables(effect: &str, kind: &str) {
             result_used: true,
             caught: false,
         }],
+        fails: Vec::new(),
         carried: None,
     });
 }

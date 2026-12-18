@@ -3,9 +3,10 @@
 //! The hook: what a plug implements.
 //!
 //! A plug is Rust code built into a runtime module. Compiled code calls the hook around every
-//! effect site and every group; between "before effect" and "after effect" it calls the
-//! effect's import itself, unless "before effect" gave an outcome to use in its place. A plug
-//! never calls an import: it is built before any effect is declared.
+//! effect site and every group, and tells it of every `fail` the author wrote that runs.
+//! Between "before effect" and "after effect" it calls the effect's import itself, unless
+//! "before effect" gave an outcome to use in its place. A plug never calls an import: it is
+//! built before any effect is declared.
 //!
 //! In one execution of a program, `before_effect` is called once for each reached site and
 //! path, and `after_effect` is called once for each call that runs its import (i.e. when
@@ -22,7 +23,8 @@
 /// loops and parallel bodies around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Place<'a> {
-    /// The site's or group's id: its entry in the program's site or group table.
+    /// The site's, group's or `fail`'s id: its entry in the program's site, group or fail
+    /// table.
     pub id: u32,
     /// The iteration of every enclosing loop and the body of every enclosing parallel form,
     /// outermost first. Nothing else is in the path.
@@ -91,7 +93,7 @@ pub enum GroupEnter {
     Abort(Vec<u8>),
 }
 
-/// The four calls compiled code makes to a plug.
+/// The calls compiled code makes to a plug.
 pub trait Hook {
     /// At an effect site, before its import. `expiry` is the deadline the call is under, in
     /// the clock effect's units, when it is under one; `arguments` are the encoded arguments.
@@ -105,6 +107,14 @@ pub trait Hook {
 
     /// After a group's body, with its outcome.
     fn group_exit(&mut self, group: Place<'_>, outcome: &GroupOutcome);
+
+    /// A `fail` the author wrote is raising `error`, in the exact encoding: the plug is told
+    /// before the error unwinds, and may not change it. Nothing is to be recorded of it: it
+    /// runs again whenever the code around it does, and is told again. It is not told of a
+    /// `fail` run ahead of its turn, nor inside a step whose recorded outcome is used.
+    fn fail(&mut self, fail: Place<'_>, error: &[u8]) {
+        let _ = (fail, error);
+    }
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ An embedder supplies three things and gets two back.
 | Gets | What it is |
 |---|---|
 | A wasm core module | The compiled workflow, to instantiate and run |
-| A description | The module's steps, effect sites and imports, and a fingerprint |
+| A description | The module's steps, effect sites, `fail`s and imports, and a fingerprint |
 
 ```rust
 use runtara_compiler::workflow::compile;
@@ -315,7 +315,10 @@ four sources:
 - an operator refused its arguments (a division by zero, a number where a
   string must be). This error is only a text;
 - the program called `fail`: the error is the value it was called with.
-  Nothing is imported for it and no import is called.
+  Nothing is imported for it and no import is called. A `fail` the author
+  wrote in the workflow's body is in the program's fail table, and a plug
+  is told of it as it raises (`Hook::fail`); nothing records it. A `fail`
+  in a `defn-` helper's body is not: it is no construct of the workflow's.
 
 An error that is only a text, which is also what an import's answer becomes
 when it is not an object, has this shape:
@@ -347,7 +350,8 @@ cargo build -p runtara-rt-plain -p runtara-rt-durable \
 ```
 
 A **plug** is Rust code implementing `runtara_lisp_rt::Hook`. The runtime
-calls it around every effect and every step:
+calls it around every effect and every step, and tells it of every `fail`
+the author wrote:
 
 | Call | When | It answers |
 |---|---|---|
@@ -355,6 +359,7 @@ calls it around every effect and every step:
 | `after_effect` | After the import answered, or the plug's outcome was used | Continue with this outcome, suspend, or abort the run |
 | `group_enter` | Before a step's body | Run it, skip it with this recorded outcome, skip yielding `nil`, or abort the run |
 | `group_exit` | After a step's body, with its outcome | Nothing |
+| `fail` | A `fail` the author wrote raised its error, before the error unwinds | Nothing: the error is unchanged. The default does nothing |
 
 An `Abort` answer ends the run immediately with status `3`, bypassing every
 enclosing `try` handler and halting any active parallel wave without
@@ -371,6 +376,13 @@ import, running the group body, or writing a new record.
   id its hook was called with: `runtara_lisp_rt::tables::site(id)` and
   `group(id)` give the effect's name, per-group site ordinal, and the
   step's id, kind, effect, name, `result_used`, and `caught` flags.
+  `fail(id)` gives a `fail`'s id (the name it is bound to, or `fail-1`, a
+  number, as a canvas has it), the step it is in, and `caught`: whether a
+  `try` around it or a `future` holds its error where it is raised.
+- A `fail` is no step and has no key: a plug records nothing of it. It is
+  told again whenever the code around it runs again, and not at all inside
+  a step whose recorded outcome is used, nor ahead of its turn in a
+  parallel form.
 
 The **durable plug** (`runtara_plug_durable::Durable`) records every
 effect's outcome and every step's in a store, and answers from the store
@@ -610,6 +622,14 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   `Description::site_spans`, kept off-Wasm), and `synthetic` (Rust
   `Description::synthetic_sites`, `true` for compiler-synthesized clock
   sites inside deadlines, kept off-Wasm);
+- `fails` (Rust `Description::fails: Vec<Fail>`): every `fail` the author
+  wrote in the workflow's body, by its id in the fail table: `id`
+  (`Fail::id`, the name it is bound to or a number such as `fail-1`, the
+  id a canvas gives it), `idFrom` (`name` or `derived`), `group` (the step
+  index it is in or `null`), `path` (as a site's), `caught` (whether a
+  `try` around it or a `future` holds its error where it is raised), and
+  `span` (Rust `Description::fail_spans`, kept off-Wasm). No `fail` is a
+  step, and none has a key;
 - `imports` (Rust `Description::imports: Vec<Import>`): every function the
   module imports, in the module's order, each emitted with `module`,
   `name`, `effects` (the list of every effect sharing that import; empty for

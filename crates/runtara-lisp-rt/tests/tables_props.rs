@@ -82,6 +82,7 @@ fn arb_valid_tables() -> impl Strategy<Value = Tables> {
             Tables {
                 sites,
                 groups,
+                fails: Vec::new(),
                 carried,
             }
         })
@@ -156,6 +157,7 @@ proptest! {
                         required: vec![],
                     },
                 ],
+                fails: Vec::new(),
                 carried: None,
             },
         };

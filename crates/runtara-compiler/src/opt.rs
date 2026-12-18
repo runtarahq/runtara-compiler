@@ -50,6 +50,11 @@ fn opt_expr(expr: &GExpr) -> GExpr {
             }
             GExpr::Call { op: *op, args }
         }
+        // A `fail` with a place is never folded: the plug is told when it runs.
+        GExpr::Fail { place, args } => GExpr::Fail {
+            place: place.clone(),
+            args: args.iter().map(opt_expr).collect(),
+        },
         GExpr::Coll {
             op,
             params,
@@ -417,6 +422,7 @@ fn is_total_pure(expr: &GExpr) -> bool {
         } => is_total_pure(body),
         GExpr::Big { .. }
         | GExpr::Coll { .. }
+        | GExpr::Fail { .. }
         | GExpr::Effect(_)
         | GExpr::Group { .. }
         | GExpr::Loop { .. }
@@ -703,7 +709,7 @@ fn collect_free_locals(expr: &GExpr, shadowed: &HashSet<String>, out: &mut HashS
                 collect_free_locals(v, shadowed, out);
             }
         }
-        GExpr::Call { args, .. } => {
+        GExpr::Call { args, .. } | GExpr::Fail { args, .. } => {
             for arg in args {
                 collect_free_locals(arg, shadowed, out);
             }

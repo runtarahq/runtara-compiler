@@ -38,7 +38,7 @@ use runtara_lisp::pure_expr::PureExprOp;
 use runtara_lisp::span::{Diagnostic, Span};
 use runtara_lisp::{EffectDeclarations, EffectName, parse_workflow};
 use runtara_lisp_forms::{Forms, GExpr, LowerError, NoForms, lower_workflow_with};
-use runtara_lisp_rt::tables::{Group, Site};
+use runtara_lisp_rt::tables::{Fail, Group, Site};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wasm_encoder::{BlockType, Function, Instruction as I};
@@ -129,6 +129,10 @@ pub struct Description {
     /// Whether each site in `sites` was synthesized by the compiler (e.g. a deadline clock
     /// read), kept off-Wasm.
     pub synthetic_sites: Vec<bool>,
+    /// Every `fail` the author wrote, by its id: the place a plug is told of when it runs.
+    pub fails: Vec<Fail>,
+    /// Source span of each `fail` in `fails`, when lowered from source (kept off-Wasm).
+    pub fail_spans: Vec<Option<Span>>,
     /// The functions the module imports, in the module's order: the runtime module's own,
     /// then one for each effect called that the runtime module does not answer itself.
     pub imports: Vec<Import>,
@@ -154,9 +158,30 @@ impl Description {
         let mut tables = runtara_lisp_rt::tables::Tables {
             sites: self.sites.clone(),
             groups: self.steps.clone(),
+            fails: Vec::new(),
             carried: None,
         }
         .to_json();
+        // The fails as the tables write them, each with its span: none when there are none.
+        let fails: Vec<Value> = runtara_lisp_rt::tables::Tables {
+            fails: self.fails.clone(),
+            ..Default::default()
+        }
+        .to_json()
+        .get("fails")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut fail)| {
+            if let Some(obj) = fail.as_object_mut() {
+                let span = self.fail_spans.get(i).copied().flatten();
+                obj.insert("span".to_string(), span_json(span));
+            }
+            fail
+        })
+        .collect();
         if let Some(groups) = tables.get_mut("groups").and_then(Value::as_array_mut) {
             for (i, group) in groups.iter_mut().enumerate() {
                 if let Some(obj) = group.as_object_mut() {
@@ -198,6 +223,7 @@ impl Description {
         let mut description = json!({
             "steps": tables["groups"],
             "sites": tables["sites"],
+            "fails": fails,
             "imports": imports,
             "hasPlug": self.has_plug,
             "fingerprint": self.fingerprint,
@@ -528,6 +554,8 @@ fn compile_prepared(
             sites: module.tables.sites,
             site_spans: module.site_spans,
             synthetic_sites: module.synthetic_sites,
+            fails: module.tables.fails,
+            fail_spans: module.fail_spans,
             imports,
             has_plug,
             carried: module.tables.carried,

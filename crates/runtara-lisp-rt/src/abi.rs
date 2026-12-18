@@ -1739,6 +1739,33 @@ export! {
     }
 }
 
+export! {
+    /// Just after a `fail` the author wrote raised its error: tell the plug, with the error
+    /// unwinding. Nothing changes: the error goes on unwinding. The plug is not told of a
+    /// `fail` run ahead of its turn (it is told when the turn comes), nor of one whose error
+    /// did not come to be (an operator's refusal).
+    fn rt_fail_report(fail: u32, path: *const u32, path_len: u32) {
+        let error = with(|runtime| {
+            if !runtime.ahead.is_empty() {
+                return None;
+            }
+            match &runtime.raised {
+                Some(Raised::Error(error)) => value::encode_exact_to_string(error).ok(),
+                _ => None,
+            }
+        });
+        if let Some(error) = error {
+            // SAFETY: the caller's promise.
+            let path = unsafe { slice(path, path_len) };
+            plug::with_hook(|hook| {
+                if let Some(hook) = hook {
+                    hook.fail(Place { id: fail, path }, error.as_bytes());
+                }
+            });
+        }
+    }
+}
+
 // ============================================================================
 // JSON and the exact encoding
 // ============================================================================
@@ -2423,6 +2450,7 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_group_enter",
     "rt_group_skipped",
     "rt_group_exit",
+    "rt_fail_report",
     "rt_json_decode",
     "rt_json_literal",
     "rt_json_encode",
@@ -2774,6 +2802,13 @@ mod tests {
             self.groups
                 .insert((group.id, group.path.to_vec()), outcome.clone());
         }
+
+        fn fail(&mut self, fail: Place<'_>, error: &[u8]) {
+            let error = String::from_utf8_lossy(error);
+            self.calls
+                .borrow_mut()
+                .push(format!("fail {} {:?} {error}", fail.id, fail.path));
+        }
     }
 
     fn map_of(key: &str, value: Handle) -> Handle {
@@ -2993,6 +3028,42 @@ mod tests {
             assert_eq!(rt_truthy(inner), 0);
         }
         assert!(error().is_some());
+    }
+
+    #[test]
+    fn a_plug_is_told_of_a_fail_in_its_turn_and_the_error_goes_on() {
+        // With no plug a fail is reported to nobody.
+        unsafe {
+            assert_eq!(call(op::fail, &[str_handle("first")]), NO_HANDLE);
+            rt_fail_report(0, std::ptr::null(), 0);
+        }
+        assert_eq!(json(unsafe { rt_catch() }), r#""first""#);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        plug::install(Box::new(Recording {
+            calls: calls.clone(),
+            ..Recording::default()
+        }));
+        let path = [2_u32, 0];
+        unsafe {
+            let error = call(rt_set, &[rt_long(7)]);
+            assert_eq!(call(op::fail, &[error]), NO_HANDLE);
+            rt_fail_report(3, path.as_ptr(), 2);
+            // The error is unchanged, and unwinding.
+            let caught = rt_catch();
+            assert_eq!(call(op::set_pred, &[caught]), TRUE);
+
+            // Ahead of its turn, the plug is not told.
+            rt_ahead_begin(0);
+            assert_eq!(call(op::fail, &[str_handle("ahead")]), NO_HANDLE);
+            rt_fail_report(4, std::ptr::null(), 0);
+            rt_ahead_stopped();
+            rt_ahead_end();
+
+            // An operator's refusal is no `fail`'s error: there is nothing to tell.
+            rt_fail_report(5, std::ptr::null(), 0);
+        }
+        assert_eq!(*calls.borrow(), [r#"fail 3 [2, 0] {"~s":[7]}"#.to_string()]);
     }
 
     #[test]
