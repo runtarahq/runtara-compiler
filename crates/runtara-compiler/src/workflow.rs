@@ -148,6 +148,13 @@ pub struct Description {
     /// program suspends holds it: `None` where not all of it is in bindings and forms' own
     /// state, inside a parallel form or a `:keys` default. Kept off-Wasm.
     pub live: Vec<Option<Vec<Live>>>,
+    /// What a capture taken where the program suspends is good for: the SHA-256 of the code
+    /// emitted for the program, with its constants, its tables and its live maps. Unlike
+    /// `fingerprint`, it is what the compiler made of the source, not what it was given:
+    /// it changes whenever that code does, so that a capture is never read by code that
+    /// lays out what is live differently, and not when the source changes only in its
+    /// layout. A module under a plug carries it, and each capture names it.
+    pub build: String,
 }
 
 /// A value live at an effect site: what the program holds there besides the path, its
@@ -262,6 +269,24 @@ pub struct Compiled {
     /// The wasm core module.
     pub module: Vec<u8>,
     pub description: Description,
+}
+
+/// See [`Description::build`].
+fn build(
+    program: &Program,
+    tables: &runtara_lisp_rt::tables::Tables,
+    live: &[Option<Vec<Live>>],
+) -> String {
+    let mut hash = Sha256::new();
+    let mut part = |part: &[u8]| {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    };
+    part(b"runtara-build-1");
+    part(&program.defined());
+    part(tables.to_json().to_string().as_bytes());
+    part(format!("{live:?}").as_bytes());
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn fingerprint(
@@ -547,10 +572,20 @@ fn compile_prepared(
         let tables_at = program.constant(tables_json.as_bytes());
         Some((tables_at, tables_json.len() as u32))
     };
+    let mut live = std::mem::take(&mut module.live);
+    live.resize(module.tables.sites.len(), None);
+    let build = build(&program, &module.tables, &live);
+    // Under a plug, the module tells its runtime module what it is: a capture is good for
+    // a module of this build alone.
+    let build_at = has_plug.then(|| {
+        let at = program.constant(build.as_bytes());
+        (at, build.len() as u32)
+    });
     emit_run(
         &mut program,
         has_plug,
         tables,
+        build_at,
         function,
         (stack, path),
         record,
@@ -573,8 +608,6 @@ fn compile_prepared(
         effects: imported.effects.clone(),
         role: imported.role,
     }));
-    let mut live = std::mem::take(&mut module.live);
-    live.resize(module.tables.sites.len(), None);
     Ok(Compiled {
         module: linked.bytes,
         description: Description {
@@ -590,6 +623,7 @@ fn compile_prepared(
             carried: module.tables.carried,
             fingerprint: fingerprint(source, effects, rt.bytes, keep, carried),
             live,
+            build,
         },
     })
 }
@@ -600,12 +634,14 @@ fn emit_run(
     program: &mut Program,
     has_plug: bool,
     tables: Option<(u32, u32)>,
+    build: Option<(u32, u32)>,
     body: u32,
     (stack, path): (u32, u32),
     record: u32,
 ) {
     let install = has_plug.then(|| program.runtime("rt_plug_install"));
     let set_tables = tables.map(|_| program.runtime("rt_tables"));
+    let set_build = build.map(|_| program.runtime("rt_build"));
     let decode = program.runtime("rt_json_decode");
     let encode = program.runtime("rt_json_encode");
     let status = program.runtime("rt_failure_status");
@@ -619,6 +655,11 @@ fn emit_run(
     f.instruction(&I::Block(BlockType::Empty));
     if let Some(install) = install {
         f.instruction(&I::Call(install));
+    }
+    if let (Some((ptr, len)), Some(set_build)) = (build, set_build) {
+        f.instruction(&I::I32Const(ptr as i32));
+        f.instruction(&I::I32Const(len as i32));
+        f.instruction(&I::Call(set_build));
     }
     if let (Some((ptr, len)), Some(set_tables)) = (tables, set_tables) {
         f.instruction(&I::I32Const(ptr as i32));

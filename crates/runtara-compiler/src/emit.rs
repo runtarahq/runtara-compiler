@@ -506,6 +506,8 @@ pub(crate) struct Emit<'a, 'd> {
     /// What is live around the expression being emitted, outermost first: what a site there
     /// captures where the program suspends.
     live: Vec<(Live, Held)>,
+    /// How many deadlines are around the expression being emitted.
+    deadlines: u32,
     /// How many forms around the expression being emitted hold what no capture takes: a
     /// parallel form's other bodies, a `:keys` pattern's keys while a default runs.
     uncapturable: u32,
@@ -567,6 +569,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             cached_roots: HashMap::new(),
             in_ahead_depth: 0,
             live: Vec::new(),
+            deadlines: 0,
             uncapturable: 0,
         }
     }
@@ -830,6 +833,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         }
         self.op(I::I32Const(site as i32));
         self.path();
+        self.op(I::I32Const(self.deadlines as i32));
         self.rt("rt_capture_end");
         self.ops([I::End, I::End, I::LocalGet(TESTED)]);
     }
@@ -1289,7 +1293,9 @@ impl<'a, 'd> Emit<'a, 'd> {
         // The deadline is left however the body ends.
         self.op(I::Block(BlockType::Result(I32)));
         self.catch();
+        self.deadlines += 1;
         self.expr(body, depth);
+        self.deadlines -= 1;
         self.end_catching();
         self.rt("rt_deadline_leave");
         self.ops([I::Br(1), I::End]);

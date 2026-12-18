@@ -13,7 +13,7 @@ use common::durable_runtime_bytes;
 use runtara_compiler::workflow::{Compiled, Live, compile_keeping};
 use runtara_lisp_rt::snapshot;
 use runtara_test_host::forms::TestForms;
-use runtara_test_host::{Answer, Ended, Host, declarations, run};
+use runtara_test_host::{Answer, Ended, Host, declarations, declarations_that_start, run};
 use serde_json::{Value, json};
 use wasmtime::{Engine, Module};
 
@@ -49,6 +49,29 @@ fn suspend(program: &str, data: Value, script: &[(&str, Answer)]) -> (Value, Opt
     let taken = host.snapshot.expect("a capture where it suspended");
     let site = taken["site"].as_u64().unwrap() as usize;
     (taken, compiled.description.live[site].clone())
+}
+
+#[test]
+fn a_capture_names_the_build_it_is_good_for() {
+    let program = "(defn run [data] (:total (store/get-order {:id 1})))";
+    let compiled = compile(program);
+    let (taken, _) = suspend(program, json!({}), &[("store/get-order", not_yet())]);
+    assert_eq!(taken["build"], json!(compiled.description.build));
+    assert_eq!(compiled.description.build.len(), 64);
+}
+
+#[test]
+fn the_build_is_the_same_for_the_same_program_and_changes_with_it() {
+    let a = "(defn run [data] (let [x (:a data)] (store/get-order {:id x})))";
+    let b = "(defn run [data] (let [y (:a data)] (store/get-order {:id y})))";
+    assert_eq!(compile(a).description.build, compile(a).description.build);
+    assert_ne!(compile(a).description.build, compile(b).description.build);
+    // Laid out otherwise, it is the same program: a capture is good for both.
+    let a_spread = "(defn run [data]\n  (let [x (:a data)]\n    (store/get-order {:id x})))";
+    assert_eq!(
+        compile(a).description.build,
+        compile(a_spread).description.build
+    );
 }
 
 /// What was taken, as the JSON of each value, beside what the map says it is.
@@ -227,6 +250,44 @@ fn a_call_inside_a_parallel_form_has_no_live_map_and_takes_nothing() {
     let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
     assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
     assert_eq!(host.snapshot, None);
+}
+
+#[test]
+fn after_a_parallel_form_whose_calls_overlapped_the_runtime_holds_nothing_of_it() {
+    // Effects that can be started: the futures' calls run ahead and overlap.
+    let declared = declarations_that_start(&["store/get-order"], &[], true);
+    let forms = TestForms::new(&declared);
+    let compiled = compile_keeping(
+        &format!(
+            "{HEADER}(defn run [data]
+               (let [a (future (store/get-order {{:id 1}}))
+                     b (future (store/get-order {{:id 2}}))]
+                 (let [both [@a @b]
+                       _    (wf/wait-for-signal)]
+                   both)))"
+        ),
+        &declared,
+        &forms,
+        durable_runtime_bytes(),
+        &["rt_snapshot_taken"],
+    )
+    .unwrap();
+    let engine = Engine::default();
+    let module = Module::new(&engine, &compiled.module).unwrap();
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Value(json!(1)));
+    host.script("store/get-order", Answer::Value(json!(2)));
+    host.script("runtara.core/wait-for-signal", not_yet());
+    let input = json!({"data": {}, "variables": {}, "run": {}});
+    let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
+    assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
+    assert!(
+        host.events.iter().any(|e| e.starts_with("start")),
+        "{:?}",
+        host.events
+    );
+    let taken = host.snapshot.expect("a capture at the wait");
+    assert!(taken.get("refused").is_none(), "{taken}");
 }
 
 #[test]

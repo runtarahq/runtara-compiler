@@ -137,9 +137,36 @@ struct Runtime {
     /// What was taken where the program suspended (see [`rt_capture_end`]), and the address
     /// and length of its bytes, which [`rt_snapshot_taken`] points at.
     snapshot: Option<(Vec<u8>, Box<[u32; 2]>)>,
+    /// The fingerprint of the module running ([`rt_build`]): what a capture is good for.
+    build: Option<String>,
 }
 
 impl Runtime {
+    /// What the runtime holds at a suspension that no capture takes, if anything: why the
+    /// capture is refused. `deadlines` is how many the compiler saw around the site.
+    fn holds_uncaptured(&self, deadlines: usize) -> Option<String> {
+        let mut held = Vec::new();
+        if !self.tickets.is_empty() {
+            held.push(format!("{} tickets", self.tickets.len()));
+        }
+        if !self.ahead.is_empty() {
+            held.push(format!("{} bodies run ahead", self.ahead.len()));
+        }
+        if !self.entered.is_empty() {
+            held.push(format!("{} groups entered ahead", self.entered.len()));
+        }
+        if !self.held.is_empty() {
+            held.push(format!("{} wakes of other bodies", self.held.len()));
+        }
+        if self.deadlines.len() != deadlines {
+            held.push(format!(
+                "{} deadlines where the program has {deadlines}",
+                self.deadlines.len()
+            ));
+        }
+        (!held.is_empty()).then(|| format!("the runtime holds {}", held.join(", ")))
+    }
+
     /// Whether any active wave pass is probing branches before starting imports.
     fn is_probing(&self) -> bool {
         self.ahead.iter().any(|frame| frame.probing)
@@ -1587,13 +1614,23 @@ export! {
     /// What is taken is JSON: `{"site": n, "path": [...], "deadlines": [...], "values":
     /// {...}}`, the values as [`crate::snapshot::encode`] writes them; or, where they have
     /// no snapshot, `{"site": n, "path": [...], "refused": "why"}`.
-    fn rt_capture_end(site: u32, path: *const u32, path_len: u32) {
+    ///
+    /// `deadlines` is how many deadlines the compiler saw around the site. What is taken is
+    /// refused where the runtime holds anything a capture does not take: more or fewer
+    /// deadlines than that, or what only a parallel form running holds (tickets, bodies run
+    /// ahead, groups entered ahead, wakes held). Every value it takes is good for the module
+    /// whose fingerprint is `build`.
+    fn rt_capture_end(site: u32, path: *const u32, path_len: u32, deadlines: u32) {
         // SAFETY: the caller's promise.
         let path = unsafe { slice(path, path_len) }.to_vec();
         with(|runtime| {
             let values = std::mem::take(&mut runtime.capture);
-            let refused = runtime.capture_refused.take();
-            let mut taken = serde_json::json!({"site": site, "path": path});
+            let refused = runtime
+                .capture_refused
+                .take()
+                .or_else(|| runtime.holds_uncaptured(deadlines as usize));
+            let mut taken =
+                serde_json::json!({"site": site, "path": path, "build": runtime.build});
             match refused.map_or_else(
                 || crate::snapshot::encode(&values).map_err(|e| e.to_string()),
                 Err,
@@ -1608,6 +1645,16 @@ export! {
             let at = Box::new([bytes.as_ptr() as u32, bytes.len() as u32]);
             runtime.snapshot = Some((bytes, at));
         });
+    }
+}
+
+export! {
+    /// The fingerprint of the module running, as the compiler wrote it: what was taken where
+    /// the program suspends is good for this module and no other.
+    fn rt_build(ptr: *const u8, len: u32) {
+        // SAFETY: the caller's promise.
+        let build = unsafe { text(ptr, len) }.ok().map(str::to_string);
+        with(|runtime| runtime.build = build);
     }
 }
 
@@ -2539,6 +2586,7 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_capture",
     "rt_capture_items",
     "rt_capture_end",
+    "rt_build",
     "rt_snapshot_taken",
     "rt_scope_alloc",
     "rt_scope_depth",
@@ -3310,6 +3358,74 @@ mod tests {
             let same = rt_scope_leave_replace(acc, acc);
             assert_eq!(json(same), "2");
         }
+    }
+
+    /// What the last capture took, as JSON. Read from the runtime: off wasm, the address
+    /// `rt_snapshot_taken` gives does not fit in 32 bits.
+    fn taken() -> serde_json::Value {
+        let bytes = with(|runtime| runtime.snapshot.as_ref().map(|(bytes, _)| bytes.clone()));
+        serde_json::from_slice(&bytes.expect("nothing was taken")).unwrap()
+    }
+
+    #[test]
+    fn a_capture_takes_the_values_with_the_site_the_path_and_the_build() {
+        let build = "b-1";
+        // SAFETY: a live string.
+        unsafe { rt_build(build.as_ptr(), build.len() as u32) };
+        // SAFETY: a live handle.
+        unsafe { rt_capture(str_handle("held")) };
+        let path = [3u32];
+        // SAFETY: a live array.
+        unsafe { rt_capture_end(7, path.as_ptr(), 1, 0) };
+        let taken = taken();
+        assert_eq!(taken["site"], serde_json::json!(7));
+        assert_eq!(taken["path"], serde_json::json!([3]));
+        assert_eq!(taken["build"], serde_json::json!("b-1"));
+        assert_eq!(taken["values"]["values"], serde_json::json!(["held"]));
+        assert!(taken.get("refused").is_none(), "{taken}");
+    }
+
+    #[test]
+    fn a_capture_is_refused_where_the_deadlines_are_not_the_program_s() {
+        with(|runtime| runtime.deadlines.push(1500));
+        // SAFETY: an empty path.
+        unsafe { rt_capture_end(0, std::ptr::null(), 0, 0) };
+        let taken = taken();
+        assert_eq!(
+            taken["refused"],
+            serde_json::json!("the runtime holds 1 deadlines where the program has 0")
+        );
+        assert!(taken.get("values").is_none());
+        // With the one the program has, it is taken.
+        // SAFETY: an empty path.
+        unsafe { rt_capture_end(0, std::ptr::null(), 0, 1) };
+        assert_eq!(
+            super::tests::taken()["deadlines"],
+            serde_json::json!([1500])
+        );
+    }
+
+    #[test]
+    fn a_capture_is_refused_where_a_parallel_form_s_state_is_held() {
+        with(|runtime| runtime.held.push((0, b"\"later\"".to_vec())));
+        // SAFETY: an empty path.
+        unsafe { rt_capture_end(0, std::ptr::null(), 0, 0) };
+        assert_eq!(
+            taken()["refused"],
+            serde_json::json!("the runtime holds 1 wakes of other bodies")
+        );
+    }
+
+    #[test]
+    fn a_handle_that_is_not_live_refuses_the_capture() {
+        // SAFETY: any handle; one that is not live is refused.
+        unsafe { rt_capture(999_999) };
+        // SAFETY: an empty path.
+        unsafe { rt_capture_end(0, std::ptr::null(), 0, 0) };
+        assert_eq!(
+            taken()["refused"],
+            serde_json::json!("handle 999999 is not live")
+        );
     }
 
     #[test]

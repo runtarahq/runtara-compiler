@@ -64,7 +64,12 @@ update the documentation in the same change.
   map (`Live`): what the program holds there, `None` inside a parallel form
   or a `:keys` default. Under a plug, a site with a map takes those values
   where the program suspends, and the runtime keeps them for
-  `rt_snapshot_taken`; nothing restores from them yet.
+  `rt_snapshot_taken`; nothing restores from them yet. A capture names the
+  build it is good for (`Description::build`: the emitted code and
+  constants, tables and live maps, where `fingerprint` is the inputs; a
+  source laid out otherwise has the same build), and is refused where the
+  runtime holds what it does not take: a parallel form's state, or other
+  deadlines than the compiler saw.
   `tests/capture.rs` checks what is taken; `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
   `link.rs` makes one module of a runtime module and emitted functions, and
   joins the two where one gives what the other would import (an effect the
