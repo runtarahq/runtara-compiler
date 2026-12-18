@@ -1,0 +1,259 @@
+// Copyright (C) 2026 SyncMyOrders Sp. z o.o.
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! What is live where a program suspends: the live map the description gives each site,
+//! and what a capture there takes, read back through the snapshot encoding.
+//!
+//! Each program runs under the durable plug over the fake host, compiled so that the module
+//! keeps `rt_snapshot_taken`. Nothing is restored from what is taken: these check that it is
+//! all a program holds, named as the map names it.
+
+mod common;
+
+use common::durable_runtime_bytes;
+use runtara_compiler::workflow::{Compiled, Live, compile_keeping};
+use runtara_lisp_rt::snapshot;
+use runtara_test_host::forms::TestForms;
+use runtara_test_host::{Answer, Ended, Host, declarations, run};
+use serde_json::{Value, json};
+use wasmtime::{Engine, Module};
+
+const HEADER: &str = "(ns case (:require [runtara.core :as wf] [store :as store]))\n\
+                      (def config {:name \"Case\"})\n";
+
+fn compile(program: &str) -> Compiled {
+    let declared = declarations(&["store/get-order"], &[]);
+    let forms = TestForms::new(&declared);
+    compile_keeping(
+        &format!("{HEADER}{program}"),
+        &declared,
+        &forms,
+        durable_runtime_bytes(),
+        &["rt_snapshot_taken"],
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Run `program` over `script` until it suspends, and give what it took and the live map of
+/// the site where it did.
+fn suspend(program: &str, data: Value, script: &[(&str, Answer)]) -> (Value, Option<Vec<Live>>) {
+    let compiled = compile(program);
+    let engine = Engine::default();
+    let module = Module::new(&engine, &compiled.module).unwrap();
+    let mut host = Host::default();
+    for (effect, answer) in script {
+        host.script(effect, answer.clone());
+    }
+    let input = json!({"data": data, "variables": {}, "run": {}});
+    let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
+    assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
+    let taken = host.snapshot.expect("a capture where it suspended");
+    let site = taken["site"].as_u64().unwrap() as usize;
+    (taken, compiled.description.live[site].clone())
+}
+
+/// What was taken, as the JSON of each value, beside what the map says it is.
+fn values(taken: &Value) -> Vec<Value> {
+    snapshot::decode(&taken["values"])
+        .expect("the values decode")
+        .iter()
+        .map(|v| runtara_lisp_rt::value::encode(v).unwrap())
+        .collect()
+}
+
+fn not_yet() -> Answer {
+    Answer::NotYet(json!("later"))
+}
+
+#[test]
+fn a_let_holds_the_bindings_before_the_call() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (let [a     (:a data)
+                 [x y] [1 2]
+                 order (store/get-order {:id a})]
+             [a x y order]))",
+        json!({"a": 7}),
+        &[("store/get-order", not_yet())],
+    );
+    assert_eq!(
+        live,
+        Some(vec![Live::Let(Some("a".into())), Live::Let(None)])
+    );
+    assert_eq!(values(&taken), vec![json!(7), json!([1, 2])]);
+    assert_eq!(taken["path"], json!([]));
+    assert_eq!(taken["deadlines"], json!([]));
+}
+
+#[test]
+fn a_loop_holds_its_bindings_on_the_pass_under_way() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (loop [n 0 total 10]
+             (if (< n 5)
+               (let [message (wf/wait-for-signal)]
+                 (recur (inc n) (+ total (:k message))))
+               total)))",
+        json!({}),
+        &[
+            (
+                "runtara.core/wait-for-signal",
+                Answer::Value(json!({"k": 1})),
+            ),
+            (
+                "runtara.core/wait-for-signal",
+                Answer::Value(json!({"k": 2})),
+            ),
+            ("runtara.core/wait-for-signal", not_yet()),
+        ],
+    );
+    assert_eq!(
+        live,
+        Some(vec![
+            Live::Loop(Some("n".into())),
+            Live::Loop(Some("total".into()))
+        ])
+    );
+    assert_eq!(values(&taken), vec![json!(2), json!(13)]);
+    assert_eq!(taken["path"], json!([2]), "the pass is in the path");
+}
+
+#[test]
+fn an_effect_among_arguments_is_taken_with_the_arguments_before_it() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (str (:name data) \"-\" (:tag (store/get-order {:id 1}))))",
+        json!({"name": "order"}),
+        &[("store/get-order", not_yet())],
+    );
+    // Settled: the argument before the call is bound, under a name no program can write.
+    let Some([Live::Let(Some(name))]) = live.as_deref() else {
+        panic!("{live:?}")
+    };
+    assert!(name.starts_with('#'), "{name}");
+    assert_eq!(values(&taken), vec![json!("order")]);
+}
+
+#[test]
+fn a_mapping_form_holds_its_items_and_its_results_so_far() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (mapv (fn [id] (:total (store/get-order {:id id}))) (:ids data)))",
+        json!({"ids": [4, 5, 6]}),
+        &[
+            ("store/get-order", Answer::Value(json!({"total": 40}))),
+            ("store/get-order", not_yet()),
+        ],
+    );
+    assert_eq!(live, Some(vec![Live::EachItems, Live::EachResults]));
+    assert_eq!(values(&taken), vec![json!([4, 5, 6]), json!([40])]);
+    assert_eq!(taken["path"], json!([1]));
+}
+
+#[test]
+fn a_handler_holds_its_error() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (try
+             (fn [] (store/get-order {:id 1}))
+             (fn [e] (let [_ (wf/wait-for-signal)] (:code e)))))",
+        json!({}),
+        &[
+            ("store/get-order", Answer::Error(json!({"code": "GONE"}))),
+            ("runtara.core/wait-for-signal", not_yet()),
+        ],
+    );
+    assert_eq!(live, Some(vec![Live::Handler("e".into())]));
+    let error = &values(&taken)[0];
+    assert_eq!(error["code"], json!("GONE"));
+}
+
+#[test]
+fn a_deadline_around_the_call_is_taken() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           ^{:timeout-ms 1000} (loop [n 0]
+             (if (< n 1)
+               (let [m (wf/wait-for-signal)] (recur (inc n)))
+               n)))",
+        json!({}),
+        &[
+            ("runtara.core/now", Answer::Value(json!(500))),
+            ("runtara.core/wait-for-signal", not_yet()),
+        ],
+    );
+    assert_eq!(live, Some(vec![Live::Loop(Some("n".into()))]));
+    assert_eq!(taken["deadlines"], json!([1500]));
+}
+
+#[test]
+fn a_future_s_failure_is_taken_with_whether_it_was_raised() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (let [f (future (fail {:code \"UNPAID\"}))]
+             (let [_ (wf/wait-for-signal)]
+               (try (fn [] @f) (fn [e] (:code e))))))",
+        json!({}),
+        &[("runtara.core/wait-for-signal", not_yet())],
+    );
+    // The futures of a `let` are one map, each under its name: the failure is held in it.
+    assert_eq!(live, Some(vec![Live::Let(Some("__futures_1".into()))]));
+    assert_eq!(
+        taken["values"]["values"],
+        json!([{"~m": [["f", {"~d": 0}]]}]),
+        "{taken}"
+    );
+    assert_eq!(
+        taken["values"]["deferred"],
+        json!([[{"~m": [["code", "UNPAID"]]}, false]])
+    );
+}
+
+#[test]
+fn a_call_inside_a_parallel_form_has_no_live_map_and_takes_nothing() {
+    let compiled = compile(
+        "(defn run [data]
+           (let [a (future (store/get-order {:id 1}))
+                 b (future (store/get-order {:id 2}))]
+             [@a @b]))",
+    );
+    assert!(!compiled.description.live.is_empty());
+    assert!(compiled.description.live.iter().all(Option::is_none));
+    let engine = Engine::default();
+    let module = Module::new(&engine, &compiled.module).unwrap();
+    let mut host = Host::default();
+    host.script("store/get-order", not_yet());
+    host.script("store/get-order", not_yet());
+    let input = json!({"data": {}, "variables": {}, "run": {}});
+    let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
+    assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
+    assert_eq!(host.snapshot, None);
+}
+
+#[test]
+fn a_run_that_ends_takes_nothing() {
+    let compiled = compile("(defn run [data] (:total (store/get-order {:id 1})))");
+    let engine = Engine::default();
+    let module = Module::new(&engine, &compiled.module).unwrap();
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Value(json!({"total": 3})));
+    let input = json!({"data": {}, "variables": {}, "run": {}});
+    let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
+    assert_eq!(ended, Ended::Value(json!(3)));
+    assert_eq!(host.snapshot, None);
+}
+
+#[test]
+fn every_site_outside_a_parallel_form_has_a_live_map() {
+    let compiled = compile(
+        "(defn run [data]
+           (let [a (store/get-order {:id 1})
+                 b (mapv (fn [id] (store/get-order {:id id})) [1 2])]
+             (loop [n 0]
+               (if (< n 2) (let [_ (wf/wait-for-signal)] (recur (inc n))) [a b]))))",
+    );
+    assert!(compiled.description.live.iter().all(Option::is_some));
+    assert_eq!(
+        compiled.description.live.len(),
+        compiled.description.sites.len()
+    );
+}

@@ -144,6 +144,26 @@ pub struct Description {
     /// The SHA-256 of everything the module was made from: the compiler's version, the
     /// source, the declarations, the runtime module, and what the module carries.
     pub fingerprint: String,
+    /// For each site in `sites`, what is live there, in the order a capture where the
+    /// program suspends holds it: `None` where not all of it is in bindings and forms' own
+    /// state, inside a parallel form or a `:keys` default. Kept off-Wasm.
+    pub live: Vec<Option<Vec<Live>>>,
+}
+
+/// A value live at an effect site: what the program holds there besides the path, its
+/// input and the deadlines around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Live {
+    /// The value of a `let` binding: the name its pattern binds it to, if any.
+    Let(Option<String>),
+    /// The value of a `loop` binding on the pass under way.
+    Loop(Option<String>),
+    /// The error a handler runs with, by its name.
+    Handler(String),
+    /// The items a mapping form runs its body for.
+    EachItems,
+    /// The values of the items it has done, as a vector.
+    EachResults,
 }
 
 fn span_json(span: Option<Span>) -> Value {
@@ -553,6 +573,8 @@ fn compile_prepared(
         effects: imported.effects.clone(),
         role: imported.role,
     }));
+    let mut live = std::mem::take(&mut module.live);
+    live.resize(module.tables.sites.len(), None);
     Ok(Compiled {
         module: linked.bytes,
         description: Description {
@@ -567,6 +589,7 @@ fn compile_prepared(
             has_plug,
             carried: module.tables.carried,
             fingerprint: fingerprint(source, effects, rt.bytes, keep, carried),
+            live,
         },
     })
 }

@@ -129,6 +129,14 @@ struct Runtime {
     /// When each deadline around the code running expires, innermost last: the clock's
     /// milliseconds. An inner one is never later than the one around it.
     deadlines: Vec<i64>,
+    /// The values live where the program is suspending, in the order the site's live map
+    /// gives them, while [`rt_capture`] gathers them.
+    capture: Vec<RValue>,
+    /// Why a value could not be gathered, when one could not.
+    capture_refused: Option<String>,
+    /// What was taken where the program suspended (see [`rt_capture_end`]), and the address
+    /// and length of its bytes, which [`rt_snapshot_taken`] points at.
+    snapshot: Option<(Vec<u8>, Box<[u32; 2]>)>,
 }
 
 impl Runtime {
@@ -1534,6 +1542,89 @@ export! {
 }
 
 export! {
+    /// Whether the program is suspending: 1 when what unwinds is a suspension.
+    fn rt_suspending() -> i32 {
+        with(|runtime| i32::from(matches!(runtime.raised, Some(Raised::Suspended(_)))))
+    }
+}
+
+export! {
+    /// Hold the value of `handle` among those live where the program is suspending.
+    fn rt_capture(handle: Handle) {
+        with(|runtime| match runtime.handles.get(handle) {
+            Some(value) => {
+                let value = RValue::clone(value);
+                runtime.capture.push(value);
+            }
+            None => {
+                runtime.capture_refused = Some(format!("handle {handle} is not live"));
+                runtime.capture.push(RValue::Nil);
+            }
+        });
+    }
+}
+
+export! {
+    /// Hold the `count` values whose handles are at `handles`, as one vector: the results a
+    /// mapping form has so far.
+    fn rt_capture_items(handles: *const Handle, count: u32) {
+        // SAFETY: the caller's promise.
+        let handles = unsafe { slice(handles, count) };
+        match values(handles) {
+            Ok(items) => with(|runtime| runtime.capture.push(RValue::Vector(items.into()))),
+            Err(reason) => with(|runtime| {
+                runtime.capture_refused = Some(reason);
+                runtime.capture.push(RValue::Nil);
+            }),
+        }
+    }
+}
+
+export! {
+    /// The values live where the program is suspending are gathered: take them, with the
+    /// site and the path where it suspends and the deadlines around it.
+    ///
+    /// What is taken is JSON: `{"site": n, "path": [...], "deadlines": [...], "values":
+    /// {...}}`, the values as [`crate::snapshot::encode`] writes them; or, where they have
+    /// no snapshot, `{"site": n, "path": [...], "refused": "why"}`.
+    fn rt_capture_end(site: u32, path: *const u32, path_len: u32) {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) }.to_vec();
+        with(|runtime| {
+            let values = std::mem::take(&mut runtime.capture);
+            let refused = runtime.capture_refused.take();
+            let mut taken = serde_json::json!({"site": site, "path": path});
+            match refused.map_or_else(
+                || crate::snapshot::encode(&values).map_err(|e| e.to_string()),
+                Err,
+            ) {
+                Ok(encoded) => {
+                    taken["deadlines"] = serde_json::json!(runtime.deadlines);
+                    taken["values"] = encoded;
+                }
+                Err(why) => taken["refused"] = serde_json::Value::String(why),
+            }
+            let bytes = taken.to_string().into_bytes();
+            let at = Box::new([bytes.as_ptr() as u32, bytes.len() as u32]);
+            runtime.snapshot = Some((bytes, at));
+        });
+    }
+}
+
+export! {
+    /// The address of two 32-bit integers, the address and length of what was taken where
+    /// the program last suspended ([`rt_capture_end`]); 0 when nothing was.
+    fn rt_snapshot_taken() -> *const u32 {
+        with(|runtime| {
+            runtime
+                .snapshot
+                .as_ref()
+                .map_or(std::ptr::null(), |(_, at)| at.as_ptr())
+        })
+    }
+}
+
+export! {
     /// Memory for `len` bytes that the innermost handle scope owns: it is given back when
     /// that scope is left, or unwound by a failure. Null when `len` is 0.
     fn rt_scope_alloc(len: u32) -> *mut u8 {
@@ -2444,6 +2535,11 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_failure_text",
     "rt_suspension_hold",
     "rt_suspension_release",
+    "rt_suspending",
+    "rt_capture",
+    "rt_capture_items",
+    "rt_capture_end",
+    "rt_snapshot_taken",
     "rt_scope_alloc",
     "rt_scope_depth",
     "rt_scope_unwind",

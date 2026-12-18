@@ -76,6 +76,10 @@ pub struct Host {
     /// What the program asked of the host, in order: `call`, `start` and `take` with the
     /// effect's name, and `wait` with how many tickets.
     pub events: Vec<String>,
+    /// What the last run took where it suspended, as JSON: read from the runtime module's
+    /// `rt_snapshot_taken` where the module exports it (a compile that keeps it), and `None`
+    /// where it does not or nothing was taken.
+    pub snapshot: Option<Value>,
 }
 
 impl Host {
@@ -444,6 +448,18 @@ pub fn run(
     memory.read(&store, ptr, &mut text).unwrap();
     let value: Value = serde_json::from_slice(&text)
         .unwrap_or_else(|e| panic!("the run's text is not JSON ({e}): {text:?}"));
+    let taken = instance
+        .get_typed_func::<(), i32>(&mut store, "rt_snapshot_taken")
+        .ok()
+        .map(|taken| taken.call(&mut store, ()).unwrap() as usize)
+        .filter(|at| *at != 0)
+        .map(|at| {
+            let (ptr, len) = (word(&store, at), word(&store, at + 4));
+            let mut bytes = vec![0; len];
+            memory.read(&store, ptr, &mut bytes).unwrap();
+            serde_json::from_slice(&bytes).expect("what was taken is JSON")
+        });
+    store.data_mut().snapshot = taken;
     let ended = match status {
         1 => Ended::Value(value),
         0 => Ended::Error(value),

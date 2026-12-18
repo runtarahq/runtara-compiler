@@ -59,6 +59,7 @@ use wasm_encoder::{BlockType, Function, Instruction as I, MemArg, ValType};
 
 use crate::link::{Program, Signature};
 use crate::liveness::StepLiveness;
+use crate::workflow::Live;
 
 /// `nil`'s handle, and the booleans': see `runtara_lisp_rt::handles`.
 const NIL: i32 = 1;
@@ -170,6 +171,10 @@ pub(crate) struct Module<'d> {
     /// How many effects and parallel forms were emitted with places of the stack of handles
     /// in use around them: none, once the program is settled (`crate::settle`).
     pub(crate) held_at_suspension: usize,
+    /// For each site, by its id, what is live there, in the order a capture holds it: `None`
+    /// where what is live is not all in bindings and forms' own state (inside a parallel
+    /// form, or a `:keys` default).
+    pub(crate) live: Vec<Option<Vec<Live>>>,
 }
 
 impl<'d> Module<'d> {
@@ -197,6 +202,7 @@ impl<'d> Module<'d> {
             undeclared: Vec::new(),
             no_clock: false,
             held_at_suspension: 0,
+            live: Vec::new(),
         }
     }
 
@@ -497,6 +503,32 @@ pub(crate) struct Emit<'a, 'd> {
     cached_roots: HashMap<String, u32>,
     /// Nesting depth inside `waves_ahead` emissions: > 0 when emitted code may run ahead.
     in_ahead_depth: u32,
+    /// What is live around the expression being emitted, outermost first: what a site there
+    /// captures where the program suspends.
+    live: Vec<(Live, Held)>,
+    /// How many forms around the expression being emitted hold what no capture takes: a
+    /// parallel form's other bodies, a `:keys` pattern's keys while a default runs.
+    uncapturable: u32,
+}
+
+/// Where a live value is held.
+#[derive(Debug, Clone, Copy)]
+enum Held {
+    Local(u32),
+    /// The handles of a mapping form's results so far: `at` of them, at `buffer`.
+    Results {
+        buffer: u32,
+        at: u32,
+    },
+}
+
+/// The name a pattern binds its whole value to, if any.
+fn pattern_name(pattern: &GPattern) -> Option<String> {
+    match pattern {
+        GPattern::Ident { name } => Some(name.clone()),
+        GPattern::Keys { as_name, .. } | GPattern::Vector { as_name, .. } => as_name.clone(),
+        GPattern::Wildcard => None,
+    }
 }
 
 /// A loop being emitted.
@@ -534,6 +566,8 @@ impl<'a, 'd> Emit<'a, 'd> {
             liveness,
             cached_roots: HashMap::new(),
             in_ahead_depth: 0,
+            live: Vec::new(),
+            uncapturable: 0,
         }
     }
 
@@ -761,6 +795,43 @@ impl<'a, 'd> Emit<'a, 'd> {
     /// Note that the function uses the stack of handles up to `depth` places.
     fn uses(&mut self, depth: u32) {
         self.deepest = self.deepest.max(depth);
+    }
+
+    /// Note what is live at `site`, and whether a capture there can take it all.
+    fn live_at(&mut self, site: u32) -> bool {
+        let capturable = self.uncapturable == 0 && self.in_ahead_depth == 0;
+        let index = site as usize;
+        if self.module.live.len() <= index {
+            self.module.live.resize(index + 1, None);
+        }
+        if capturable {
+            self.module.live[index] = Some(self.live.iter().map(|(l, _)| l.clone()).collect());
+        }
+        capturable
+    }
+
+    /// On the handle on the wasm stack: where it is 0 because the program is suspending,
+    /// take what is live at `site`. The handle is left as it was.
+    fn capture(&mut self, site: u32) {
+        self.ops([I::LocalTee(TESTED), I::I32Eqz, I::If(BlockType::Empty)]);
+        self.rt("rt_suspending");
+        self.op(I::If(BlockType::Empty));
+        for (_, held) in self.live.clone() {
+            match held {
+                Held::Local(local) => {
+                    self.op(I::LocalGet(local));
+                    self.rt("rt_capture");
+                }
+                Held::Results { buffer, at } => {
+                    self.ops([I::LocalGet(buffer), I::LocalGet(at)]);
+                    self.rt("rt_capture_items");
+                }
+            }
+        }
+        self.op(I::I32Const(site as i32));
+        self.path();
+        self.rt("rt_capture_end");
+        self.ops([I::End, I::End, I::LocalGet(TESTED)]);
     }
 
     /// The handle on the wasm stack may be 0, a refusal: return 0 if it is, else leave it.
@@ -1034,16 +1105,22 @@ impl<'a, 'd> Emit<'a, 'd> {
             } => self.coll(op, params, body, collection, init.as_deref(), depth),
             GExpr::Let { bindings, body } => {
                 let in_scope = self.bound.len();
+                let live = self.live.len();
                 let mut locals = Vec::new();
                 for binding in bindings {
                     let value = self.local();
                     self.expr(&binding.value, depth);
                     self.op(I::LocalSet(value));
                     locals.push(value);
+                    self.live.push((
+                        Live::Let(pattern_name(&binding.pattern)),
+                        Held::Local(value),
+                    ));
                     self.bind(&binding.pattern, value, depth, &mut locals);
                 }
                 self.expr(body, depth);
                 self.bound.truncate(in_scope);
+                self.live.truncate(live);
                 self.free(&locals);
             }
             GExpr::If {
@@ -1105,6 +1182,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         if depth != 0 {
             self.module.held_at_suspension += 1;
         }
+        let capture = self.live_at(site);
         let (input, options, status) = (self.local(), self.local(), self.local());
         self.expr(&call.input, depth);
         self.op(I::LocalSet(input));
@@ -1173,6 +1251,9 @@ impl<'a, 'd> Emit<'a, 'd> {
         }
         self.op(I::End);
         self.rt("rt_effect_end");
+        if capture && self.module.has_plug {
+            self.capture(site);
+        }
         self.test();
         self.free(&[input, options, status]);
     }
@@ -1224,6 +1305,7 @@ impl<'a, 'd> Emit<'a, 'd> {
     /// values, so each pattern (including `:or` defaults) is emitted and evaluated once per pass.
     fn iterate(&mut self, bindings: &[GBinding], body: &GExpr, track_path: bool, depth: u32) {
         let in_scope = self.bound.len();
+        let live = self.live.len();
         let mut locals = Vec::new();
         let carried: Vec<u32> = bindings.iter().map(|_| self.local()).collect();
         let first = self.local();
@@ -1257,6 +1339,8 @@ impl<'a, 'd> Emit<'a, 'd> {
                 I::End,
                 I::LocalSet(val),
             ]);
+            self.live
+                .push((Live::Loop(pattern_name(&binding.pattern)), Held::Local(val)));
             self.bind(&binding.pattern, val, depth, &mut locals);
         }
         self.ops([I::I32Const(0), I::LocalSet(first)]);
@@ -1268,6 +1352,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.expr(body, depth);
         self.iterating.pop();
         self.bound.truncate(in_scope);
+        self.live.truncate(live);
         // Reached by a tail that is not a `recur`: the value may be one that is carried, so
         // it is given a handle of its own before the scopes close.
         self.rt("rt_dup");
@@ -1535,6 +1620,12 @@ impl<'a, 'd> Emit<'a, 'd> {
         if depth != 0 {
             self.module.held_at_suspension += 1;
         }
+        self.uncapturable += 1;
+        self.parallel_bodies(bodies, depth);
+        self.uncapturable -= 1;
+    }
+
+    fn parallel_bodies(&mut self, bodies: &[runtara_lisp_forms::ParallelBody], depth: u32) {
         let [waiting, scopes, entry, result] = std::array::from_fn(|_| self.local());
         let values: Vec<u32> = bodies.iter().map(|_| self.local()).collect();
         self.ops([I::I32Const(0), I::LocalSet(waiting)]);
@@ -1640,6 +1731,13 @@ impl<'a, 'd> Emit<'a, 'd> {
         ]);
         self.enter_path();
         let in_scope = self.bound.len();
+        let live = self.live.len();
+        if overlap {
+            self.uncapturable += 1;
+        }
+        self.live.push((Live::EachItems, Held::Local(items)));
+        self.live
+            .push((Live::EachResults, Held::Results { buffer, at }));
         if item != "_" {
             self.bound.push((item.to_string(), element));
         }
@@ -1771,6 +1869,10 @@ impl<'a, 'd> Emit<'a, 'd> {
             ordered(self);
         }
         self.bound.truncate(in_scope);
+        self.live.truncate(live);
+        if overlap {
+            self.uncapturable -= 1;
+        }
         self.leave_path();
         if overlap {
             self.suspend_if(waiting);
@@ -1812,10 +1914,13 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.op(I::End);
         if handler.error != "_" {
             self.bound.push((handler.error.clone(), caught));
+            self.live
+                .push((Live::Handler(handler.error.clone()), Held::Local(caught)));
         }
         self.expr(&handler.body, depth);
         if handler.error != "_" {
             self.bound.pop();
+            self.live.pop();
         }
         self.op(I::End);
         self.free(&[scopes, caught]);
@@ -1946,7 +2051,9 @@ impl<'a, 'd> Emit<'a, 'd> {
                                 I::I32Eqz,
                                 I::If(BlockType::Result(I32)),
                             ]);
+                            self.uncapturable += 1;
                             self.expr(default, depth);
+                            self.uncapturable -= 1;
                             self.ops([I::Else, I::LocalGet(local), I::End]);
                         }
                     }

@@ -60,7 +60,12 @@ update the documentation in the same change.
   workflow and describes the module; `settle.rs` binds every effect that is
   an argument, and the arguments before it, in a `let`, so that nothing is
   held on the stack of handles while an effect runs or suspends; `emit.rs`
-  emits the general kernel as wasm; `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
+  emits the general kernel as wasm. The description gives each site its live
+  map (`Live`): what the program holds there, `None` inside a parallel form
+  or a `:keys` default. Under a plug, a site with a map takes those values
+  where the program suspends, and the runtime keeps them for
+  `rt_snapshot_taken`; nothing restores from them yet.
+  `tests/capture.rs` checks what is taken; `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
   `link.rs` makes one module of a runtime module and emitted functions, and
   joins the two where one gives what the other would import (an effect the
   runtime module answers, a runtime module's own entry) and where the
