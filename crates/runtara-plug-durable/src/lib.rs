@@ -10,6 +10,11 @@
 //! - An error is recorded as a value is, so a call that failed is not made again.
 //! - A group's outcome is recorded when its body ends, and its body is skipped after.
 //! - "Not yet" records nothing and suspends the program.
+//! - What the program held where it suspended, its capture, is kept under the run's key
+//!   `_c`, replacing the one before. A run resumes from it where it can: it goes straight to
+//!   where the capture was taken, and replays only what was recorded after. It cannot where
+//!   a step around that place has ended since, whose records the store may have dropped;
+//!   the run then replays from its start.
 //! - Every record's payload is the runtime's exact encoding of the value or the error, an
 //!   effect's as a group's.
 //! - Every record is wrapped in a versioned v2 envelope carrying its provenance (`meta`),
@@ -37,12 +42,17 @@ use runtara_lisp_rt::tables;
 /// runtime's exact encoding; version 1 held an effect's as its import's JSON, and is refused.
 ///
 /// Layout:
-/// `[version: u8 = 0x02] [kind: u8 = b'v'|b'e'|b's'] [meta_len: u16 LE] [meta: UTF-8] [payload]`
+/// `[version: u8 = 0x02] [kind: u8 = b'v'|b'e'|b's'|b'c'] [meta_len: u16 LE] [meta: UTF-8]
+/// [payload]`
 pub const RECORD_VERSION: u8 = 2;
 
 const KIND_VALUE: u8 = b'v';
 const KIND_ERROR: u8 = b'e';
 const KIND_SKIPPED: u8 = b's';
+const KIND_CAPTURE: u8 = b'c';
+
+/// The provenance of a capture record.
+const CAPTURE_META: &str = "capture";
 
 /// The kind of outcome stored in a durable record envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +60,8 @@ pub enum RecordKind {
     Value,
     Error,
     Skipped,
+    /// What the program held where it suspended: kept under the run's key, `_c`.
+    Capture,
 }
 
 /// Decoded view over a durable record envelope of the current `RECORD_VERSION`.
@@ -133,6 +145,11 @@ pub fn encode_skipped(meta: &str) -> Vec<u8> {
     encode_record(KIND_SKIPPED, meta, &[])
 }
 
+/// Encode a capture record: what the runtime took where the program suspended.
+pub fn encode_capture(payload: &[u8]) -> Vec<u8> {
+    encode_record(KIND_CAPTURE, CAPTURE_META, payload)
+}
+
 /// Decode a durable record envelope of the current version. Fails closed on empty, legacy/unversioned,
 /// unknown-version, truncated, or invalid records.
 pub fn decode_record(bytes: &[u8]) -> Result<RecordView<'_>, RecordError> {
@@ -149,6 +166,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<RecordView<'_>, RecordError> {
         KIND_VALUE => RecordKind::Value,
         KIND_ERROR => RecordKind::Error,
         KIND_SKIPPED => RecordKind::Skipped,
+        KIND_CAPTURE => RecordKind::Capture,
         other => return Err(RecordError::UnknownKind(other)),
     };
     let meta_len = u16::from_le_bytes([rest[1], rest[2]]) as usize;
@@ -258,6 +276,54 @@ pub fn site_key(site: Place<'_>) -> Vec<u8> {
         .into_bytes()
 }
 
+/// The key the run's capture is kept under: `_c`, a record of the run itself.
+pub fn capture_key() -> Vec<u8> {
+    let record = keys::Record::new(keys::Kind::Capture, None).expect("a capture has no number");
+    keys::run_key(record)
+        .expect("a capture is no effect's outcome")
+        .to_string()
+        .into_bytes()
+}
+
+/// A record of the wrong kind where an outcome is kept: the store is not this plug's.
+fn misplaced(key: &[u8]) -> Vec<u8> {
+    format_abort(key, &RecordError::UnknownKind(KIND_CAPTURE))
+}
+
+/// Whether a capture taken at `site` on `path` can be resumed from: no step around the site
+/// has an outcome recorded at the path the capture was taken on. One that has may have had
+/// what was recorded inside it dropped, which a restore would replay.
+fn running_around<S: Store>(store: &mut S, site: u32, path: &[u32]) -> bool {
+    let mut group = tables::site(site).and_then(|site| site.group);
+    while let Some(id) = group {
+        let Some(entered) = tables::group(id) else {
+            return false;
+        };
+        let Some(at) = path.get(..entered.path.len()) else {
+            return false;
+        };
+        let key = tables::with_keys(|t| keys::group_key(id, at, t, None));
+        match key {
+            Ok(key) if store.get(key.to_string().as_bytes()).is_none() => {}
+            _ => return false,
+        }
+        group = entered.parent;
+    }
+    true
+}
+
+/// The site and path a capture names, read from its JSON.
+fn capture_place(capture: &[u8]) -> Option<(u32, Vec<u32>)> {
+    let taken: serde_json::Value = serde_json::from_slice(capture).ok()?;
+    let site = u32::try_from(taken["site"].as_u64()?).ok()?;
+    let path = taken["path"]
+        .as_array()?
+        .iter()
+        .map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok()))
+        .collect::<Option<Vec<_>>>()?;
+    Some((site, path))
+}
+
 fn site_meta(site_id: u32) -> String {
     tables::with(|t| {
         t.sites
@@ -330,6 +396,7 @@ impl<S: Store> Hook for Durable<S> {
                 Before::Use(Outcome::Error(view.payload.to_vec()))
             }
             RecordKind::Skipped => Before::Skipped,
+            RecordKind::Capture => Before::Abort(misplaced(&key)),
         }
     }
 
@@ -369,6 +436,7 @@ impl<S: Store> Hook for Durable<S> {
             RecordKind::Value => GroupEnter::Skip(GroupOutcome::Value(view.payload.to_vec())),
             RecordKind::Error => GroupEnter::Skip(GroupOutcome::Error(view.payload.to_vec())),
             RecordKind::Skipped => GroupEnter::Skipped,
+            RecordKind::Capture => GroupEnter::Abort(misplaced(&key)),
         }
     }
 
@@ -379,6 +447,26 @@ impl<S: Store> Hook for Durable<S> {
             GroupOutcome::Error(bytes) => encode_error(&meta, bytes),
         };
         self.store.put(&group_key(group), &record);
+    }
+
+    /// Kept under `_c`, replacing the one before, after the record of the effect the program
+    /// suspends at. Whether a store keeps each one is its own to decide: a run resumes from
+    /// an older one as well, and replays what was recorded after it.
+    fn captured(&mut self, capture: &[u8]) {
+        self.store.put(&capture_key(), &encode_capture(capture));
+    }
+
+    /// The capture kept under `_c`, where no step around its site has ended since it was
+    /// taken; `None`, and the run replays from its start, where one has, or where there is no
+    /// capture to read.
+    fn restore(&mut self) -> Option<Vec<u8>> {
+        let stored = self.store.get(&capture_key())?;
+        let view = decode_record(&stored).ok()?;
+        if view.kind != RecordKind::Capture {
+            return None;
+        }
+        let (site, path) = capture_place(view.payload)?;
+        running_around(&mut self.store, site, &path).then(|| view.payload.to_vec())
     }
 }
 

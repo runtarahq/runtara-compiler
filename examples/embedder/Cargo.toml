@@ -19,3 +19,8 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The run's key (`run_key`, `_c`) is on branch `run-key` of runtara-durable-keys, not yet
+# pushed: built from the checkout beside this repository until it is.
+[patch."https://github.com/runtarahq/runtara-durable-keys"]
+runtara-durable-keys = { path = "../../../runtara-durable-keys" }

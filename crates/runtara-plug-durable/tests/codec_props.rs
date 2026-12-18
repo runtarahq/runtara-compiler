@@ -8,8 +8,8 @@ use proptest::prelude::*;
 use runtara_lisp_rt::hook::{Before, GroupEnter, Hook, Place};
 use runtara_lisp_rt::tables::{self, Group, Site, Tables};
 use runtara_plug_durable::{
-    Durable, RECORD_VERSION, RecordError, RecordKind, Store, decode_record, encode_error,
-    encode_skipped, encode_value, group_meta,
+    Durable, RECORD_VERSION, RecordError, RecordKind, Store, decode_record, encode_capture,
+    encode_error, encode_skipped, encode_value, group_meta,
 };
 
 #[derive(Default)]
@@ -65,30 +65,32 @@ proptest! {
     /// and distinct inputs never encode to identical bytes.
     #[test]
     fn envelope_roundtrips_and_is_injective(
-        kind_a in 0u8..3,
+        kind_a in 0u8..4,
         meta_a in arb_meta(),
         payload_a in prop::collection::vec(any::<u8>(), 0..128),
-        kind_b in 0u8..3,
+        kind_b in 0u8..4,
         meta_b in arb_meta(),
         payload_b in prop::collection::vec(any::<u8>(), 0..128),
     ) {
-        fn encode<'a>(k: u8, m: &str, p: &'a [u8]) -> (RecordKind, Vec<u8>, &'a [u8]) {
+        // A capture's provenance is always `capture`.
+        fn encode<'a>(k: u8, m: &'a str, p: &'a [u8]) -> (RecordKind, Vec<u8>, &'a str, &'a [u8]) {
             match k {
-                0 => (RecordKind::Value, encode_value(m, p), p),
-                1 => (RecordKind::Error, encode_error(m, p), p),
-                _ => (RecordKind::Skipped, encode_skipped(m), &[][..]),
+                0 => (RecordKind::Value, encode_value(m, p), m, p),
+                1 => (RecordKind::Error, encode_error(m, p), m, p),
+                2 => (RecordKind::Skipped, encode_skipped(m), m, &[][..]),
+                _ => (RecordKind::Capture, encode_capture(p), "capture", p),
             }
         }
 
-        let (rk_a, enc_a, exp_payload_a) = encode(kind_a, &meta_a, &payload_a);
+        let (rk_a, enc_a, exp_meta_a, exp_payload_a) = encode(kind_a, &meta_a, &payload_a);
         let view_a = decode_record(&enc_a).expect("freshly encoded record decodes");
         prop_assert_eq!(view_a.version, RECORD_VERSION);
         prop_assert_eq!(view_a.kind, rk_a);
-        prop_assert_eq!(view_a.meta, meta_a.as_str());
+        prop_assert_eq!(view_a.meta, exp_meta_a);
         prop_assert_eq!(view_a.payload, exp_payload_a);
 
-        let (rk_b, enc_b, exp_payload_b) = encode(kind_b, &meta_b, &payload_b);
-        if (rk_a, meta_a.as_str(), exp_payload_a) != (rk_b, meta_b.as_str(), exp_payload_b) {
+        let (rk_b, enc_b, exp_meta_b, exp_payload_b) = encode(kind_b, &meta_b, &payload_b);
+        if (rk_a, exp_meta_a, exp_payload_a) != (rk_b, exp_meta_b, exp_payload_b) {
             prop_assert_ne!(enc_a, enc_b, "distinct records collided in encoding");
         }
     }
@@ -101,7 +103,7 @@ proptest! {
         payload in prop::collection::vec(any::<u8>(), 0..64),
         raw in prop::collection::vec(any::<u8>(), 0..128),
         bad_version in any::<u8>().prop_filter("not the current version", |v| *v != RECORD_VERSION),
-        bad_kind in any::<u8>().prop_filter("not v/e/s", |k| !matches!(*k, b'v' | b'e' | b's')),
+        bad_kind in any::<u8>().prop_filter("not v/e/s/c", |k| !matches!(*k, b'v' | b'e' | b's' | b'c')),
         extra in prop::collection::vec(any::<u8>(), 1..16),
     ) {
         // 1. Arbitrary byte slices never panic.

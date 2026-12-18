@@ -438,8 +438,9 @@ fn a_recorded_run_replays_without_calling_an_effect() {
     assert_eq!(again, first);
     assert_eq!(host.calls.len(), 2, "an effect was called again on replay");
     assert_eq!(host.puts, 4, "something was recorded again on replay");
-    // Each step was skipped on its own record: the effects inside were not looked up.
-    assert_eq!(host.gets - gets, 2);
+    // Each step was skipped on its own record: the effects inside were not looked up. The
+    // run looked for a capture to resume from first, and found none: it never suspended.
+    assert_eq!(host.gets - gets, 1 + 2);
 }
 
 #[test]
@@ -647,7 +648,8 @@ fn a_named_group_records_its_outcome_after_its_handler() {
         let (again, host) = run_once(&compiled, host, json!({}));
         assert_eq!(again, ended);
         assert_eq!(host.calls.len(), 2);
-        assert_eq!(host.gets - gets, 1);
+        // The capture looked for, then the step's record.
+        assert_eq!(host.gets - gets, 1 + 1);
     }
 }
 
