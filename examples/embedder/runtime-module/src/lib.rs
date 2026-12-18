@@ -3,7 +3,8 @@
 //! An embedder's runtime module.
 //!
 //! It is the runtime, the durable plug, and a plug of the embedder's own that wraps the
-//! durable one and tells the host when each step starts and ends. Built for
+//! durable one and tells the host when each step starts and ends, and when a `fail` the
+//! author wrote raises its error. Built for
 //! `wasm32-unknown-unknown`, it is what the embedder hands the compiler as the runtime
 //! module:
 //!
@@ -146,6 +147,21 @@ mod module {
                     GroupOutcome::Error(_) => "failed",
                 },
             );
+        }
+
+        /// A `fail` is no step, and the durable plug records nothing of it: the host is only
+        /// told, under the id a canvas gives it. One no `try` catches ends the run.
+        fn fail(&mut self, fail: Place<'_>, error: &[u8]) {
+            let fail = tables::fail(fail.id);
+            let event = json!({
+                "step": fail.as_ref().map(|f| f.id.as_str()),
+                "kind": "Fail",
+                "event": if fail.as_ref().is_some_and(|f| f.caught) { "raised" } else { "stopped" },
+                "error": serde_json::from_slice::<serde_json::Value>(error).ok(),
+            })
+            .to_string();
+            // SAFETY: the text is readable for its length.
+            unsafe { emit(event.as_ptr(), event.len() as u32) }
         }
     }
 

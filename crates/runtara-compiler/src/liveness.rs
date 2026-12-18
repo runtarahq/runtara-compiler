@@ -10,6 +10,8 @@
 //!   eagerly and may fail or diverge at run time.
 //! - `caught`: whether an enclosing `GExpr::Group` carries an error handler (`try`
 //!   or custom form handler).
+//!
+//! Every `GExpr::Fail` gets `caught` the same way (its `result_used` says nothing).
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,7 +34,7 @@ impl Default for StepLiveness {
 }
 
 /// Analyze `root`, returning liveness keyed by the pointer address of each named
-/// `GExpr::Group` node in `root`.
+/// `GExpr::Group` node and each `GExpr::Fail` node in `root`.
 pub(crate) fn analyze(root: &GExpr) -> HashMap<*const GExpr, StepLiveness> {
     let mut out = HashMap::new();
     walk(root, true, false, &mut out);
@@ -124,6 +126,20 @@ fn walk(
             live
         }
         GExpr::Call { args, .. } => {
+            let mut live = HashSet::new();
+            for arg in args {
+                live.extend(walk(arg, true, caught, out));
+            }
+            live
+        }
+        GExpr::Fail { args, .. } => {
+            out.insert(
+                expr as *const GExpr,
+                StepLiveness {
+                    result_used: used,
+                    caught,
+                },
+            );
             let mut live = HashSet::new();
             for arg in args {
                 live.extend(walk(arg, true, caught, out));

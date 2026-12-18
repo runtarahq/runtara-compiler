@@ -13,7 +13,8 @@
 //!   The options are passed on as written, in a map of their own. The step's kind is the
 //!   declaration's, or the effect's name.
 //! - **`try`** becomes a group with a handler.
-//! - **`fail`** is an operator, and needs nothing here.
+//! - **`fail`** the author wrote becomes a [`GExpr::Fail`] with its id: the operator, and a
+//!   plug told the error first. It is no step and nothing records it.
 //!
 //! - **`loop` and `recur`** become a [`GExpr::Loop`], **a mapping form over a function that
 //!   calls an effect** a [`GExpr::Each`], and **futures** a [`GExpr::Parallel`]. A loop and a
@@ -28,14 +29,15 @@ use runtara_lisp::ast::{
 };
 use runtara_lisp::kernel::{Control, KExpr, Lit, MAIN_BRANCH, expand_with_helpers};
 use runtara_lisp::node_ids::{
-    RESERVED_STEP_IDS, StepId, nearest_step_id, step_ids, unnamed_call_id,
+    FailId, RESERVED_STEP_IDS, StepId, fail_ids, nearest_step_id, step_ids, unnamed_call_id,
 };
+use runtara_lisp::pure_expr::PureExprOp;
 use runtara_lisp::span::{Span, Spanned};
 use runtara_lisp::{EffectDeclarations, EffectName};
 use serde_json::Value;
 
 use crate::forms::{Arg, FormCall, Forms, NoForms};
-use crate::general::{GBinding, GExpr, GPattern, Handler, IdFrom, ParallelBody, Step};
+use crate::general::{FailPlace, GBinding, GExpr, GPattern, Handler, IdFrom, ParallelBody, Step};
 
 /// Why a workflow has no general kernel form.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +109,8 @@ struct Lower<'a> {
     effects: &'a EffectDeclarations,
     forms: &'a dyn Forms,
     ids: BTreeMap<(usize, usize), StepId>,
+    /// The id of each `fail` the author wrote, by its span.
+    fails: BTreeMap<(usize, usize), FailId>,
     taken: HashSet<String>,
 }
 
@@ -136,6 +140,7 @@ pub fn lower_workflow_with(
             .chain(RESERVED_STEP_IDS.map(str::to_string))
             .collect(),
         ids,
+        fails: fail_ids(workflow),
     };
     let body = expand_with_helpers(&workflow.body, &workflow.helpers);
     let mut locals = HashSet::new();
@@ -277,10 +282,21 @@ impl Lower<'_> {
                     None => None,
                 },
             },
-            KExpr::Pure { op, args } => GExpr::Call {
-                op: op.to_pure_expr_op(),
-                args: all(self, args)?,
-            },
+            KExpr::Pure { op, args } => {
+                let args = all(self, args)?;
+                let op = op.to_pure_expr_op();
+                match self.fails.get(&(expr.span.start, expr.span.end)) {
+                    Some(fail) if op == PureExprOp::Fail => GExpr::Fail {
+                        place: FailPlace {
+                            id: fail.id.clone(),
+                            id_from: fail.id_from,
+                            span: Some(expr.span),
+                        },
+                        args,
+                    },
+                    _ => GExpr::Call { op, args },
+                }
+            }
             KExpr::Coll {
                 op,
                 f,

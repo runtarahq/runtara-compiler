@@ -1,12 +1,12 @@
 // Copyright (C) 2026 SyncMyOrders Sp. z o.o.
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The site and group tables: what is known about each effect site and each group before a
-//! program runs.
+//! The site, group and fail tables: what is known about each effect site, each group and
+//! each `fail` the author wrote before a program runs.
 //!
 //! A plug is built before any program exists, so it cannot hold a program's ids. The compiler
 //! writes the tables into the program as JSON, the program hands them to the runtime when it
 //! starts, and a plug reads an entry by the id its hook was called with ([`site`],
-//! [`group`]).
+//! [`group`], [`fail`]).
 //!
 //! The tables also hold what the embedder had the program carry to its own runtime module
 //! ([`carried`]): a text the compiler was given and does not read.
@@ -101,19 +101,37 @@ pub struct Group {
     pub caught: bool,
 }
 
+/// What is known of a `fail` the author wrote. It is no step and has no key: nothing records
+/// it, and a plug is only told it ran ([`crate::hook::Hook::fail`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fail {
+    /// The `fail`'s id, as a canvas has it: the name it is bound to, or a number (`fail-1`).
+    pub id: String,
+    pub id_from: IdFrom,
+    /// The innermost group the `fail` is in.
+    pub group: Option<u32>,
+    /// What each entry of the `fail`'s path is, outermost first, as a site's.
+    pub path: Vec<Entry>,
+    /// Whether its failure is held where it is raised: a `try` around it catches it, or a
+    /// `future` keeps it until `@` reads it. One that is not ends the run there.
+    pub caught: bool,
+}
+
 /// A program's tables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tables {
     pub sites: Vec<Site>,
     pub groups: Vec<Group>,
+    /// Every `fail` the author wrote, by its id. Not part of any key.
+    pub fails: Vec<Fail>,
     /// What the embedder had the program carry to its runtime module: a text of the
     /// embedder's own, which nothing here reads. `None` where it gave none.
     pub carried: Option<String>,
 }
 
 impl Tables {
-    /// The JSON the compiler writes: `{"sites": [...], "groups": [...]}`, and `"carried"`
-    /// where the embedder gave a text to carry.
+    /// The JSON the compiler writes: `{"sites": [...], "groups": [...]}`, `"fails"` where
+    /// the program has any, and `"carried"` where the embedder gave a text to carry.
     pub fn to_json(&self) -> Value {
         let sites: Vec<Value> = self
             .sites
@@ -151,6 +169,22 @@ impl Tables {
             })
             .collect();
         let mut tables = serde_json::json!({"sites": sites, "groups": groups});
+        if !self.fails.is_empty() {
+            let fails: Vec<Value> = self
+                .fails
+                .iter()
+                .map(|f| {
+                    serde_json::json!({
+                        "id": f.id,
+                        "idFrom": f.id_from.as_str(),
+                        "group": f.group,
+                        "path": entries_json(&f.path),
+                        "caught": f.caught,
+                    })
+                })
+                .collect();
+            tables["fails"] = Value::Array(fails);
+        }
         if let Some(carried) = &self.carried {
             tables["carried"] = Value::String(carried.clone());
         }
@@ -233,6 +267,25 @@ impl Tables {
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
                 caught: group.get("caught").and_then(Value::as_bool).unwrap_or(true),
+            });
+        }
+        // Tables written before a `fail` had a place have none.
+        for fail in value
+            .get("fails")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            tables.fails.push(Fail {
+                id: text(fail, "id")?,
+                id_from: fail
+                    .get("idFrom")
+                    .and_then(Value::as_str)
+                    .and_then(IdFrom::parse)
+                    .ok_or_else(|| "invalid tables: a fail has no `idFrom`".to_string())?,
+                group: opt_u32(fail, "group")?,
+                path: entries(fail)?,
+                caught: fail.get("caught").and_then(Value::as_bool).unwrap_or(true),
             });
         }
         // Tables written before a program could carry anything carry nothing.
@@ -336,6 +389,7 @@ unsafe impl Sync for WasmTables {}
 static TABLES: WasmTables = WasmTables(UnsafeCell::new(Tables {
     sites: Vec::new(),
     groups: Vec::new(),
+    fails: Vec::new(),
     carried: None,
 }));
 
@@ -391,6 +445,11 @@ pub fn site(id: u32) -> Option<Site> {
 /// The entry of a group.
 pub fn group(id: u32) -> Option<Group> {
     with(|tables| tables.groups.get(id as usize).cloned())
+}
+
+/// The running program's `fail` with this id.
+pub fn fail(id: u32) -> Option<Fail> {
+    with(|tables| tables.fails.get(id as usize).cloned())
 }
 
 /// `f` of the running program's tables, without a copy.
@@ -449,6 +508,13 @@ mod tests {
                 result_used: true,
                 caught: false,
             }],
+            fails: vec![Fail {
+                id: "fail-1".to_string(),
+                id_from: IdFrom::Derived,
+                group: Some(0),
+                path: vec![Entry::Pass(3), Entry::Branch],
+                caught: true,
+            }],
             carried: Some("report-steps".to_string()),
         };
         let text = tables.to_json().to_string();
@@ -458,6 +524,8 @@ mod tests {
         set(tables.clone());
         assert_eq!(site(0), Some(tables.sites[0].clone()));
         assert_eq!(group(0), Some(tables.groups[0].clone()));
+        assert_eq!(fail(0), Some(tables.fails[0].clone()));
+        assert_eq!(fail(1), None);
         assert_eq!(site(2), None);
         assert_eq!(carried().as_deref(), Some("report-steps"));
     }
@@ -527,5 +595,13 @@ mod tests {
         let json = tables.to_json();
         assert!(json.get("carried").is_none());
         assert_eq!(Tables::parse(json.to_string().as_bytes()).unwrap(), tables);
+    }
+
+    #[test]
+    fn tables_with_no_fail_say_nothing_of_fails() {
+        let json = Tables::default().to_json();
+        assert!(json.get("fails").is_none());
+        let read = Tables::parse(br#"{"sites": [], "groups": []}"#).unwrap();
+        assert!(read.fails.is_empty());
     }
 }

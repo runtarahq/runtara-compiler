@@ -48,6 +48,18 @@ pub struct Step {
     pub span: Option<Span>,
 }
 
+/// A `fail` the author wrote: the place a plug is told of when it runs. It is no step, and
+/// nothing records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailPlace {
+    /// The `fail`'s id: the name it is bound to, or a number (`fail-1`). A step ID's
+    /// characters, but no step's: it is never part of a key.
+    pub id: String,
+    pub id_from: IdFrom,
+    /// Source span of the `fail`, when lowered from source. Kept off-Wasm for `Description`.
+    pub span: Option<Span>,
+}
+
 /// What a group does when its body fails: `body` runs with the error bound to `error`, and
 /// its value is the group's.
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +137,13 @@ pub enum GExpr {
     },
     Call {
         op: PureExprOp,
+        args: Vec<GExpr>,
+    },
+    /// `(fail args...)` at a place of its own: what [`PureExprOp::Fail`] does, and a plug is
+    /// told the error first. A `fail` with no place (one a program was given as a pure
+    /// expression, or one the compiler made) is a [`GExpr::Call`].
+    Fail {
+        place: FailPlace,
         args: Vec<GExpr>,
     },
     /// A collection form. Its function's body holds no effect.
@@ -281,7 +300,7 @@ impl GExpr {
                     each(value);
                 }
             }
-            Self::Call { args, .. } => args.iter().for_each(each),
+            Self::Call { args, .. } | Self::Fail { args, .. } => args.iter().for_each(each),
             Self::Coll {
                 body,
                 collection,
@@ -368,7 +387,9 @@ impl GExpr {
                     value.walk_mut(f);
                 }
             }
-            Self::Call { args, .. } => args.iter_mut().for_each(|a| a.walk_mut(f)),
+            Self::Call { args, .. } | Self::Fail { args, .. } => {
+                args.iter_mut().for_each(|a| a.walk_mut(f))
+            }
             Self::Coll {
                 body,
                 collection,
@@ -418,17 +439,16 @@ impl GExpr {
         }
     }
 
-    /// Give every step inside a new id: what `rename` makes of the one it has. A program
-    /// brought into another, such as a child workflow's body, keeps its steps apart from the
-    /// other's this way.
+    /// Give every step inside a new id: what `rename` makes of the one it has, and every
+    /// `fail` too. A program brought into another, such as a child workflow's body, keeps its
+    /// steps apart from the other's this way.
     pub fn rename_steps(&mut self, rename: &dyn Fn(&str) -> String) {
-        self.walk_mut(&mut |e| {
-            if let Self::Group {
+        self.walk_mut(&mut |e| match e {
+            Self::Group {
                 step: Some(step), ..
-            } = e
-            {
-                step.id = rename(&step.id);
-            }
+            } => step.id = rename(&step.id),
+            Self::Fail { place, .. } => place.id = rename(&place.id),
+            _ => {}
         });
     }
 
@@ -471,7 +491,9 @@ impl GExpr {
                     value.replace_refs(with);
                 }
             }
-            Self::Call { args, .. } => args.iter_mut().for_each(|a| a.replace_refs(with)),
+            Self::Call { args, .. } | Self::Fail { args, .. } => {
+                args.iter_mut().for_each(|a| a.replace_refs(with))
+            }
             Self::Coll {
                 body,
                 collection,

@@ -183,7 +183,48 @@ pub enum DiagnosticSeverity {
     Warning,
 }
 
+/// Another place a diagnostic is about, beside its own span: the first of two steps with one
+/// id, say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Related {
+    pub span: Span,
+    /// The id of the construct there, as a canvas has it, where it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    /// What the place is to the diagnostic, such as `first-definition`.
+    pub role: String,
+}
+
+/// The kind of edit that would mend what a diagnostic reports. It names the edit and no
+/// more: what to put where is the diagnostic's `params` and spans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum FixKind {
+    /// Give the step another id: a name of its own, or an `:id`.
+    RenameStep,
+    /// Declare the variable in the workflow's `:variables`.
+    DeclareVariable,
+    /// Give the call the input it requires.
+    AddInput,
+    /// Close the form left open, with the delimiter in `params.close`.
+    CloseForm,
+    /// Remove the delimiter that closes nothing.
+    RemoveDelimiter,
+    /// Give the map's last key a value, or remove the key.
+    CompleteMap,
+}
+
 /// A span-annotated error or warning emitted by the lexer, parser, or validator.
+///
+/// `message` is a sentence for a reader. What a program needs to say it its own way is
+/// beside it: the stable `code`, the values the message names (`params`), the other places
+/// it is about (`related`), and the kind of edit that would mend it (`fix`). Each of the
+/// three is left out of the JSON when it is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -197,7 +238,39 @@ pub struct Diagnostic {
     pub span: Span,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<Related>,
+    /// The values the message names, by name: what [`DIAGNOSTIC_PARAMS`] lists for the code.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub params: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<FixKind>,
 }
+
+/// The params each code's diagnostics carry, by code. A code not listed carries none.
+pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
+    // The reader: a form left open, a delimiter that closes nothing, a map with no value for
+    // its last key.
+    ("L005", &["open", "close", "found"]),
+    ("L006", &["key"]),
+    // Validation.
+    ("E020", &["namespace"]),
+    ("E021", &["namespace", "member"]),
+    ("E022", &["effect", "input"]),
+    ("E023", &["effect", "takes", "given"]),
+    ("E024", &["effect"]),
+    ("E137", &["variable"]),
+    ("E147", &["what", "value"]),
+    ("E150", &["variable", "type"]),
+    ("E152", &["id"]),
+    ("E153", &["id", "reason"]),
+    ("L030", &["field", "what"]),
+    ("L031", &["name", "field", "on"]),
+    ("L033", &["branch"]),
+    ("L042", &["field", "what"]),
+    ("L043", &["variable"]),
+];
 
 impl Diagnostic {
     pub fn error(code: impl Into<String>, message: impl Into<String>, span: Span) -> Self {
@@ -208,6 +281,9 @@ impl Diagnostic {
             hint: None,
             span,
             node_id: None,
+            related: Vec::new(),
+            params: serde_json::Map::new(),
+            fix: None,
         }
     }
 
@@ -219,6 +295,9 @@ impl Diagnostic {
             hint: None,
             span,
             node_id: None,
+            related: Vec::new(),
+            params: serde_json::Map::new(),
+            fix: None,
         }
     }
 
@@ -229,6 +308,32 @@ impl Diagnostic {
 
     pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
         self.node_id = Some(node_id.into());
+        self
+    }
+
+    /// Another place the diagnostic is about, with what it is to it.
+    pub fn with_related(
+        mut self,
+        span: Span,
+        node_id: Option<String>,
+        role: impl Into<String>,
+    ) -> Self {
+        self.related.push(Related {
+            span,
+            node_id,
+            role: role.into(),
+        });
+        self
+    }
+
+    /// A value the message names.
+    pub fn with_param(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.params.insert(name.to_string(), value.into());
+        self
+    }
+
+    pub fn with_fix(mut self, fix: FixKind) -> Self {
+        self.fix = Some(fix);
         self
     }
 }

@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, HashMap};
 use runtara_lisp::pure_expr::{CollOp, PureExprOp};
 use runtara_lisp::span::Span;
 use runtara_lisp::{CoreType, EffectDeclarations, EffectName, HandedImport, ImportName};
-use runtara_lisp_forms::{EffectCall, GBinding, GExpr, GPattern, Handler, Step};
+use runtara_lisp_forms::{EffectCall, FailPlace, GBinding, GExpr, GPattern, Handler, Step};
 use runtara_lisp_rt::tables::{self, Entry, Tables};
 use serde_json::Value;
 use wasm_encoder::{BlockType, Function, Instruction as I, MemArg, ValType};
@@ -141,6 +141,8 @@ pub(crate) struct Module<'d> {
     pub(crate) step_spans: Vec<Option<Span>>,
     /// Source span for each site in `tables.sites` (off-Wasm, for `Description`).
     pub(crate) site_spans: Vec<Option<Span>>,
+    /// Source span for each `fail` in `tables.fails` (off-Wasm, for `Description`).
+    pub(crate) fail_spans: Vec<Option<Span>>,
     /// Whether each site in `tables.sites` was synthesized by the compiler (e.g. a deadline
     /// clock read), kept off-Wasm for `Description`.
     pub(crate) synthetic_sites: Vec<bool>,
@@ -185,6 +187,7 @@ impl<'d> Module<'d> {
             tables: Tables::default(),
             step_spans: Vec::new(),
             site_spans: Vec::new(),
+            fail_spans: Vec::new(),
             synthetic_sites: Vec::new(),
             out: program.scratch(8),
             site_ordinals: BTreeMap::new(),
@@ -418,6 +421,19 @@ impl<'d> Module<'d> {
         self.step_spans.push(step.span);
         self.tables.groups.len() as u32 - 1
     }
+
+    /// A new `fail` with a place: its id.
+    fn fail(&mut self, place: &FailPlace, path: &[Entry], group: Option<u32>, caught: bool) -> u32 {
+        self.tables.fails.push(tables::Fail {
+            id: place.id.clone(),
+            id_from: place.id_from,
+            group,
+            path: path.to_vec(),
+            caught,
+        });
+        self.fail_spans.push(place.span);
+        self.tables.fails.len() as u32 - 1
+    }
 }
 
 /// The ids a body was given when it was emitted: of its effect sites and its groups, in the
@@ -430,6 +446,7 @@ impl<'d> Module<'d> {
 enum Given {
     Site(Option<(u32, Option<u32>, u32, Option<u32>)>),
     Group(u32),
+    Fail(u32),
 }
 
 enum Ids {
@@ -583,7 +600,9 @@ impl<'a, 'd> Emit<'a, 'd> {
         });
         match given {
             Given::Site(site) => site,
-            Given::Group(_) => unreachable!("a body is emitted the same way twice"),
+            Given::Group(_) | Given::Fail(_) => {
+                unreachable!("a body is emitted the same way twice")
+            }
         }
     }
 
@@ -598,8 +617,47 @@ impl<'a, 'd> Emit<'a, 'd> {
             ))
         }) {
             Given::Group(id) => id,
-            Given::Site(_) => unreachable!("a body is emitted the same way twice"),
+            Given::Site(_) | Given::Fail(_) => {
+                unreachable!("a body is emitted the same way twice")
+            }
         }
+    }
+
+    fn fail_id(&mut self, place: &FailPlace, caught: bool) -> u32 {
+        let level = self.ids.len();
+        match self.given(level, &mut |emit| {
+            Given::Fail(emit.module.fail(
+                place,
+                &emit.path_groups,
+                emit.groups.last().copied(),
+                caught,
+            ))
+        }) {
+            Given::Fail(id) => id,
+            Given::Site(_) | Given::Group(_) => {
+                unreachable!("a body is emitted the same way twice")
+            }
+        }
+    }
+
+    /// `(fail args...)` at a place of its own: the operator, then the plug told of the error
+    /// it raised, before the error unwinds.
+    fn fail_at(&mut self, node: &GExpr, place: &FailPlace, args: &[GExpr], depth: u32) {
+        let caught = self
+            .liveness
+            .get(&(node as *const GExpr))
+            .is_none_or(|l| l.caught);
+        let id = self.fail_id(place, caught);
+        self.places_of(args, depth);
+        self.place(depth);
+        self.op(I::I32Const(args.len() as i32));
+        self.rt("rt_op_fail");
+        if self.module.has_plug {
+            self.op(I::I32Const(id as i32));
+            self.path();
+            self.rt("rt_fail_report");
+        }
+        self.test();
     }
 
     fn op(&mut self, instruction: I<'static>) {
@@ -962,6 +1020,7 @@ impl<'a, 'd> Emit<'a, 'd> {
                 self.rt("rt_map");
             }
             GExpr::Call { op, args } => self.emit_call(*op, args, depth),
+            GExpr::Fail { place, args } => self.fail_at(expr, place, args, depth),
             GExpr::Coll {
                 op,
                 params,
@@ -2231,7 +2290,7 @@ fn count_ref_roots<'a>(expr: &'a GExpr, in_loop: bool, counts: &mut BTreeMap<&'a
                 count_ref_roots(v, in_loop, counts);
             }
         }
-        GExpr::Call { args, .. } => {
+        GExpr::Call { args, .. } | GExpr::Fail { args, .. } => {
             for arg in args {
                 count_ref_roots(arg, in_loop, counts);
             }

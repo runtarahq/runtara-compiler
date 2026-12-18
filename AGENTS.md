@@ -12,9 +12,9 @@ update the documentation in the same change.
 - `crates/runtara-lisp-rt` is the runtime: values, one function per
   operator (`ops.rs`), JSON, handle scopes, the hook trait, and the
   functions a wasm runtime module exports (`abi.rs`), the plug slot, the
-  site and group tables, and the required-input check. It reads no clock,
-  no random source and no environment, and must stay so: the plain runtime
-  module has no imports, and a plug's are its own crate's.
+  site, group and fail tables, and the required-input check. It reads no
+  clock, no random source and no environment, and must stay so: the plain
+  runtime module has no imports, and a plug's are its own crate's.
 - `crates/runtara-rt-plain` is that runtime as a wasm module with no plug.
   Its tests build it for `wasm32-unknown-unknown` and run it in wasmtime, so
   `cargo test` needs that target installed (`rust-toolchain.toml` names it).

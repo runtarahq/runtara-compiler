@@ -32,4 +32,7 @@ pub use effect::{
 };
 pub use eval::{EvalContext, EvalError, lower_pure_expr};
 pub use parse::{parse_expr, parse_expr_with_requires, parse_require_specs, parse_workflow};
-pub use span::{Diagnostic, DiagnosticSeverity, LineIndex, SourceSpanView, Span, Spanned};
+pub use span::{
+    DIAGNOSTIC_PARAMS, Diagnostic, DiagnosticSeverity, FixKind, LineIndex, Related, SourceSpanView,
+    Span, Spanned,
+};

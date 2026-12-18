@@ -3,7 +3,7 @@
 //! Raw S-expression parser for the EDN syntax.
 
 use crate::lexer::{Comment, Token, tokenize, tokenize_with_comments};
-use crate::span::{Diagnostic, Span, Spanned};
+use crate::span::{Diagnostic, FixKind, Span, Spanned};
 
 /// Untyped S-expression tree produced directly from tokens.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,23 +44,40 @@ impl SExpr {
     }
 }
 
+/// How an atom is written, for a message that names it; `None` for a form that is not one.
+fn atom_text(expr: &SExpr) -> Option<String> {
+    Some(match expr {
+        SExpr::Nil => "nil".to_string(),
+        SExpr::Bool(b) => b.to_string(),
+        SExpr::Int(n) => n.to_string(),
+        SExpr::BigInt(digits) => digits.clone(),
+        SExpr::Keyword(k) => format!(":{k}"),
+        SExpr::Symbol(name) => name.clone(),
+        SExpr::Str(text) => format!("{text:?}"),
+        _ => return None,
+    })
+}
+
 /// Parse a source string containing exactly one top-level S-expression.
 pub fn parse_single_sexpr(src: &str) -> Result<Spanned<SExpr>, Diagnostic> {
     let tokens = tokenize(src)?;
     let mut parser = SExprParser::new(tokens);
     let first = parser.parse_one()?.ok_or_else(|| {
-        Diagnostic::error(
-            "L005",
-            "expected an S-expression, found empty input",
-            Span::new(0, 0, 1, 1),
-        )
+        Diagnostic::error("L005", "There is no expression here", Span::new(0, 0, 1, 1))
+            .with_hint("write the expression")
     })?;
     if let Some(extra) = parser.peek() {
+        // A closing delimiter left over closes nothing: say that of it.
+        if matches!(extra.node, Token::RParen | Token::RBracket | Token::RBrace) {
+            parser.parse_one()?;
+        }
+        let extra = parser.peek().map(|t| t.span).unwrap_or_default();
         return Err(Diagnostic::error(
             "L005",
-            "unexpected trailing tokens after top-level expression",
-            extra.span,
-        ));
+            "Only one expression is expected here, and another follows it",
+            extra,
+        )
+        .with_hint("remove what follows the expression, or put both inside one form"));
     }
     Ok(first)
 }
@@ -86,11 +103,10 @@ fn parse_forms(tokens: Vec<Spanned<Token>>) -> Result<Vec<Spanned<SExpr>>, Diagn
         forms.push(form);
     }
     if forms.is_empty() {
-        return Err(Diagnostic::error(
-            "L005",
-            "expected at least one top-level form, found empty input",
-            Span::new(0, 0, 1, 1),
-        ));
+        return Err(
+            Diagnostic::error("L005", "The source is empty", Span::new(0, 0, 1, 1))
+                .with_hint("a workflow starts with `(ns ...)` and has a `(defn run ...)`"),
+        );
     }
     Ok(forms)
 }
@@ -195,7 +211,7 @@ impl SExprParser {
                     .with_hint("replace the inner `#(...)` with an explicit `(fn [x] ...)`"));
                 }
                 self.in_anon_fn = true;
-                let parsed = self.parse_delimited(Token::RParen, span, "anonymous function `#(`");
+                let parsed = self.parse_delimited(Token::RParen, span, "#(", ")");
                 self.in_anon_fn = false;
                 let (items, end_span) = parsed?;
                 let full_span = span.merge(end_span);
@@ -248,23 +264,30 @@ impl SExprParser {
                 )
             }
             Token::LParen => {
-                let (items, end_span) = self.parse_delimited(Token::RParen, span, "list `(`")?;
+                let (items, end_span) = self.parse_delimited(Token::RParen, span, "(", ")")?;
                 Spanned::new(SExpr::List(items), span.merge(end_span))
             }
             Token::LBracket => {
-                let (items, end_span) =
-                    self.parse_delimited(Token::RBracket, span, "vector `[`")?;
+                let (items, end_span) = self.parse_delimited(Token::RBracket, span, "[", "]")?;
                 Spanned::new(SExpr::Vector(items), span.merge(end_span))
             }
             Token::LBrace => {
-                let (items, end_span) = self.parse_delimited(Token::RBrace, span, "map `{`")?;
+                let (items, end_span) = self.parse_delimited(Token::RBrace, span, "{", "}")?;
                 if items.len() % 2 != 0 {
-                    let last_span = items.last().map(|i| i.span).unwrap_or(span);
-                    return Err(Diagnostic::error(
-                        "L006",
-                        "map literal must contain an even number of forms (key/value pairs)",
-                        last_span,
-                    ));
+                    let last = items.last();
+                    let key = last.and_then(|i| atom_text(&i.node));
+                    let message = match &key {
+                        Some(key) => format!("The key `{key}` has no value in this map"),
+                        None => "The last key in this map has no value".to_string(),
+                    };
+                    let mut diagnostic =
+                        Diagnostic::error("L006", message, last.map(|i| i.span).unwrap_or(span))
+                            .with_hint("give the key a value after it, or remove the key")
+                            .with_fix(FixKind::CompleteMap);
+                    if let Some(key) = key {
+                        diagnostic = diagnostic.with_param("key", key);
+                    }
+                    return Err(diagnostic);
                 }
                 let mut pairs = Vec::with_capacity(items.len() / 2);
                 let mut iter = items.into_iter();
@@ -274,15 +297,23 @@ impl SExprParser {
                 Spanned::new(SExpr::Map(pairs), span.merge(end_span))
             }
             Token::HashLBrace => {
-                let (items, end_span) = self.parse_delimited(Token::RBrace, span, "set `#{`")?;
+                let (items, end_span) = self.parse_delimited(Token::RBrace, span, "#{", "}")?;
                 Spanned::new(SExpr::Set(items), span.merge(end_span))
             }
             Token::RParen | Token::RBracket | Token::RBrace => {
+                let found = match tok.node {
+                    Token::RParen => ")",
+                    Token::RBracket => "]",
+                    _ => "}",
+                };
                 return Err(Diagnostic::error(
                     "L005",
-                    "unexpected closing delimiter",
+                    format!("This `{found}` closes nothing that was opened"),
                     span,
-                ));
+                )
+                .with_hint("remove it, or add the opening one it was meant to close")
+                .with_param("found", found)
+                .with_fix(FixKind::RemoveDelimiter));
             }
         };
         Ok(expr)
@@ -292,7 +323,8 @@ impl SExprParser {
         &mut self,
         closing: Token,
         open_span: Span,
-        label: &str,
+        open: &str,
+        close: &str,
     ) -> Result<(Vec<Spanned<SExpr>>, Span), Diagnostic> {
         let mut items = Vec::new();
         loop {
@@ -300,9 +332,13 @@ impl SExprParser {
                 None => {
                     return Err(Diagnostic::error(
                         "L005",
-                        format!("unclosed {label}"),
+                        format!("This `{open}` is never closed"),
                         open_span,
-                    ));
+                    )
+                    .with_hint(format!("add `{close}` where what it opens ends"))
+                    .with_param("open", open)
+                    .with_param("close", close)
+                    .with_fix(FixKind::CloseForm));
                 }
                 Some(tok) if tok.node == closing => {
                     let end = self.bump().unwrap().span;

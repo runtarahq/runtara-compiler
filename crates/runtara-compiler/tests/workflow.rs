@@ -112,6 +112,7 @@ fn the_description_names_steps_sites_and_imports() {
                 {"effect": "runtara.core/log", "group": 1, "ordinal": 0, "path": [], "required": [],
                  "span": span_val(log_span), "synthetic": false},
             ],
+            "fails": [],
             "imports": [
                 {"module": "effects", "name": "store/get-order", "effects": ["store/get-order"],
                  "role": "call"},
@@ -183,6 +184,67 @@ const NESTED: &str = r#"
 /// A step says what each entry of its path counts: the step around the loop, the mapping
 /// form or the futures that number it.
 #[test]
+fn the_description_names_each_fail_the_author_wrote_and_whether_it_is_caught() {
+    let source = r#"
+(ns orders.check
+  (:require [store :as store]))
+
+(def config {:name "Check"})
+
+(defn- must [x] (if x x (fail {:code "NONE"})))
+
+(defn run [data]
+  (let [order   (store/get-order {:id 1})
+        unpaid  (fail {:code "UNPAID"})
+        soft    (try (fn [] (if (:id order) (fail {:code "SOFT"}) 1)) (fn [e] (:code e)))
+        checked (future (let [o (store/get-order {:id 2})] (if (:paid o) o (fail {:code "LATE"}))))
+        kept    (must (:id order))]
+    [unpaid soft @checked kept]))
+"#;
+    for runtime in [runtime_bytes(), durable_runtime_bytes()] {
+        let description = compiled(source, runtime).description;
+        let fails: Vec<(&str, IdFrom, bool)> = description
+            .fails
+            .iter()
+            .map(|f| (f.id.as_str(), f.id_from, f.caught))
+            .collect();
+        // A `fail` bound to a name is named after it; one that is not is numbered. The
+        // helper's `fail` is no construct of the workflow's, and has no place.
+        assert_eq!(
+            fails,
+            [
+                ("unpaid", IdFrom::Name, false),
+                ("fail-1", IdFrom::Derived, true),
+                ("fail-2", IdFrom::Derived, true),
+            ]
+        );
+        // The one in the future is inside the future's step.
+        let late = &description.fails[2];
+        let step = &description.steps[late.group.expect("a step around it") as usize];
+        assert_eq!(step.step_id, "checked");
+        assert_eq!(late.path, step.path);
+        // Each has its span, and the description writes them as the tables do.
+        let unpaid = description.fail_spans[0].expect("a span");
+        assert_eq!(
+            &source[unpaid.start..unpaid.end],
+            r#"(fail {:code "UNPAID"})"#
+        );
+        let json = description.to_json();
+        assert_eq!(json["fails"][0]["id"], "unpaid");
+        assert_eq!(json["fails"][0]["idFrom"], "name");
+        assert_eq!(json["fails"][0]["caught"], false);
+        assert_eq!(json["fails"][0]["span"]["start"], unpaid.start);
+        // No `fail` is a step: the steps are the calls and the future's.
+        let steps: Vec<&str> = description
+            .steps
+            .iter()
+            .map(|s| s.step_id.as_str())
+            .collect();
+        assert_eq!(steps, ["order", "checked", "o"]);
+    }
+}
+
+#[test]
 fn a_step_knows_which_step_each_entry_of_its_path_is_counted_in() {
     let description = compiled(NESTED, durable_runtime_bytes()).description;
     let at = |id: &str| {
@@ -232,6 +294,33 @@ fn a_step_knows_which_step_each_entry_of_its_path_is_counted_in() {
         description.to_json()["steps"][at("order") as usize]["parent"],
         json!(at("rows"))
     );
+}
+
+/// A `fail` is no step: a durable run records the steps around it and nothing of it.
+#[test]
+fn a_durable_run_records_nothing_of_a_fail() {
+    let source = r#"
+(ns orders.refuse
+  (:require [store :as store]))
+
+(def config {:name "Refuse"})
+
+(defn run [data]
+  (let [order (store/get-order {:id 1})
+        soft  (try (fn [] (fail {:code "SOFT"})) (fn [e] (:code e)))]
+    (if (:paid order) soft (fail {:code "UNPAID"}))))
+"#;
+    let compiled = compiled(source, durable_runtime_bytes());
+    let mut host = Host::default();
+    host.script("store/get-order", Answer::Value(json!({"paid": false})));
+    let (ended, host) = run_once(&compiled, host, json!({}));
+    assert!(matches!(ended, Ended::Error(_)), "{ended:?}");
+    let keys: Vec<String> = host
+        .store
+        .keys()
+        .map(|k| String::from_utf8(k.clone()).unwrap())
+        .collect();
+    assert_eq!(keys, ["order", "order_e0"]);
 }
 
 /// Each record is under the steps around it, each with its pass: a durability key.

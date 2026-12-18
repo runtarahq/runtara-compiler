@@ -1295,3 +1295,42 @@ store/get-order => {}
 store/get-order {"input": {"id": 1}}
 --- result
 = [20, 0]
+
+=== a fail caught in each pass of a mapping function gives that pass's error, on every run
+(defn run [data]
+  (let [codes (mapv (fn [x] (try (fn [] (fail {:v x})) (fn [e] (:v e)))) [1 2 3])
+        order (store/get-order {:id 1})]
+    [codes (:total order)]))
+--- script
+store/get-order ~> "order-ready"
+store/get-order => {"total": 7}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= [[1, 2, 3], 7]
+
+=== a fail bound to a name ends the program with its error after a suspension
+(defn run [data]
+  (let [order   (store/get-order {:id 1})
+        refused (if (:paid order) nil (fail {:code "UNPAID" :total (:total order)}))]
+    (or refused "paid")))
+--- script
+store/get-order ~> "order-ready"
+store/get-order => {"paid": false, "total": 7}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+! {"code": "UNPAID", "total": 7}
+
+=== a fail in a future is raised where the future is read
+(defn run [data]
+  (let [checked (future (let [order (store/get-order {:id 1})]
+                          (if (:paid order) order (fail {:code "UNPAID"}))))
+        code    (try (fn [] (:total @checked)) (fn [e] (:code e)))]
+    code))
+--- script
+store/get-order => {"paid": false}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= "UNPAID"

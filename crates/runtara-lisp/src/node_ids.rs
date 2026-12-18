@@ -65,6 +65,8 @@ pub struct NodeIdMap {
     /// How many `fail`s have been named. They are counted apart, so naming them moves no
     /// other construct's number.
     fail_counter: usize,
+    /// The ids that are `fail`s'.
+    fails: HashSet<String>,
     options: NodeIdOptions,
 }
 
@@ -94,6 +96,7 @@ impl NodeIdMap {
             used_ids: RESERVED_STEP_IDS.iter().map(|id| id.to_string()).collect(),
             non_step_synthetic_counter: 0,
             fail_counter: 0,
+            fails: HashSet::new(),
             options,
         };
         // Pass 1: assign IDs to effect steps only, so no pure binding or control-flow
@@ -706,6 +709,7 @@ impl NodeIdMap {
             }
         };
         self.spans.insert(id.clone(), spanned.span);
+        self.fails.insert(id.clone());
         self.expr_node_ids.insert(spanned.id, id);
     }
 
@@ -877,6 +881,39 @@ pub struct StepId {
     /// The id the step asks for, where another step has it ([`NodeIdMap::clash`]): `id` is
     /// then numbered, which no compiled program has.
     pub clash: Option<String>,
+}
+
+/// The id of every `fail` in a workflow's body, by where it is in the source: `(start, end)`
+/// of its span. A `fail` is no step and nothing records it, so its id may be numbered
+/// (`fail-2`): it names the place for a canvas and for a plug that is told the `fail` ran.
+/// A `fail` in a `defn-` helper's body has no id: it is no construct of the workflow's.
+pub fn fail_ids(wf: &LispWorkflow) -> std::collections::BTreeMap<(usize, usize), FailId> {
+    let map = NodeIdMap::build(wf);
+    map.fails
+        .iter()
+        .filter_map(|id| {
+            map.span(id).map(|span| {
+                let fail = FailId {
+                    id: id.clone(),
+                    id_from: if map.is_named(id) {
+                        IdFrom::Name
+                    } else {
+                        IdFrom::Derived
+                    },
+                };
+                ((span.start, span.end), fail)
+            })
+        })
+        .collect()
+}
+
+/// A `fail`'s id, and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailId {
+    pub id: String,
+    /// [`IdFrom::Name`] where the id was made from the name the `fail` is bound to,
+    /// [`IdFrom::Derived`] where it is numbered (`fail-1`).
+    pub id_from: IdFrom,
 }
 
 /// Whether a parallel branch's body lowers directly to a single step (`GExpr::is_step`),
@@ -1119,6 +1156,19 @@ mod tests {
         assert_eq!(all, ["fail-1", "fail-2", "if-1", "if-2", "log"]);
         let span = ids.span("fail-2").unwrap();
         assert_eq!(span.end - span.start, r#"(fail {:code "WORSE"})"#.len());
+        // `fail_ids` gives each by where it is, and no step is among them.
+        let fails: Vec<(String, IdFrom)> = fail_ids(&with)
+            .into_values()
+            .map(|f| (f.id, f.id_from))
+            .collect();
+        assert_eq!(
+            fails,
+            [
+                ("fail-1".to_string(), IdFrom::Derived),
+                ("fail-2".to_string(), IdFrom::Derived)
+            ]
+        );
+        assert!(fail_ids(&with).contains_key(&(span.start, span.end)));
     }
 
     #[test]
