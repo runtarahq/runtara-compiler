@@ -6,7 +6,9 @@
 //! calls and result each time:
 //!
 //! - with no plug, where the host's imports wait;
-//! - with the durable plug, run again after each suspension until it ends;
+//! - with the durable plug, run again after each suspension until it ends: resumed from the
+//!   capture the plug keeps where it suspended, and again with a store that keeps none, so
+//!   that each resume replays from the start;
 //! - with the durable plug once more over the store that run left, where it must end the
 //!   same way without calling any effect.
 //!
@@ -357,36 +359,52 @@ fn every_effect_case_gives_its_result_with_no_plug_and_with_the_durable_plug() {
             .expect("compiles");
             let module =
                 Module::new(&engine, &durable.module).expect("wasmtime compiles the module");
-            let mut host = host_for(case, false);
-            let expected_runs = case.runs.unwrap_or(not_yet + 1);
-            let mut runs = 0;
-            let ended = loop {
-                let (ended, after) = run(&engine, &module, &durable.description, host, &input);
-                host = after;
-                runs += 1;
-                if let Err(why) = check_capture(&ended, &host, &durable.description) {
-                    fail(&mode("durable plug, captured"), why);
+            // Resumed from each capture the plug keeps, and again with a store that keeps
+            // none, so that each resume replays from the start.
+            let mut finished = None;
+            for keep in [true, false] {
+                let mode = |name: &str| match keep {
+                    true => mode(name),
+                    false => mode(&format!("{name}, no capture kept")),
+                };
+                let mut host = host_for(case, false);
+                let expected_runs = case.runs.unwrap_or(not_yet + 1);
+                let mut runs = 0;
+                let ended = loop {
+                    let (ended, after) = run(&engine, &module, &durable.description, host, &input);
+                    host = after;
+                    runs += 1;
+                    if !keep {
+                        host.store.remove(b"_c".as_slice());
+                    }
+                    if let Err(why) = check_capture(&ended, &host, &durable.description) {
+                        fail(&mode("durable plug, captured"), why);
+                    }
+                    match ended {
+                        Ended::Suspended(_) if runs <= not_yet => {}
+                        other => break other,
+                    }
+                };
+                if let Err(why) = check(case, &ended, &host, start) {
+                    fail(&mode("durable plug"), why);
                 }
-                match ended {
-                    Ended::Suspended(_) if runs <= not_yet => {}
-                    other => break other,
+                if host.not_yet != not_yet || runs != expected_runs {
+                    fail(
+                        &mode("durable plug"),
+                        format!(
+                            "suspended {} times in {runs} runs; the script has {not_yet}",
+                            host.not_yet
+                        ),
+                    );
                 }
-            };
-            if let Err(why) = check(case, &ended, &host, start) {
-                fail(&mode("durable plug"), why);
+                if !start && keep {
+                    suspensions += not_yet;
+                }
+                if keep {
+                    finished = Some((ended, host));
+                }
             }
-            if host.not_yet != not_yet || runs != expected_runs {
-                fail(
-                    &mode("durable plug"),
-                    format!(
-                        "suspended {} times in {runs} runs; the script has {not_yet}",
-                        host.not_yet
-                    ),
-                );
-            }
-            if !start {
-                suspensions += not_yet;
-            }
+            let (ended, host) = finished.expect("resumed with captures kept");
 
             // Once more over the same store: nothing is called and nothing is recorded.
             let (calls, puts) = (host.calls.len(), host.puts);
@@ -412,8 +430,8 @@ fn every_effect_case_gives_its_result_with_no_plug_and_with_the_durable_plug() {
         }
     }
     println!(
-        "{} effect cases, each with no plug, with the durable plug, and replayed; {} suspensions \
-         resumed",
+        "{} effect cases, each with no plug, with the durable plug restored and replayed, and \
+         replayed whole; {} suspensions resumed",
         cases.len(),
         suspensions
     );
