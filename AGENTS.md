@@ -65,7 +65,8 @@ update the documentation in the same change.
   `docs/linking.md` has the
   linking method and its measurements; the examples `linking_measure` and
   `pure_measure` (`cargo run --release -p runtara-compiler --example ...`)
-  repeat the measurements.
+  repeat the measurements. `docs/replay.md` has what a resume costs under
+  the durable plug as a run's history grows; `replay_measure` repeats it.
 - `crates/runtara-compiler/tests/language_cases.rs` runs every row of
   `cases.tsv` and of `cases_with_input.tsv` through compiled wasm. That is
   the one place a pure expression is evaluated: there is no interpreter, and
