@@ -479,6 +479,9 @@ fn compile_prepared(
     keep: &[&str],
     carried: Option<&str>,
 ) -> Result<Compiled, CompileError> {
+    // Every effect where nothing is pending: what a suspension leaves is all in bindings.
+    let settled = crate::settle::settle(optimized);
+    let optimized = &settled;
     let has_plug = rt.exports_function("rt_plug_install");
 
     let mut program = Program::new(rt);
@@ -498,6 +501,10 @@ fn compile_prepared(
     if module.no_clock {
         return Err(CompileError::NoClock);
     }
+    debug_assert_eq!(
+        module.held_at_suspension, 0,
+        "an effect or a parallel form was emitted with the stack of handles in use"
+    );
     // Every durability key is made of step IDs.
     if let Some(group) = module
         .tables

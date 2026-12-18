@@ -167,6 +167,9 @@ pub(crate) struct Module<'d> {
     pub(crate) undeclared: Vec<EffectName>,
     /// Whether a deadline was met with no effect declared as the clock.
     pub(crate) no_clock: bool,
+    /// How many effects and parallel forms were emitted with places of the stack of handles
+    /// in use around them: none, once the program is settled (`crate::settle`).
+    pub(crate) held_at_suspension: usize,
 }
 
 impl<'d> Module<'d> {
@@ -193,6 +196,7 @@ impl<'d> Module<'d> {
             site_ordinals: BTreeMap::new(),
             undeclared: Vec::new(),
             no_clock: false,
+            held_at_suspension: 0,
         }
     }
 
@@ -1098,6 +1102,9 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.op(I::I32Const(NIL));
             return;
         };
+        if depth != 0 {
+            self.module.held_at_suspension += 1;
+        }
         let (input, options, status) = (self.local(), self.local(), self.local());
         self.expr(&call.input, depth);
         self.op(I::LocalSet(input));
@@ -1525,6 +1532,9 @@ impl<'a, 'd> Emit<'a, 'd> {
 
     /// Bodies that may overlap, run in order. Each is an entry in the path.
     fn parallel(&mut self, bodies: &[runtara_lisp_forms::ParallelBody], depth: u32) {
+        if depth != 0 {
+            self.module.held_at_suspension += 1;
+        }
         let [waiting, scopes, entry, result] = std::array::from_fn(|_| self.local());
         let values: Vec<u32> = bodies.iter().map(|_| self.local()).collect();
         self.ops([I::I32Const(0), I::LocalSet(waiting)]);

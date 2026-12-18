@@ -11,4 +11,5 @@ pub mod link;
 mod liveness;
 mod opt;
 pub mod pure;
+mod settle;
 pub mod workflow;

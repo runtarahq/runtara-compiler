@@ -54,8 +54,10 @@ update the documentation in the same change.
   it uses; change the two together. A test in `repo-checks` builds and runs
   it.
 - `crates/runtara-compiler` is the compiler. `workflow.rs` compiles a
-  workflow and describes the module; `emit.rs` emits the general kernel as
-  wasm; `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
+  workflow and describes the module; `settle.rs` binds every effect that is
+  an argument, and the arguments before it, in a `let`, so that nothing is
+  held on the stack of handles while an effect runs or suspends; `emit.rs`
+  emits the general kernel as wasm; `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
   `link.rs` makes one module of a runtime module and emitted functions, and
   joins the two where one gives what the other would import (an effect the
   runtime module answers, a runtime module's own entry) and where the
