@@ -577,22 +577,12 @@ fn compile_prepared(
     let build = build(&program, &module.tables, &live);
     // Under a plug, the module tells its runtime module what it is: a capture is good for
     // a module of this build alone.
-    let build_at = has_plug.then(|| {
-        let at = program.constant(build.as_bytes());
-        (at, build.len() as u32)
+    // And a program with a site a capture is taken at asks for one to resume from.
+    let plug = has_plug.then(|| RunPlug {
+        build: (program.constant(build.as_bytes()), build.len() as u32),
+        restores: live.iter().any(Option::is_some),
     });
-    // Under a plug, a program with a site a capture is taken at asks for one to resume from.
-    let restores = has_plug && live.iter().any(Option::is_some);
-    emit_run(
-        &mut program,
-        has_plug,
-        restores,
-        tables,
-        build_at,
-        function,
-        (stack, path),
-        record,
-    );
+    emit_run(&mut program, plug, tables, function, (stack, path), record);
     let linked = link(rt, &program, true)?;
 
     let mut imports: Vec<Import> = rt
@@ -631,22 +621,31 @@ fn compile_prepared(
     })
 }
 
+/// What `run` does for a plug: the module's build, where its constant is, and whether the
+/// program asks for a capture to resume from.
+struct RunPlug {
+    build: (u32, u32),
+    restores: bool,
+}
+
 /// `run`: install the plug, hand over the tables, decode the input, call the body, and write
 /// the result's record.
 fn emit_run(
     program: &mut Program,
-    has_plug: bool,
-    restores: bool,
+    plug: Option<RunPlug>,
     tables: Option<(u32, u32)>,
-    build: Option<(u32, u32)>,
     body: u32,
     (stack, path): (u32, u32),
     record: u32,
 ) {
-    let install = has_plug.then(|| program.runtime("rt_plug_install"));
+    let install = plug.as_ref().map(|_| program.runtime("rt_plug_install"));
     let set_tables = tables.map(|_| program.runtime("rt_tables"));
+    let build = plug.as_ref().map(|plug| plug.build);
     let set_build = build.map(|_| program.runtime("rt_build"));
-    let restore = restores.then(|| program.runtime("rt_restore_begin"));
+    let restore = plug
+        .as_ref()
+        .filter(|plug| plug.restores)
+        .map(|_| program.runtime("rt_restore_begin"));
     let decode = program.runtime("rt_json_decode");
     let encode = program.runtime("rt_json_encode");
     let status = program.runtime("rt_failure_status");
