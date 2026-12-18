@@ -18,146 +18,48 @@
 
 mod common;
 
-use common::durable_runtime_bytes;
+use common::drive::{CAPTURE, Crash, Driven, Keeps, Ready, drive};
 use proptest::prelude::*;
-use runtara_compiler::workflow::{Compiled, compile_with};
-use runtara_test_host::forms::TestForms;
-use runtara_test_host::{Answer, Call, Ended, Host, declarations, run};
+use runtara_test_host::{Answer, Ended, Host, run};
 use serde_json::{Value, json};
-use wasmtime::{Engine, Module};
 
 const HEADER: &str = "(ns case (:require [runtara.core :as wf] [store :as store] \
                       [echo :as echo]))\n(def config {:name \"Case\"})\n";
 
-const CAPTURE: &[u8] = b"_c";
-
-/// A program compiled, and its module ready to run.
-struct Ready {
-    compiled: Compiled,
-    engine: Engine,
-    module: Module,
-}
-
 fn ready(program: &str) -> Ready {
-    let compiled = compile(program);
-    let engine = Engine::default();
-    let module = Module::new(&engine, &compiled.module).unwrap();
-    Ready {
-        compiled,
-        engine,
-        module,
-    }
-}
-
-fn compile(program: &str) -> Compiled {
-    let declared = declarations(&["store/get-order", "echo/e"], &[]);
-    let forms = TestForms::new(&declared);
-    compile_with(
-        &format!("{HEADER}{program}"),
-        &declared,
-        &forms,
-        durable_runtime_bytes(),
-    )
-    .unwrap_or_else(|e| panic!("{e}\n{program}"))
-}
-
-/// Which captures the store keeps.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Keeps {
-    None,
-    Every,
-    /// One in this many: the others are not kept, and the one kept before stays.
-    OneIn(usize),
-}
-
-/// How a program ended, driven to its end.
-#[derive(Debug)]
-struct Driven {
-    ended: Ended,
-    calls: Vec<Call>,
-    gets: usize,
-    runs: usize,
-}
-
-/// Run `program` until it ends: again after each suspension, and after each crash where
-/// `crash_after` is a number of calls a run may answer before its host crashes.
-fn drive(
-    ready: &Ready,
-    data: &Value,
-    script: &[(&str, Answer)],
-    keeps: Keeps,
-    crash_after: Option<usize>,
-) -> Driven {
-    let Ready {
-        compiled,
-        engine,
-        module,
-    } = ready;
-    let mut host = Host::default();
-    for (effect, answer) in script {
-        host.script(effect, answer.clone());
-    }
-    let input = json!({"data": data, "variables": {}, "run": {}});
-    let (mut suspensions, mut runs, mut crashes) = (0, 0, 0);
-    loop {
-        runs += 1;
-        assert!(runs < 5_000, "the program does not end");
-        let kept = host.store.get(CAPTURE).cloned();
-        host.crash_at = crash_after.map(|n| host.calls.len() + n);
-        let (ended, after) = run(engine, module, &compiled.description, host, &input);
-        host = after;
-        if host.crashed {
-            crashes += 1;
-            assert!(crashes < 5_000, "the program crashes without end");
-            continue;
-        }
-        let Ended::Suspended(_) = ended else {
-            return Driven {
-                ended,
-                calls: host.calls,
-                gets: host.gets,
-                runs,
-            };
-        };
-        suspensions += 1;
-        let keep = match keeps {
-            Keeps::None => false,
-            Keeps::Every => true,
-            Keeps::OneIn(n) => suspensions % n == 0,
-        };
-        if !keep {
-            match kept {
-                Some(kept) => host.store.insert(CAPTURE.to_vec(), kept),
-                None => host.store.remove(CAPTURE),
-            };
-        }
-    }
+    common::drive::ready(&format!("{HEADER}{program}"))
 }
 
 /// Drive `program` every way, check each ends as the replay does, and give the replay's and
 /// the restored runs' reads.
 fn every_way(program: &str, data: Value, script: &[(&str, Answer)]) -> (Driven, Driven) {
     let compiled = ready(program);
-    let replayed = drive(&compiled, &data, script, Keeps::None, None);
+    let replayed = drive(&compiled, &data, script, Keeps::None, Crash::Never);
     assert!(
         !matches!(replayed.ended, Ended::Aborted(_)),
         "{program}\n{:?}",
         replayed.ended
     );
-    let restored = drive(&compiled, &data, script, Keeps::Every, None);
+    let restored = drive(&compiled, &data, script, Keeps::Every, Crash::Never);
     for (way, driven) in [
         ("every capture kept", &restored),
         (
             "one capture in three kept",
-            &drive(&compiled, &data, script, Keeps::OneIn(3), None),
+            &drive(&compiled, &data, script, Keeps::OneIn(3), Crash::Never),
         ),
         (
             "every capture kept, crashing",
-            &drive(&compiled, &data, script, Keeps::Every, Some(2)),
+            &drive(&compiled, &data, script, Keeps::Every, Crash::EveryRun(2)),
         ),
         (
             "one capture in two kept, crashing",
-            &drive(&compiled, &data, script, Keeps::OneIn(2), Some(1)),
+            &drive(
+                &compiled,
+                &data,
+                script,
+                Keeps::OneIn(2),
+                Crash::EveryRun(1),
+            ),
         ),
     ] {
         assert_eq!(driven.ended, replayed.ended, "{way}: {program}");
@@ -428,8 +330,8 @@ fn a_long_loop_resumes_in_constant_reads() {
         "runtara.core/wait-for-signal",
         (0..200).map(|k| json!({"k": k})),
     );
-    let replayed = drive(&compiled, &json!({}), &script, Keeps::None, None);
-    let restored = drive(&compiled, &json!({}), &script, Keeps::Every, None);
+    let replayed = drive(&compiled, &json!({}), &script, Keeps::None, Crash::Never);
+    let restored = drive(&compiled, &json!({}), &script, Keeps::Every, Crash::Never);
     assert_eq!(restored.ended, Ended::Value(json!(19900)));
     assert_eq!(restored.ended, replayed.ended);
     assert_eq!(restored.runs, 201);
@@ -451,9 +353,11 @@ const STALE: &str = "(defn run [data]
 
 #[test]
 fn a_capture_inside_a_step_that_has_ended_is_not_resumed_from() {
-    let compiled = compile(STALE);
-    let engine = Engine::default();
-    let module = Module::new(&engine, &compiled.module).unwrap();
+    let Ready {
+        compiled,
+        engine,
+        module,
+    } = ready(STALE);
     let mut host = Host::default();
     for (effect, answer) in suspending(
         "runtara.core/wait-for-signal",
@@ -493,16 +397,18 @@ fn a_capture_inside_a_step_that_has_ended_is_not_resumed_from() {
 
 #[test]
 fn a_capture_of_another_build_is_not_resumed_from() {
-    let before = compile(
+    let before = ready(
         "(defn run [data]
            (let [a (wf/wait-for-signal) b (wf/wait-for-signal)] [(:k a) (:k b)]))",
     );
-    let after = compile(
+    let after = ready(
         "(defn run [data]
            (let [a (wf/wait-for-signal) b (wf/wait-for-signal)] [(:k b) (:k a) :new]))",
     );
-    assert_ne!(before.description.build, after.description.build);
-    let engine = Engine::default();
+    assert_ne!(
+        before.compiled.description.build,
+        after.compiled.description.build
+    );
     let mut host = Host::default();
     for (effect, answer) in suspending(
         "runtara.core/wait-for-signal",
@@ -511,16 +417,26 @@ fn a_capture_of_another_build_is_not_resumed_from() {
         host.script(effect, answer);
     }
     let input = json!({"data": {}, "variables": {}, "run": {}});
-    let module = Module::new(&engine, &before.module).unwrap();
     for _ in 0..2 {
-        let (ended, after) = run(&engine, &module, &before.description, host, &input);
+        let (ended, after) = run(
+            &before.engine,
+            &before.module,
+            &before.compiled.description,
+            host,
+            &input,
+        );
         assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
         host = after;
     }
     assert!(host.store.contains_key(CAPTURE));
     // The new version replays the old one's records from the start, and goes on.
-    let module = Module::new(&engine, &after.module).unwrap();
-    let (ended, host) = run(&engine, &module, &after.description, host, &input);
+    let (ended, host) = run(
+        &after.engine,
+        &after.module,
+        &after.compiled.description,
+        host,
+        &input,
+    );
     assert_eq!(ended, Ended::Value(json!([2, 1, "new"])));
     assert_eq!(host.calls.len(), 2, "no signal was asked for twice");
 }
@@ -711,12 +627,12 @@ proptest! {
         let program = format!("(defn run [data] {body})");
         let compiled = ready(&program);
         let data = json!({});
-        let replayed = drive(&compiled, &data, &script, Keeps::None, None);
+        let replayed = drive(&compiled, &data, &script, Keeps::None, Crash::Never);
         prop_assert!(!matches!(replayed.ended, Ended::Aborted(_)), "{:?}", replayed.ended);
         for (keeps, crash_after) in [
-            (Keeps::Every, None),
-            (Keeps::OneIn(3), None),
-            (Keeps::Every, Some(1)),
+            (Keeps::Every, Crash::Never),
+            (Keeps::OneIn(3), Crash::Never),
+            (Keeps::Every, Crash::EveryRun(1)),
         ] {
             let driven = drive(&compiled, &data, &script, keeps, crash_after);
             prop_assert_eq!(&driven.ended, &replayed.ended, "{:?} {:?}: {}", keeps, crash_after, program);
