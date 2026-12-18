@@ -154,6 +154,9 @@ struct Restore {
 
 /// A capture's JSON read back: refused where it is not one this build took, or where its
 /// path runs through a parallel form's body, which no capture is taken inside.
+///
+/// A capture marked `"form"` was taken where a parallel form suspended: its site is the
+/// form's first, and its path is the form's, shorter than the site's.
 fn read_capture(bytes: &[u8], build: Option<&str>) -> Result<Restore, String> {
     let taken: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("not a capture: {e}"))?;
@@ -182,10 +185,13 @@ fn read_capture(bytes: &[u8], build: Option<&str>) -> Result<Restore, String> {
             "the capture names site {site}, which the program has not"
         ));
     };
-    if entries.len() != path.len() {
-        return Err("the capture's path is not its site's".to_string());
-    }
-    if entries
+    let form = taken["form"].as_bool() == Some(true);
+    let around = match form {
+        true if entries.len() > path.len() => &entries[..path.len()],
+        false if entries.len() == path.len() => &entries[..],
+        _ => return Err("the capture's path is not its site's".to_string()),
+    };
+    if around
         .iter()
         .any(|entry| !matches!(entry, crate::tables::Entry::Pass(_)))
     {
@@ -1692,39 +1698,64 @@ export! {
     fn rt_capture_end(site: u32, path: *const u32, path_len: u32, deadlines: u32) {
         // SAFETY: the caller's promise.
         let path = unsafe { slice(path, path_len) }.to_vec();
-        let offered = with(|runtime| {
-            let values = std::mem::take(&mut runtime.capture);
-            let refused = runtime
-                .capture_refused
-                .take()
-                .or_else(|| runtime.holds_uncaptured(deadlines as usize));
-            let mut taken =
-                serde_json::json!({"site": site, "path": path, "build": runtime.build});
-            match refused.map_or_else(
-                || crate::snapshot::encode(&values).map_err(|e| e.to_string()),
-                Err,
-            ) {
-                Ok(encoded) => {
-                    taken["deadlines"] = serde_json::json!(runtime.deadlines);
-                    taken["values"] = encoded;
-                }
-                Err(why) => taken["refused"] = serde_json::Value::String(why),
-            }
-            let offered = taken.get("refused").is_none();
-            let bytes = taken.to_string().into_bytes();
-            let at = Box::new([bytes.as_ptr() as u32, bytes.len() as u32]);
-            runtime.snapshot = Some((bytes, at));
-            offered
+        capture_end(site, path, deadlines, false);
+    }
+}
+
+export! {
+    /// [`rt_capture_end`] where a parallel form that no other is around suspends: `site` is
+    /// the form's first and `path` the form's own. What the runtime holds of the form
+    /// (tickets, bodies run ahead, groups entered ahead, wakes) is not taken: a restore runs
+    /// the form again, which rebuilds it. The capture is marked `"form": true`.
+    fn rt_capture_form_end(site: u32, path: *const u32, path_len: u32, deadlines: u32) {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) }.to_vec();
+        capture_end(site, path, deadlines, true);
+    }
+}
+
+/// Take what [`rt_capture`] and [`rt_capture_items`] gathered, and offer it to the plug
+/// where it was not refused.
+fn capture_end(site: u32, path: Vec<u32>, deadlines: u32, form: bool) {
+    let offered = with(|runtime| {
+        let values = std::mem::take(&mut runtime.capture);
+        let refused = runtime.capture_refused.take().or_else(|| match form {
+            true => (runtime.deadlines.len() != deadlines as usize).then(|| {
+                format!(
+                    "{} deadlines where the program has {deadlines}",
+                    runtime.deadlines.len()
+                )
+            }),
+            false => runtime.holds_uncaptured(deadlines as usize),
         });
-        if offered {
-            let bytes = with(|runtime| runtime.snapshot.as_ref().map(|(b, _)| b.clone()));
-            if let Some(bytes) = bytes {
-                plug::with_hook(|hook| {
-                    if let Some(hook) = hook {
-                        hook.captured(&bytes);
-                    }
-                });
+        let mut taken = serde_json::json!({"site": site, "path": path, "build": runtime.build});
+        if form {
+            taken["form"] = serde_json::Value::Bool(true);
+        }
+        match refused.map_or_else(
+            || crate::snapshot::encode(&values).map_err(|e| e.to_string()),
+            Err,
+        ) {
+            Ok(encoded) => {
+                taken["deadlines"] = serde_json::json!(runtime.deadlines);
+                taken["values"] = encoded;
             }
+            Err(why) => taken["refused"] = serde_json::Value::String(why),
+        }
+        let offered = taken.get("refused").is_none();
+        let bytes = taken.to_string().into_bytes();
+        let at = Box::new([bytes.as_ptr() as u32, bytes.len() as u32]);
+        runtime.snapshot = Some((bytes, at));
+        offered
+    });
+    if offered {
+        let bytes = with(|runtime| runtime.snapshot.as_ref().map(|(b, _)| b.clone()));
+        if let Some(bytes) = bytes {
+            plug::with_hook(|hook| {
+                if let Some(hook) = hook {
+                    hook.captured(&bytes);
+                }
+            });
         }
     }
 }
@@ -2778,6 +2809,7 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_capture",
     "rt_capture_items",
     "rt_capture_end",
+    "rt_capture_form_end",
     "rt_build",
     "rt_snapshot_taken",
     "rt_restore_begin",
@@ -3735,6 +3767,63 @@ mod tests {
         one_site(crate::tables::Entry::Branch);
         take();
         assert_eq!(unsafe { rt_restore_begin() }, 0);
+    }
+
+    #[test]
+    fn a_capture_where_a_parallel_form_suspends_is_restored_to_the_form() {
+        // The form's first site is in its first body, on pass 3 of a loop around it.
+        crate::tables::set(crate::tables::Tables {
+            sites: vec![crate::tables::Site {
+                effect: "x/y".to_string(),
+                group: Some(0),
+                ordinal: 0,
+                path: vec![crate::tables::Entry::Pass(0), crate::tables::Entry::Branch],
+                required: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(None));
+        crate::plug::install(Box::new(Keeping(kept.clone())));
+        let build = "b-1";
+        // SAFETY: a live string.
+        unsafe { rt_build(build.as_ptr(), build.len() as u32) };
+        // What the form holds while it runs is not taken.
+        with(|runtime| runtime.held.push((0, b"\"later\"".to_vec())));
+        // SAFETY: a live handle.
+        unsafe { rt_capture(str_handle("around")) };
+        let path = [3u32];
+        // SAFETY: a live array.
+        unsafe { rt_capture_form_end(0, path.as_ptr(), 1, 0) };
+        with(|runtime| runtime.held.clear());
+        let taken: serde_json::Value =
+            serde_json::from_slice(kept.borrow().as_deref().expect("offered")).unwrap();
+        assert_eq!(taken["form"], true, "{taken}");
+        assert_eq!(unsafe { rt_restore_begin() }, 1);
+        assert_eq!(unsafe { rt_restore_target() }, 0);
+        assert_eq!(unsafe { rt_restore_pass(0) }, 3);
+        assert_eq!(read(unsafe { rt_restore_next() }), "around");
+        assert_eq!(unsafe { rt_restore_end(0) }, 1);
+    }
+
+    #[test]
+    fn a_form_capture_whose_path_is_not_around_its_site_is_not_restored() {
+        let kept = one_site(crate::tables::Entry::Pass(0));
+        // The site's path has one entry: a form around it has fewer.
+        let path = [3u32];
+        // SAFETY: a live array.
+        unsafe { rt_capture_form_end(0, path.as_ptr(), 1, 0) };
+        assert!(kept.borrow().is_some());
+        assert_eq!(unsafe { rt_restore_begin() }, 0);
+    }
+
+    #[test]
+    fn a_form_capture_under_other_deadlines_is_refused() {
+        let kept = one_site(crate::tables::Entry::Branch);
+        with(|runtime| runtime.deadlines.push(1500));
+        // SAFETY: a live array.
+        unsafe { rt_capture_form_end(0, [].as_ptr(), 0, 0) };
+        with(|runtime| runtime.deadlines.clear());
+        assert!(kept.borrow().is_none());
     }
 
     #[test]
