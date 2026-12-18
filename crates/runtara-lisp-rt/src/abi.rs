@@ -139,6 +139,75 @@ struct Runtime {
     snapshot: Option<(Vec<u8>, Box<[u32; 2]>)>,
     /// The fingerprint of the module running ([`rt_build`]): what a capture is good for.
     build: Option<String>,
+    /// A capture being restored ([`rt_restore_begin`]), until the program reaches its site.
+    restore: Option<Restore>,
+}
+
+/// A capture being restored: where it was taken, and what is still to be handed back, in
+/// the order the program takes it on its way down to the site.
+struct Restore {
+    site: u32,
+    path: Vec<u32>,
+    values: std::collections::VecDeque<RValue>,
+    deadlines: Vec<i64>,
+}
+
+/// A capture's JSON read back: refused where it is not one this build took, or where its
+/// path runs through a parallel form's body, which no capture is taken inside.
+fn read_capture(bytes: &[u8], build: Option<&str>) -> Result<Restore, String> {
+    let taken: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("not a capture: {e}"))?;
+    if let Some(refused) = taken.get("refused") {
+        return Err(format!("the capture was refused: {refused}"));
+    }
+    let number = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("not a capture: `{value}` is no 32-bit number"))
+    };
+    let site = number(&taken["site"])?;
+    let path = taken["path"]
+        .as_array()
+        .ok_or("not a capture: no path")?
+        .iter()
+        .map(number)
+        .collect::<Result<Vec<_>, _>>()?;
+    let taken_by = taken["build"].as_str();
+    if taken_by.is_none() || taken_by != build {
+        return Err("the capture was taken by another build".to_string());
+    }
+    let Some(entries) = crate::tables::site(site).map(|site| site.path) else {
+        return Err(format!(
+            "the capture names site {site}, which the program has not"
+        ));
+    };
+    if entries.len() != path.len() {
+        return Err("the capture's path is not its site's".to_string());
+    }
+    if entries
+        .iter()
+        .any(|entry| !matches!(entry, crate::tables::Entry::Pass(_)))
+    {
+        return Err("the capture's site is inside a parallel form".to_string());
+    }
+    let deadlines = taken["deadlines"]
+        .as_array()
+        .ok_or("not a capture: no deadlines")?
+        .iter()
+        .map(|d| {
+            d.as_i64()
+                .ok_or("not a capture: a deadline is no whole number")
+        })
+        .collect::<Result<_, _>>()?;
+    let values =
+        crate::snapshot::decode(&taken["values"]).map_err(|e| format!("not a capture: {}", e.0))?;
+    Ok(Restore {
+        site,
+        path,
+        values: values.into(),
+        deadlines,
+    })
 }
 
 impl Runtime {
@@ -1623,7 +1692,7 @@ export! {
     fn rt_capture_end(site: u32, path: *const u32, path_len: u32, deadlines: u32) {
         // SAFETY: the caller's promise.
         let path = unsafe { slice(path, path_len) }.to_vec();
-        with(|runtime| {
+        let offered = with(|runtime| {
             let values = std::mem::take(&mut runtime.capture);
             let refused = runtime
                 .capture_refused
@@ -1641,10 +1710,22 @@ export! {
                 }
                 Err(why) => taken["refused"] = serde_json::Value::String(why),
             }
+            let offered = taken.get("refused").is_none();
             let bytes = taken.to_string().into_bytes();
             let at = Box::new([bytes.as_ptr() as u32, bytes.len() as u32]);
             runtime.snapshot = Some((bytes, at));
+            offered
         });
+        if offered {
+            let bytes = with(|runtime| runtime.snapshot.as_ref().map(|(b, _)| b.clone()));
+            if let Some(bytes) = bytes {
+                plug::with_hook(|hook| {
+                    if let Some(hook) = hook {
+                        hook.captured(&bytes);
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -1667,6 +1748,117 @@ export! {
                 .snapshot
                 .as_ref()
                 .map_or(std::ptr::null(), |(_, at)| at.as_ptr())
+        })
+    }
+}
+
+export! {
+    /// At the start of a run, before the program: ask the plug for a capture to resume from
+    /// ([`Hook::restore`](crate::hook::Hook::restore)), and hold it for the program to take
+    /// on its way down to the site. 1 when there is one to restore; 0 when the run starts
+    /// from the start, because there is none, or the one there is was taken by another
+    /// build, names a site inside a parallel form, or cannot be read.
+    fn rt_restore_begin() -> i32 {
+        let Some(bytes) = plug::with_hook(|hook| hook.and_then(|hook| hook.restore())) else {
+            return 0;
+        };
+        let build = with(|runtime| runtime.build.clone());
+        match read_capture(&bytes, build.as_deref()) {
+            Ok(restore) => with(|runtime| {
+                runtime.restore = Some(restore);
+                1
+            }),
+            Err(_) => 0,
+        }
+    }
+}
+
+export! {
+    /// The site a capture being restored was taken at: the program goes down to it. -1 when
+    /// nothing is being restored.
+    fn rt_restore_target() -> i32 {
+        with(|runtime| runtime.restore.as_ref().map_or(-1, |r| r.site as i32))
+    }
+}
+
+/// The program takes other than the capture holds: it was not taken where the program is
+/// going. Abort, rather than run on from state that is not the program's own.
+fn restore_mismatch(runtime: &mut Runtime) {
+    runtime.restore = None;
+    let why = "the program did not take what the capture holds";
+    runtime.raised = Some(Raised::Aborted(
+        serde_json::json!({ "error": why }).to_string().into_bytes(),
+    ));
+}
+
+export! {
+    /// The next value the capture holds, in the order the site's live map gives them. 0, and
+    /// the run aborts, where it holds no more.
+    fn rt_restore_next() -> Handle {
+        with(|runtime| match runtime.restore.as_mut().and_then(|r| r.values.pop_front()) {
+            Some(value) => runtime.handles.put(value),
+            None => {
+                restore_mismatch(runtime);
+                NO_HANDLE
+            }
+        })
+    }
+}
+
+export! {
+    /// The results a mapping form had where the capture was taken, the next value it holds:
+    /// each written as a handle at `handles`, in order. How many there are; the program
+    /// allocated room for every item of the form. `u32::MAX`, and the run aborts, where the
+    /// capture holds no such results.
+    fn rt_restore_items(handles: *mut Handle, room: u32) -> u32 {
+        let value = with(|runtime| runtime.restore.as_mut().and_then(|r| r.values.pop_front()));
+        let items = match value {
+            Some(RValue::Vector(items)) if items.len() <= room as usize => items,
+            _ => {
+                with(restore_mismatch);
+                return u32::MAX;
+            }
+        };
+        for (i, item) in items.iter().enumerate() {
+            let handle = with(|runtime| runtime.handles.put(item.clone()));
+            // SAFETY: the caller's promise: room for `room` handles at `handles`.
+            unsafe { *handles.add(i) = handle };
+        }
+        items.len() as u32
+    }
+}
+
+export! {
+    /// Entry `at` of the path where the capture was taken: the pass a loop or mapping form
+    /// was on.
+    fn rt_restore_pass(at: u32) -> u32 {
+        with(|runtime| {
+            runtime
+                .restore
+                .as_ref()
+                .and_then(|r| r.path.get(at as usize).copied())
+                .unwrap_or(0)
+        })
+    }
+}
+
+export! {
+    /// The program has reached the site the capture was taken at: what it holds has all
+    /// been taken, the deadlines the program entered on its way down are the ones the
+    /// capture holds, and the run goes on as any does. 1; 0, and the run aborts, where the
+    /// program took more or less than the capture holds, or is under other deadlines: it was
+    /// not taken where the program is.
+    fn rt_restore_end(site: u32) -> i32 {
+        with(|runtime| match runtime.restore.take() {
+            Some(r)
+                if r.site == site && r.values.is_empty() && r.deadlines == runtime.deadlines =>
+            {
+                1
+            }
+            _ => {
+                restore_mismatch(runtime);
+                0
+            }
         })
     }
 }
@@ -2588,6 +2780,12 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_capture_end",
     "rt_build",
     "rt_snapshot_taken",
+    "rt_restore_begin",
+    "rt_restore_target",
+    "rt_restore_next",
+    "rt_restore_items",
+    "rt_restore_pass",
+    "rt_restore_end",
     "rt_scope_alloc",
     "rt_scope_depth",
     "rt_scope_unwind",
@@ -3426,6 +3624,161 @@ mod tests {
             taken()["refused"],
             serde_json::json!("handle 999999 is not live")
         );
+    }
+
+    /// A plug that keeps the last capture offered, and gives it back to restore from.
+    struct Keeping(std::rc::Rc<std::cell::RefCell<Option<Vec<u8>>>>);
+
+    impl crate::hook::Hook for Keeping {
+        fn before_effect(
+            &mut self,
+            _: crate::hook::Place<'_>,
+            _: Option<i64>,
+            _: &[u8],
+        ) -> crate::hook::Before {
+            crate::hook::Before::Run
+        }
+        fn after_effect(
+            &mut self,
+            _: crate::hook::Place<'_>,
+            settled: crate::hook::Settled<'_>,
+        ) -> crate::hook::After {
+            match settled {
+                crate::hook::Settled::Outcome(o) => crate::hook::After::Continue(o.clone()),
+                crate::hook::Settled::NotYet { .. } => crate::hook::After::Suspend,
+            }
+        }
+        fn group_enter(&mut self, _: crate::hook::Place<'_>) -> crate::hook::GroupEnter {
+            crate::hook::GroupEnter::Run
+        }
+        fn group_exit(&mut self, _: crate::hook::Place<'_>, _: &crate::hook::GroupOutcome) {}
+        fn captured(&mut self, capture: &[u8]) {
+            *self.0.borrow_mut() = Some(capture.to_vec());
+        }
+        fn restore(&mut self) -> Option<Vec<u8>> {
+            self.0.borrow().clone()
+        }
+    }
+
+    /// Tables of one site, inside one loop: its path one pass of group 0, or a parallel
+    /// body's entry.
+    fn one_site(entry: crate::tables::Entry) -> std::rc::Rc<std::cell::RefCell<Option<Vec<u8>>>> {
+        crate::tables::set(crate::tables::Tables {
+            sites: vec![crate::tables::Site {
+                effect: "x/y".to_string(),
+                group: Some(0),
+                ordinal: 0,
+                path: vec![entry],
+                required: Vec::new(),
+            }],
+            ..Default::default()
+        });
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(None));
+        crate::plug::install(Box::new(Keeping(kept.clone())));
+        let build = "b-1";
+        // SAFETY: a live string.
+        unsafe { rt_build(build.as_ptr(), build.len() as u32) };
+        kept
+    }
+
+    /// Take a capture at site 0 on pass 3, holding "held", the results `[1, 2]` and one
+    /// deadline.
+    fn take() {
+        with(|runtime| runtime.deadlines.push(1500));
+        // SAFETY: a live handle.
+        unsafe { rt_capture(str_handle("held")) };
+        let results = [str_handle("one"), str_handle("two")];
+        // SAFETY: a live array.
+        unsafe { rt_capture_items(results.as_ptr(), 2) };
+        let path = [3u32];
+        // SAFETY: a live array.
+        unsafe { rt_capture_end(0, path.as_ptr(), 1, 1) };
+        with(|runtime| runtime.deadlines.clear());
+    }
+
+    #[test]
+    fn a_capture_is_offered_and_restored_as_it_was_taken() {
+        let kept = one_site(crate::tables::Entry::Pass(0));
+        take();
+        assert!(kept.borrow().is_some(), "the capture was not offered");
+        assert_eq!(unsafe { rt_restore_begin() }, 1);
+        assert_eq!(unsafe { rt_restore_target() }, 0);
+        assert_eq!(unsafe { rt_restore_pass(0) }, 3);
+        assert_eq!(read(unsafe { rt_restore_next() }), "held");
+        let mut room = [0 as Handle; 4];
+        // SAFETY: room for four handles.
+        assert_eq!(unsafe { rt_restore_items(room.as_mut_ptr(), 4) }, 2);
+        assert_eq!(read(room[0]), "one");
+        assert_eq!(read(room[1]), "two");
+        // The program enters the deadline around the site again on its way down.
+        with(|runtime| runtime.deadlines.push(1500));
+        assert_eq!(unsafe { rt_restore_end(0) }, 1);
+        assert_eq!(unsafe { rt_restore_target() }, -1);
+    }
+
+    #[test]
+    fn a_capture_of_another_build_is_not_restored() {
+        let kept = one_site(crate::tables::Entry::Pass(0));
+        take();
+        let other = "b-2";
+        // SAFETY: a live string.
+        unsafe { rt_build(other.as_ptr(), other.len() as u32) };
+        assert_eq!(unsafe { rt_restore_begin() }, 0);
+        assert_eq!(unsafe { rt_restore_target() }, -1);
+        // Nor one that is no capture.
+        *kept.borrow_mut() = Some(b"{\"site\": 0}".to_vec());
+        assert_eq!(unsafe { rt_restore_begin() }, 0);
+    }
+
+    #[test]
+    fn a_capture_inside_a_parallel_body_is_not_restored() {
+        one_site(crate::tables::Entry::Branch);
+        take();
+        assert_eq!(unsafe { rt_restore_begin() }, 0);
+    }
+
+    #[test]
+    fn a_refused_capture_is_not_offered() {
+        let kept = one_site(crate::tables::Entry::Pass(0));
+        with(|runtime| runtime.held.push((0, b"\"later\"".to_vec())));
+        let path = [0u32];
+        // SAFETY: a live array.
+        unsafe { rt_capture_end(0, path.as_ptr(), 1, 0) };
+        assert!(kept.borrow().is_none());
+        assert_eq!(unsafe { rt_restore_begin() }, 0);
+    }
+
+    #[test]
+    fn a_program_that_takes_other_than_the_capture_holds_aborts() {
+        one_site(crate::tables::Entry::Pass(0));
+        take();
+        assert_eq!(unsafe { rt_restore_begin() }, 1);
+        // The program takes one value of three and reaches the site.
+        let _ = unsafe { rt_restore_next() };
+        assert_eq!(unsafe { rt_restore_end(0) }, 0);
+        assert!(matches!(
+            with(|runtime| runtime.raised.take()),
+            Some(Raised::Aborted(_))
+        ));
+        // So does one that took all it holds under other deadlines,
+        take();
+        assert_eq!(unsafe { rt_restore_begin() }, 1);
+        let _ = unsafe { rt_restore_next() };
+        let mut room = [0 as Handle; 2];
+        // SAFETY: room for two handles.
+        let _ = unsafe { rt_restore_items(room.as_mut_ptr(), 2) };
+        assert_eq!(unsafe { rt_restore_end(0) }, 0);
+        // and one that takes more than it holds.
+        with(|runtime| runtime.raised = None);
+        assert_eq!(unsafe { rt_restore_begin() }, 1);
+        for _ in 0..2 {
+            let _ = unsafe { rt_restore_next() };
+        }
+        assert_eq!(unsafe { rt_restore_next() }, NO_HANDLE);
+        assert!(matches!(
+            with(|runtime| runtime.raised.take()),
+            Some(Raised::Aborted(_))
+        ));
     }
 
     #[test]

@@ -115,6 +115,23 @@ pub trait Hook {
     fn fail(&mut self, fail: Place<'_>, error: &[u8]) {
         let _ = (fail, error);
     }
+
+    /// The program is suspending, and this was taken of it where it suspends: the values
+    /// live there, the site, the path and the deadlines around it, as JSON
+    /// ([`crate::abi::rt_capture_end`]). A plug may keep it, so that a later run resumes from
+    /// it ([`Hook::restore`]); whether and how often is its own to decide. A capture that was
+    /// refused is not offered.
+    fn captured(&mut self, capture: &[u8]) {
+        let _ = capture;
+    }
+
+    /// At the start of a run, what a run before kept of a suspension ([`Hook::captured`]),
+    /// to resume from: the program goes straight to where it was taken and runs on from
+    /// there. `None` to run from the start, replaying what the plug recorded. The runtime
+    /// refuses one taken by another build, and the run then starts from the start.
+    fn restore(&mut self) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 #[cfg(test)]
