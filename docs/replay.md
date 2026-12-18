@@ -62,3 +62,23 @@ A run that suspends on every pass, all its resumes added up:
 - What a resume writes does not grow: the new pass's records only.
 - Against a store with a 0.2 ms round trip, the `get`s alone make a resume
   at 40,000 passes of one effect take about 8 s.
+
+## Toward resuming from state
+
+A resume is to start from what the program held where it suspended, and
+replay only what was recorded after that; a full replay stays what happens
+whenever that cannot be done. In place so far, with nothing restoring yet
+(`docs/embedding.md`, "Captures where a program suspends"):
+
+- every effect is settled, so nothing is pending on the stack of handles
+  where a program suspends;
+- the snapshot encoding of values, which carries a future's failure and
+  refuses what it cannot keep exactly;
+- a live map for each site, and a capture of it where a program suspends
+  under a plug, checked against every effect case;
+- a capture refused where the runtime holds more than it takes, and named
+  by the build it is good for;
+- the plug's part in a restore, proposed.
+
+Still to come: restoring from a capture outside parallel forms, then inside
+them, each measured here against the baseline above.

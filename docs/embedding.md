@@ -460,6 +460,77 @@ same place keeps the same keys in a new version.
 can drop when a step ends: its own records (`X_`), everything inside it
 (`X.`, `X~`) and everything inside one pass (`X~3.`, `X~3~`, `X~3_`).
 
+### Captures where a program suspends
+
+A program resumed under the durable plug runs again from its start, and the
+plug answers what it recorded: the cost of a resume grows with the run's
+history (`docs/replay.md`). Resuming from what the program held where it
+suspended would not. Nothing restores from a capture yet; what follows is
+what is in place for it.
+
+- **Nothing is pending at an effect.** Before it is emitted, a program is
+  settled: an effect that is an argument of a call, an item of a
+  collection, a `recur`'s value or a call's option is bound in a `let`
+  around its form, with every argument before it that could fail. Each is
+  evaluated once and in the order it was. So while an effect runs, every
+  value the program holds is in a binding or in a form's own state.
+- **Each site has a live map** (`Description::live`): those values, in
+  order.
+- **Under a plug, a site with a live map takes them** where the program
+  suspends there, with the site, its path and the deadlines around it,
+  encoded as `runtara_lisp_rt::snapshot` encodes values: the exact
+  encoding, with a future's failure carried once and shared where it was
+  held, and NaN and the infinities refused. A module that keeps
+  `rt_snapshot_taken` (`compile_keeping`) lets its host read it: the address
+  of two 32-bit integers, the address and length of the JSON, or 0.
+
+  ```json
+  {"site": 3, "path": [2], "build": "…", "deadlines": [1500],
+   "values": {"values": [2, 13], "deferred": []}}
+  ```
+
+- **A capture is refused** (`"refused": "why"` in place of `values` and
+  `deadlines`) where it would not be all the program holds: a value with no
+  encoding, or a runtime holding what a parallel form holds while it runs
+  (tickets, bodies run ahead, groups entered ahead, other bodies' wakes), or
+  other deadlines than the compiler saw around the site.
+- **A capture names its build** (`Description::build`), which the module
+  hands its runtime module when it starts under a plug. It is good for a
+  module of that build and no other.
+
+#### The plug's part in a restore (proposed)
+
+These are proposals, for Runtara to settle before anything restores. Each
+keeps the store's records the truth, and a capture a cache of them.
+
+1. **A capture is written last, and in order.** It is put after every
+   record the run wrote before it. A store applies a run's puts in the
+   order it was given them, or treats the capture's put as a barrier.
+2. **A restore is the latest capture, then a replay of what came after.**
+   The program carries on from the capture, and every effect and step it
+   reaches goes through the plug as now, which answers what was recorded
+   after the capture. So a capture older than the latest records is still
+   correct: a crash between a record and the next capture costs a longer
+   replay, and nothing runs twice.
+3. **Anything wrong means a replay, not an abort.** No capture, one of
+   another build, one that was refused, or one that does not decode: the
+   program runs from its start over the records, as today. A bad capture
+   never fails a run.
+4. **One capture for each run, the latest.** A newer one replaces it. When
+   the run ends, it goes with the run's records.
+5. **A step the capture is inside is not entered again.** Its
+   `group_enter` was called before the capture and is not called on the
+   restore; its `group_exit` is called when it ends. A step that ended
+   before the capture is neither entered nor exited: a plug that reports a
+   step as replayed sees nothing of it.
+6. **A `fail` raised before the capture is not told again.** One raised
+   after it is told as now.
+7. **The site the program suspended at is reached again.** Its
+   `before_effect` is called, as on a replay, and its import is called
+   unless the plug has its outcome.
+8. **A plug holds nothing across a suspension but its store.** It starts a
+   restored run as it starts any other.
+
 ### An embedder's own runtime module
 
 An embedder that wants a plug of its own builds its own module. Plugs wrap
@@ -669,7 +740,23 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   `None`);
 - `fingerprint` (Rust `Description::fingerprint: String`): the SHA-256 of
   the compiler's version, the source, the declarations, the runtime module,
-  and what the module keeps and carries.
+  and what the module keeps and carries;
+- `live` (Rust only, `Description::live: Vec<Option<Vec<Live>>>`, not in
+  `to_json()`): for each site in `sites`, what the program holds there, in
+  the order a capture takes it (see "Captures where a program suspends"):
+  `Let` and `Loop` for the value of a binding of the forms around the site,
+  with the name its pattern binds it to, if any (a name the compiler made
+  begins with `#`, and the futures of a `let` are one map, `__futures_1`);
+  `Handler` for the error a handler runs with; `EachItems` and
+  `EachResults` for a mapping form's items and its results so far.
+  `None` for a site inside a parallel form or a `:keys` default, where
+  other bodies, or a pattern's keys, hold values no binding names;
+- `build` (Rust only, `Description::build: String`, not in `to_json()`):
+  the SHA-256 of the code emitted for the program, its constants, its
+  tables and its live maps. It is what a capture is good for. Where
+  `fingerprint` is what the compiler was given, `build` is what it made of
+  it: it changes whenever that code does, even with the source unchanged,
+  and not when the source changes only in its layout.
 
 ## Testing against a fake host
 
@@ -678,7 +765,9 @@ satisfied but a function an effect is handed, which is of the embedder's
 own shape: effects answer from a script with a value, an error or "not
 yet", and the durable plug's store is a map. It gives back what was called,
 in order. The compiler's own effect cases run on it
-(`crates/runtara-compiler/tests/effect_cases.rs`).
+(`crates/runtara-compiler/tests/effect_cases.rs`). Where the module keeps
+`rt_snapshot_taken`, the host reads what each run took where it suspended
+(`Host::snapshot`).
 
 ## Current language and lowering boundaries
 
