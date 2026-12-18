@@ -462,11 +462,12 @@ can drop when a step ends: its own records (`X_`), everything inside it
 
 ### Captures where a program suspends
 
-A program resumed under the durable plug runs again from its start, and the
-plug answers what it recorded: the cost of a resume grows with the run's
-history (`docs/replay.md`). Resuming from what the program held where it
-suspended would not. Nothing restores from a capture yet; what follows is
-what is in place for it.
+A program resumed under the durable plug starts from what it held where it
+suspended, where the plug has kept it, and otherwise runs again from its
+start while the plug answers what it recorded: the cost of a replay grows
+with the run's history, that of a restore does not (`docs/replay.md`).
+What follows is what a capture is; "The plug's part in a restore" is how
+a run resumes from one.
 
 - **Nothing is pending at an effect.** Before it is emitted, a program is
   settled: an effect that is an argument of a call, an item of a
@@ -498,38 +499,41 @@ what is in place for it.
   hands its runtime module when it starts under a plug. It is good for a
   module of that build and no other.
 
-#### The plug's part in a restore (proposed)
+#### The plug's part in a restore
 
-These are proposals, for Runtara to settle before anything restores. Each
-keeps the store's records the truth, and a capture a cache of them.
+A plug that keeps captures implements two methods of `Hook`, which do
+nothing by default: `captured(&[u8])`, given each capture that was not
+refused where the program suspends, and `restore() -> Option<Vec<u8>>`,
+asked once at the start of a run. The durable plug:
 
-1. **A capture is written last, and in order.** It is put after every
-   record the run wrote before it. A store applies a run's puts in the
-   order it was given them, or treats the capture's put as a barrier.
-2. **A restore is the latest capture, then a replay of what came after.**
-   The program carries on from the capture, and every effect and step it
-   reaches goes through the plug as now, which answers what was recorded
-   after the capture. So a capture older than the latest records is still
-   correct: a crash between a record and the next capture costs a longer
-   replay, and nothing runs twice.
+1. **Offers each capture to the store** under the run's key `_c`
+   (`runtara_durable_keys::run_key`, a record of kind `c`), after the
+   record of the effect the program suspends at. Whether it is kept is the
+   store's to decide: it may keep every one, some, or none, and a run is
+   correct whichever it does. A store applies a run's puts in order, so a
+   capture kept never names a place whose earlier records are missing.
+2. **Restores the capture kept, then replays what came after.** The
+   program goes straight down to the site the capture was taken at,
+   taking the values it held there; every effect and step it reaches from
+   there goes through the plug as on a replay, which answers what was
+   recorded after the capture. So an older capture is as good as the
+   latest: it costs a longer replay, and nothing runs twice.
 3. **Anything wrong means a replay, not an abort.** No capture, one of
-   another build, one that was refused, or one that does not decode: the
-   program runs from its start over the records, as today. A bad capture
-   never fails a run.
-4. **One capture for each run, the latest.** A newer one replaces it. When
-   the run ends, it goes with the run's records.
-5. **A step the capture is inside is not entered again.** Its
-   `group_enter` was called before the capture and is not called on the
-   restore; its `group_exit` is called when it ends. A step that ended
-   before the capture is neither entered nor exited: a plug that reports a
-   step as replayed sees nothing of it.
-6. **A `fail` raised before the capture is not told again.** One raised
-   after it is told as now.
-7. **The site the program suspended at is reached again.** Its
-   `before_effect` is called, as on a replay, and its import is called
+   another build, one that does not decode, one taken inside a parallel
+   form, or one inside a step that has an outcome recorded since (the
+   store may have dropped what was recorded inside it): the program runs
+   from its start over the records. A bad capture never fails a run. A
+   program that takes other than a capture of its own build holds is a
+   fault of the compiler, and aborts.
+4. **The steps around the site are entered again**, `group_enter`
+   included, and exited when they end. A step that ended before the
+   capture, in a binding, a pass or an item the restore takes from it, is
+   neither, nor is a `fail` raised there told again; one in a condition or
+   a branch the program runs again on its way down is answered from its
+   record, as on a replay. The
+   site is reached again: its `before_effect` is called, and its import
    unless the plug has its outcome.
-8. **A plug holds nothing across a suspension but its store.** It starts a
-   restored run as it starts any other.
+5. **A plug holds nothing across a suspension but its store.**
 
 ### An embedder's own runtime module
 

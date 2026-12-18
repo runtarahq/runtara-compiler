@@ -1,16 +1,17 @@
 # What a resume costs
 
-A suspended workflow resumes in a new instance, which runs the program from
-the start. The durable plug answers each step and effect it has a record of
-from the store, so nothing is called twice. A step that ended is skipped in
+A suspended workflow resumes in a new instance. Replayed, it runs the
+program from the start, and the durable plug answers each step and effect
+it has a record of from the store, so nothing is called twice. A step that ended is skipped in
 one `get`, whatever it did. A loop whose step has not ended is not: every
 pass it has made runs again, and each step in a pass costs a `get`. A loop
 that suspends on every pass (an agent taking one message at a time, a poll)
 then pays for its whole history on every resume, and for the square of it
 over the run.
 
-This is the baseline for resuming from saved state, with replay as the
-fallback.
+The baseline below is that replay. Resumed from a capture, the program
+starts where it suspended instead (`docs/restore-plan.md`): the second half
+measures that, with replay as the fallback.
 
 ## Measuring
 
@@ -63,22 +64,51 @@ A run that suspends on every pass, all its resumes added up:
 - Against a store with a 0.2 ms round trip, the `get`s alone make a resume
   at 40,000 passes of one effect take about 8 s.
 
-## Toward resuming from state
+## Resuming from a capture (2026-12-18)
 
-A resume is to start from what the program held where it suspended, and
-replay only what was recorded after that; a full replay stays what happens
-whenever that cannot be done. In place so far, with nothing restoring yet
-(`docs/embedding.md`, "Captures where a program suspends"):
+The same machine and measurement, with the durable plug keeping every
+capture under `_c` and each resume starting from it (`docs/restore-plan.md`).
+Medians.
 
-- every effect is settled, so nothing is pending on the stack of handles
-  where a program suspends;
-- the snapshot encoding of values, which carries a future's failure and
-  refuses what it cannot keep exactly;
-- a live map for each site, and a capture of it where a program suspends
-  under a plug, checked against every effect case;
-- a capture refused where the runtime holds more than it takes, and named
-  by the build it is good for;
-- the plug's part in a restore, proposed.
+One effect a pass:
 
-Still to come: restoring from a capture outside parallel forms, then inside
-them, each measured here against the baseline above.
+| N | Resume | `get`s | `put`s |
+|---:|---:|---:|---:|
+| 0 | 0.10 ms | 8 | 3 |
+| 1,000 | 0.11 ms | 8 | 3 |
+| 10,000 | 0.19 ms | 8 | 3 |
+| 25,000 | 0.25 ms | 8 | 3 |
+| 40,000 | 0.27 ms | 8 | 3 |
+
+Three effects a pass:
+
+| N | Resume | `get`s | `put`s |
+|---:|---:|---:|---:|
+| 0 | 0.13 ms | 12 | 7 |
+| 1,000 | 0.14 ms | 12 | 7 |
+| 10,000 | 0.24 ms | 12 | 7 |
+| 25,000 | 0.35 ms | 12 | 7 |
+| 40,000 | 0.34 ms | 12 | 7 |
+
+A run that suspends on every pass, all its resumes added up:
+
+| Passes | One effect a pass | Three effects a pass |
+|---:|---:|---:|
+| 1,000 | 0.1 s | 0.1 s |
+| 10,000 | 1.3 s | 1.8 s |
+| 40,000 | 8.5 s | 11.4 s |
+
+- A resume reads the same whatever the history: the capture, the steps
+  around its site (to know it is not stale), and the records of the pass
+  it resumes in. Against a 0.2 ms store that is under 3 ms at any N,
+  where a replay of 40,000 passes took about 8 s.
+- It writes one record more: the capture.
+- What grows with N is the store itself, which the measurement keeps in
+  memory; its own lookups are what the slight rise in time is.
+- A run's total grows linearly with its passes, not with their square:
+  40,000 passes of one effect take 8.5 s, against 46 min replayed.
+
+A resume replays from the start where no capture can be used: none kept,
+one of another build, one inside a step that has ended, or one taken
+inside a parallel form, which is refused; there it costs what the baseline
+above says.

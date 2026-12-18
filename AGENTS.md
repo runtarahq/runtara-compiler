@@ -26,8 +26,13 @@ update the documentation in the same change.
   keys built from a place and the tables, parsing and the prefix ranges, and
   the step ID rule (`[a-z0-9-]`, 1 to 64 characters) with its normalization.
   It has no dependencies: this workspace, Runtara's store and server all use
-  it as it is. No other code joins or splits a key.
+  it as it is. No other code joins or splits a key. Until its branch
+  `run-key` (the run's key, `_c`) is pushed, a `[patch]` in the workspace's
+  and the examples' `Cargo.toml` builds it from the checkout beside this
+  one, `../runtara-durable-keys`.
 - `crates/runtara-plug-durable` is the durable plug, a `Hook` over a store.
+  It keeps each capture under the run's key `_c`, and restores from it
+  where no step around its site has ended since.
   `crates/runtara-rt-durable` is the runtime with that plug as a wasm
   module; its store is two imports.
 - `crates/runtara-lisp-forms` holds the general kernel (`GExpr`), which is
@@ -63,14 +68,21 @@ update the documentation in the same change.
   emits the general kernel as wasm. The description gives each site its live
   map (`Live`): what the program holds there, `None` inside a parallel form
   or a `:keys` default. Under a plug, a site with a map takes those values
-  where the program suspends, and the runtime keeps them for
-  `rt_snapshot_taken`; nothing restores from them yet. A capture names the
+  where the program suspends, and offers them to the plug (`Hook::captured`),
+  and keeps them for `rt_snapshot_taken`. A run under a plug asks it for a
+  capture to resume from (`Hook::restore`), and its code goes straight down
+  to the capture's site, taking what the capture holds in place of what made
+  it (`docs/restore-plan.md`); with none, or one it cannot use, it replays
+  from the start. A capture names the
   build it is good for (`Description::build`: the emitted code and
   constants, tables and live maps, where `fingerprint` is the inputs; a
   source laid out otherwise has the same build), and is refused where the
   runtime holds what it does not take: a parallel form's state, or other
   deadlines than the compiler saw.
-  `tests/capture.rs` checks what is taken; `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
+  `tests/capture.rs` checks what is taken; `tests/restore.rs` checks a
+  restored run against a replay, with a fuzz, and `tests/recovery.rs` runs
+  the workflows in `tests/recovery/` through a crash at each of their calls.
+  `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
   `link.rs` makes one module of a runtime module and emitted functions, and
   joins the two where one gives what the other would import (an effect the
   runtime module answers, a runtime module's own entry) and where the
