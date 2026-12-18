@@ -18,7 +18,7 @@ use runtara_lisp::ast::*;
 use runtara_lisp::eval::{EvalContext, lower_pure_expr};
 use runtara_lisp::pure_expr::{PureExprIr, PureExprOp};
 use runtara_lisp::pure_value::{RValue, decode_literal, encode};
-use runtara_lisp::span::{Diagnostic, Span, Spanned};
+use runtara_lisp::span::{Diagnostic, FixKind, NodeId, Span, Spanned};
 
 /// Classifier telling validation how an embedder's form handles a call, if at all.
 pub type FormClassifier = dyn Fn(&EffectCallExpr) -> Option<FormKind>;
@@ -66,11 +66,92 @@ pub fn validate_workflow_with(wf: &LispWorkflow, options: &ValidationOptions) ->
         effects: options.effects,
         options,
         diagnostics: Vec::new(),
+        probe: None,
     };
     v.validate();
     v.diagnostics
         .extend(crate::boundary_lints::boundary_lints(wf));
     v.diagnostics
+}
+
+/// Validate one expression, `src`, as it would be at a place in `wf` before it is spliced in:
+/// the checks a workflow's expressions are given (effects against their declarations, names
+/// in scope, constants folded), with the expression's own spans.
+///
+/// - `at` is the id of the construct the expression is for, as a canvas has it (an `if-1`,
+///   a step, a `let` binding). What is in scope there is what is in scope for the
+///   expression: the run's parameters, and every name bound around that place by the rules
+///   the workflow is checked by. With `None`, or an id the workflow does not have, only the
+///   run's parameters are.
+/// - `extra_locals` are names bound beside those: for a place the workflow does not have
+///   yet, or a REPL's names.
+///
+/// What only a whole workflow says (step ids that clash, undeclared variables read) is not
+/// checked here: validate the workflow once the expression is in it.
+pub fn validate_expr(
+    src: &str,
+    wf: &LispWorkflow,
+    at: Option<&str>,
+    extra_locals: &[&str],
+    options: &ValidationOptions,
+) -> Vec<Diagnostic> {
+    let expr = match runtara_lisp::parse::parse_expr_with_requires_and_helpers(
+        src,
+        &wf.requires,
+        &wf.helpers,
+        None,
+    ) {
+        Ok(expr) => expr,
+        Err(diagnostic) => return vec![diagnostic],
+    };
+    // Where `at` is: the construct the canvas names so, or the value of the binding it does.
+    let target = at.and_then(|at| {
+        let ids = NodeIdMap::build(wf);
+        ids.expr_node_ids
+            .iter()
+            .chain(&ids.let_binding_ids)
+            .find(|(_, id)| id.as_str() == at)
+            .map(|(node, _)| *node)
+    });
+    let mut v = Validator {
+        wf,
+        effects: options.effects,
+        options,
+        diagnostics: Vec::new(),
+        probe: target.map(|target| Probe {
+            target,
+            found: None,
+        }),
+    };
+    let base = v.run_env();
+    let (mut env, in_loop, must_be_pure) = match target {
+        Some(_) => {
+            v.validate();
+            v.probe
+                .take()
+                .and_then(|p| p.found)
+                .unwrap_or((base, false, false))
+        }
+        None => (base, false, false),
+    };
+    env.extend(extra_locals.iter().map(|name| name.to_string()));
+    let mut v = Validator {
+        wf,
+        effects: options.effects,
+        options,
+        diagnostics: Vec::new(),
+        probe: None,
+    };
+    v.check_expr(&expr, &env, &ScopeContext { in_loop }, must_be_pure);
+    v.diagnostics
+}
+
+/// What [`validate_expr`] looks for as the workflow is checked: the construct it is for, and
+/// what is in scope there once it is met.
+struct Probe {
+    target: NodeId,
+    /// The names in scope, whether it runs more than once, and whether it must be pure.
+    found: Option<(HashSet<String>, bool, bool)>,
 }
 
 /// Whether `expr` contains a call in `namespace` handled by an embedder form.
@@ -249,9 +330,34 @@ struct Validator<'a> {
     effects: Option<&'a EffectDeclarations>,
     options: &'a ValidationOptions<'a>,
     diagnostics: Vec<Diagnostic>,
+    probe: Option<Probe>,
 }
 
 impl<'a> Validator<'a> {
+    /// The names the run's parameters bind around the whole body.
+    fn run_env(&self) -> HashSet<String> {
+        let mut env: HashSet<String> = HashSet::new();
+        if let Some(ctx_param) = &self.wf.run_params.ctx {
+            match ctx_param {
+                CtxParam::Ident(name) => {
+                    env.insert(name.clone());
+                }
+                CtxParam::Destructured(keys) => env.extend(keys.iter().cloned()),
+            }
+        }
+        match &self.wf.run_params.data {
+            DataParam::Wildcard => {}
+            DataParam::Ident(name) => {
+                env.insert(name.clone());
+            }
+            DataParam::Destructured { keys, as_name, .. } => {
+                env.extend(as_name.iter().cloned());
+                env.extend(keys.iter().cloned());
+            }
+        }
+        env
+    }
+
     fn validate(&mut self) {
         self.validate_requires();
         self.validate_variables();
@@ -308,24 +414,28 @@ impl<'a> Validator<'a> {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "E152",
-                        format!("`{wanted}` is reserved for the workflow's {wanted} node"),
+                        format!("The step id `{wanted}` is reserved for the workflow's {wanted}"),
                         *span,
                     )
-                    .with_hint("give this step another binding name or `:id`"),
+                    .with_hint("give this step another name, or an `:id`")
+                    .with_param("id", wanted.as_str())
+                    .with_fix(FixKind::RenameStep),
                 );
             } else {
-                let first = ids
-                    .span(wanted)
-                    .map(|prev| format!(" (first defined at {}:{})", prev.line, prev.col))
-                    .unwrap_or_default();
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E152",
-                        format!("duplicate step id `{wanted}`{first}"),
-                        *span,
-                    )
-                    .with_hint("give each step a unique binding name or `:id`"),
-                );
+                let mut diagnostic = Diagnostic::error(
+                    "E152",
+                    format!("Another step already has the id `{wanted}`"),
+                    *span,
+                )
+                .with_hint("give each step a name of its own, or an `:id`")
+                .with_param("id", wanted.as_str())
+                .with_fix(FixKind::RenameStep);
+                // The step that has the id. Which construct a canvas shows there is the
+                // canvas's to say, as for the diagnostic's own span.
+                if let Some(first) = ids.span(wanted) {
+                    diagnostic = diagnostic.with_related(first, None, "first-definition");
+                }
+                self.diagnostics.push(diagnostic);
             }
         }
     }
@@ -364,14 +474,16 @@ impl<'a> Validator<'a> {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "L043",
-                        format!("variable `{name}` is not declared in `:variables`"),
+                        format!("The variable `{name}` is not declared"),
                         span,
                     )
                     .with_hint(if declared.is_empty() {
                         format!("declare it: `(def config {{:variables {{:{name} {{:type :string :value ...}}}}}})`")
                     } else {
                         format!("declared variables: {}", declared.join(", "))
-                    }),
+                    })
+                    .with_param("variable", name.as_str())
+                    .with_fix(FixKind::DeclareVariable),
                 );
             }
         }
@@ -408,13 +520,11 @@ impl<'a> Validator<'a> {
                 self.diagnostics.push(
                     Diagnostic::error(
                         "E020",
-                        format!(
-                            "no effect is declared in the required namespace `{}`",
-                            req.namespace
-                        ),
+                        format!("Nothing is installed that provides `{}`", req.namespace),
                         req.span,
                     )
-                    .with_hint("check its spelling, or that what provides it is installed"),
+                    .with_hint("check its spelling, or that what provides it is installed")
+                    .with_param("namespace", req.namespace.as_str()),
                 );
             }
         }
@@ -428,11 +538,12 @@ impl<'a> Validator<'a> {
                     Diagnostic::error(
                         "E137",
                         format!(
-                            "variable `{name}` is a runtime-owned binding and would shadow the value the runtime sets"
+                            "The variable `{name}` has a name the runtime sets, and would hide its value"
                         ),
                         config_span,
                     )
-                    .with_hint("rename the variable"),
+                    .with_hint("rename the variable")
+                    .with_param("variable", name.as_str()),
                 );
             }
             let matches = match var.var_type {
@@ -444,14 +555,18 @@ impl<'a> Validator<'a> {
                 DataType::Object | DataType::File => var.value.is_object(),
             };
             if !matches {
-                self.diagnostics.push(Diagnostic::error(
-                    "E150",
-                    format!(
-                        "variable `{name}` value does not match declared type :{}",
-                        var.var_type.as_str()
-                    ),
-                    config_span,
-                ));
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E150",
+                        format!(
+                            "The value of the variable `{name}` is not of its declared type, {}",
+                            var.var_type.as_str()
+                        ),
+                        config_span,
+                    )
+                    .with_param("variable", name.as_str())
+                    .with_param("type", var.var_type.as_str()),
+                );
             }
         }
     }
@@ -502,11 +617,15 @@ impl<'a> Validator<'a> {
         kind: &str,
     ) {
         if cond.body.node.is_effectful() {
-            self.diagnostics.push(Diagnostic::error(
-                "L030",
-                format!("schema field `{field_name}` {kind} expression must be pure"),
-                cond.body.span,
-            ));
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "L030",
+                    format!("The {kind} of the input field `{field_name}` calls an effect, and may only compute"),
+                    cond.body.span,
+                )
+                .with_param("field", field_name)
+                .with_param("what", kind),
+            );
             return;
         }
         let mut scope_env = HashSet::new();
@@ -519,10 +638,12 @@ impl<'a> Validator<'a> {
                     self.diagnostics.push(
                         Diagnostic::error(
                             "L031",
-                            format!("unknown schema sibling field `:{}` on `form`", k.node),
+                            format!("There is no input field `{}` beside this one", k.node),
                             k.span,
                         )
-                        .with_hint("reference a sibling field declared in the same schema map"),
+                        .with_hint("reference a sibling field declared in the same schema map")
+                        .with_param("field", k.node.as_str())
+                        .with_param("on", "form"),
                     );
                 }
             }
@@ -542,7 +663,7 @@ impl<'a> Validator<'a> {
                 Diagnostic::warning(
                     "L042",
                     format!(
-                        "schema field `{field_name}` {kind} is not checked when the value is submitted: \
+                        "The {kind} of the input field `{field_name}` is not checked when the value is submitted: \
                          only a comparison of one sibling field with a literal is"
                     ),
                     cond.body.span,
@@ -550,7 +671,9 @@ impl<'a> Validator<'a> {
                 .with_hint(format!(
                     "write it as `(fn [{p}] (= (:sibling {p}) value))`, `(not= ...)`, or `(fn [{p}] (:sibling {p}))`",
                     p = display_param
-                )),
+                ))
+                .with_param("field", field_name)
+                .with_param("what", kind),
             );
         }
     }
@@ -578,8 +701,13 @@ impl<'a> Validator<'a> {
                             .into()
                     };
                     self.diagnostics.push(
-                        Diagnostic::error("L031", format!("unbound symbol `{name}`"), expr.span)
-                            .with_hint(hint),
+                        Diagnostic::error(
+                            "L031",
+                            format!("Nothing named `{name}` is in scope here"),
+                            expr.span,
+                        )
+                        .with_hint(hint)
+                        .with_param("name", name.as_str()),
                     );
                 }
             }
@@ -596,10 +724,12 @@ impl<'a> Validator<'a> {
                     self.diagnostics.push(
                         Diagnostic::error(
                             "L031",
-                            format!("unknown schema sibling field `:{key}` on `{param}`"),
+                            format!("There is no input field `{key}` beside this one"),
                             expr.span,
                         )
-                        .with_hint("reference a sibling field declared in the same schema map"),
+                        .with_hint("reference a sibling field declared in the same schema map")
+                        .with_param("field", key.as_str())
+                        .with_param("on", param),
                     );
                 }
                 self.check_pure_paths(target, env, form_param);
@@ -629,12 +759,14 @@ impl<'a> Validator<'a> {
                             diags.push(
                                 Diagnostic::error(
                                     "L031",
-                                    format!("unknown schema sibling field `:{key}` on `{display}`"),
+                                    format!("There is no input field `{key}` beside this one"),
                                     span,
                                 )
                                 .with_hint(
                                     "reference a sibling field declared in the same schema map",
-                                ),
+                                )
+                                .with_param("field", key)
+                                .with_param("on", display),
                             );
                         }
                     };
@@ -845,11 +977,17 @@ impl<'a> Validator<'a> {
         scope: &ScopeContext,
         must_be_pure: bool,
     ) {
+        if let Some(probe) = &mut self.probe
+            && probe.found.is_none()
+            && probe.target == expr.id
+        {
+            probe.found = Some((env.clone(), scope.in_loop, must_be_pure));
+        }
         if must_be_pure && expr.node.is_effectful() {
             self.diagnostics.push(
                 Diagnostic::error(
                     "L030",
-                    "effectful expression is not allowed in a pure position (a `defn-` helper, a schema predicate, an `:or` default, or a pure collection callback)",
+                    "An effect is called where only a value may be computed (a `defn-` helper, an input field's condition, an `:or` default, or the function of a collection form)",
                     expr.span,
                 )
                 .with_hint(
@@ -868,14 +1006,17 @@ impl<'a> Validator<'a> {
             self.diagnostics.push(
                 Diagnostic::error(
                     "E153",
-                    format!("`{id}` is not a step id: {error}"),
+                    format!("`{id}` cannot be a step's id: {error}"),
                     expr.span,
                 )
                 .with_hint(format!(
                     "use lowercase letters, digits and `-`, at most {} characters: `:id \"{}\"`",
                     runtara_durable_keys::MAX_STEP_ID_LEN,
                     runtara_lisp::node_ids::nearest_step_id(id)
-                )),
+                ))
+                .with_param("id", id)
+                .with_param("reason", error.to_string())
+                .with_fix(FixKind::RenameStep),
             );
         }
 
@@ -890,10 +1031,15 @@ impl<'a> Validator<'a> {
             Expr::Var(name) => {
                 if !env.contains(name) {
                     self.diagnostics.push(
-                        Diagnostic::error("L031", format!("unbound symbol `{name}`"), expr.span)
-                            .with_hint(
-                                "bind `data`/`variables`/`run` in `(defn run [data {:keys [variables run]}])` or in an enclosing `let`/`fn`",
-                            ),
+                        Diagnostic::error(
+                            "L031",
+                            format!("Nothing named `{name}` is in scope here"),
+                            expr.span,
+                        )
+                        .with_hint(
+                            "bind `data`/`variables`/`run` in `(defn run [data {:keys [variables run]}])` or in an enclosing `let`/`fn`",
+                        )
+                        .with_param("name", name.as_str()),
                     );
                 }
             }
@@ -970,11 +1116,17 @@ impl<'a> Validator<'a> {
                 let mut seen_names = HashSet::new();
                 for b in branches {
                     if !seen_names.insert(b.name.node.clone()) {
-                        self.diagnostics.push(Diagnostic::error(
-                            "L033",
-                            format!("duplicate branch `:{}` in a parallel block", b.name.node),
-                            b.name.span,
-                        ));
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "L033",
+                                format!(
+                                    "Two branches of this parallel block are named `{}`",
+                                    b.name.node
+                                ),
+                                b.name.span,
+                            )
+                            .with_param("branch", b.name.node.as_str()),
+                        );
                     }
                     if let Some(id) = &b.id
                         && let Err(reason) = runtara_durable_keys::validate_step_id(id)
@@ -983,14 +1135,17 @@ impl<'a> Validator<'a> {
                         self.diagnostics.push(
                             Diagnostic::error(
                                 "E153",
-                                format!("`{id}` is not a step id: {reason}"),
+                                format!("`{id}` cannot be a step's id: {reason}"),
                                 b.form_span,
                             )
                             .with_hint(format!(
                                 "use lowercase letters, digits and `-`, at most {} characters: `:id \"{}\"`",
                                 runtara_durable_keys::MAX_STEP_ID_LEN,
                                 runtara_lisp::node_ids::nearest_step_id(id)
-                            )),
+                            ))
+                            .with_param("id", id.as_str())
+                            .with_param("reason", reason.to_string())
+                            .with_fix(FixKind::RenameStep),
                         );
                     }
                     if let Some(t) = &b.timeout_ms {
@@ -1192,39 +1347,46 @@ impl<'a> Validator<'a> {
         );
         for value in values {
             if matches!(value.node, Expr::Fn { .. }) {
-                self.diagnostics.push(Diagnostic::error(
-                    "E024",
-                    format!(
-                        "`{}/{}` is given a function, and an effect takes values",
-                        call.invoke_alias, call.member
-                    ),
-                    value.span,
-                ));
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E024",
+                        format!(
+                            "`{}/{}` is given a function, and an effect takes values",
+                            call.invoke_alias, call.member
+                        ),
+                        value.span,
+                    )
+                    .with_param("effect", format!("{}/{}", call.namespace, call.member)),
+                );
             }
         }
         let Some(effects) = self.effects else {
             return;
         };
         if !effects.has_namespace(&call.namespace) {
-            self.diagnostics.push(Diagnostic::error(
-                "E020",
-                format!(
-                    "no effect is declared in the namespace `{}`",
-                    call.namespace
-                ),
-                span,
-            ));
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E020",
+                    format!("Nothing is installed that provides `{}`", call.namespace),
+                    span,
+                )
+                .with_param("namespace", call.namespace.as_str()),
+            );
             return;
         }
         let Some(effect) = effects.get(&call.namespace, &call.member) else {
-            self.diagnostics.push(Diagnostic::error(
-                "E021",
-                format!(
-                    "the namespace `{}` declares no effect `{}`",
-                    call.namespace, call.member
-                ),
-                span,
-            ));
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E021",
+                    format!(
+                        "`{}` has no operation named `{}`",
+                        call.namespace, call.member
+                    ),
+                    span,
+                )
+                .with_param("namespace", call.namespace.as_str())
+                .with_param("member", call.member.as_str()),
+            );
             return;
         };
 
@@ -1241,16 +1403,21 @@ impl<'a> Validator<'a> {
                     effect.positional.join(", ")
                 )
             };
-            self.diagnostics.push(Diagnostic::error(
-                "E023",
-                format!(
-                    "`{}/{}` takes {takes}, and is given {} arguments",
-                    call.invoke_alias,
-                    call.member,
-                    call.args.len()
-                ),
-                span,
-            ));
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E023",
+                    format!(
+                        "`{}/{}` takes {takes}, and is given {} arguments",
+                        call.invoke_alias,
+                        call.member,
+                        call.args.len()
+                    ),
+                    span,
+                )
+                .with_param("effect", format!("{}/{}", call.namespace, call.member))
+                .with_param("takes", limit)
+                .with_param("given", call.args.len()),
+            );
             return;
         }
         let given: Option<Vec<(&str, &Spanned<Expr>)>> = if effect.positional.is_empty() {
@@ -1278,14 +1445,19 @@ impl<'a> Validator<'a> {
                     | Expr::Vector(_)
                     | Expr::Set(_),
                 ) => {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E023",
-                        format!(
-                            "`{}/{}` takes one map of inputs, and was given a non-map literal",
-                            call.invoke_alias, call.member
-                        ),
-                        call.args[0].span,
-                    ));
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E023",
+                            format!(
+                                "`{}/{}` takes one map of inputs, and is given a value that is not a map",
+                                call.invoke_alias, call.member
+                            ),
+                            call.args[0].span,
+                        )
+                        .with_param("effect", format!("{}/{}", call.namespace, call.member))
+                        .with_param("takes", 1)
+                        .with_param("given", 1),
+                    );
                     return;
                 }
                 // Inputs computed when the call runs: nothing to check here.
@@ -1307,14 +1479,19 @@ impl<'a> Validator<'a> {
         let input = |name: &str| given.iter().find(|(key, _)| *key == name).map(|(_, v)| *v);
         for field in effect.signature.required_inputs() {
             if input(&field.name).is_none() {
-                self.diagnostics.push(Diagnostic::error(
-                    "E022",
-                    format!(
-                        "missing required input `{}` for `{}/{}`",
-                        field.name, call.invoke_alias, call.member
-                    ),
-                    span,
-                ));
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E022",
+                        format!(
+                            "`{}/{}` requires the input `{}`, and is not given it",
+                            call.invoke_alias, call.member, field.name
+                        ),
+                        span,
+                    )
+                    .with_param("effect", format!("{}/{}", call.namespace, call.member))
+                    .with_param("input", field.name.as_str())
+                    .with_fix(FixKind::AddInput),
+                );
             }
         }
 
@@ -1358,19 +1535,27 @@ impl<'a> Validator<'a> {
             (Some(n), _) if n > 0 => Some(n as u64),
             (None, Some(n)) if n > 0 => Some(n),
             (Some(n), _) => {
-                self.diagnostics.push(Diagnostic::error(
-                    "E147",
-                    format!("{label} must be a positive integer (> 0), got {n}"),
-                    expr.span,
-                ));
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E147",
+                        format!("{label} must be a whole number above 0, and is {n}"),
+                        expr.span,
+                    )
+                    .with_param("what", label)
+                    .with_param("value", n),
+                );
                 None
             }
             _ => {
-                self.diagnostics.push(Diagnostic::error(
-                    "E147",
-                    format!("{label} must be a positive integer, got `{val}`"),
-                    expr.span,
-                ));
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E147",
+                        format!("{label} must be a whole number above 0, and is `{val}`"),
+                        expr.span,
+                    )
+                    .with_param("what", label)
+                    .with_param("value", val.clone()),
+                );
                 None
             }
         }

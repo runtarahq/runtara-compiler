@@ -34,7 +34,9 @@ pub use format::{
 pub use notes::ResolvedRun;
 pub use reference::language_reference;
 pub use runtara_lisp::FormKind;
-pub use validate::{ValidationOptions, fold_constant, validate_workflow, validate_workflow_with};
+pub use validate::{
+    ValidationOptions, fold_constant, validate_expr, validate_workflow, validate_workflow_with,
+};
 
 /// Parse a complete workflow file, with its comments attached as notes.
 pub fn parse_workflow(src: &str) -> Result<LispWorkflow, Diagnostic> {

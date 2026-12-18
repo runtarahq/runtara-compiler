@@ -18,7 +18,7 @@ use crate::corpus::CORPUS;
 use crate::dataflow::*;
 use crate::format::*;
 use crate::parse_workflow;
-use crate::validate::{ValidationOptions, validate_workflow_with};
+use crate::validate::{ValidationOptions, validate_expr, validate_workflow_with};
 
 /// The effects the tests' workflows call.
 fn sample_effects() -> EffectDeclarations {
@@ -1721,7 +1721,7 @@ fn group_e_validation_dataflow_and_diagnostic_fixes() {
     assert!(
         validate_workflow(&wf_nested_items, None)
             .iter()
-            .any(|d| d.code == "L031" && d.message.contains(":nope")),
+            .any(|d| d.code == "L031" && d.params["field"] == "nope"),
         "{:?}",
         validate_workflow(&wf_nested_items, None)
     );
@@ -2591,4 +2591,144 @@ fn milestone_4_prefix_metadata_and_formatting_fixes() {
         format_workflow(&parse_workflow(&fmt_inline).unwrap()),
         fmt_inline
     );
+}
+
+#[test]
+fn a_duplicate_step_id_says_where_the_first_one_is_beside_its_message() {
+    let src = r#"(ns t (:require [store :as store]))
+(defn run [data]
+  (let [log (store/get-order {:id 1})
+        _   ^{:id "log"} (store/get-order {:id 2})]
+    log))"#;
+    let wf = parse_workflow(src).unwrap();
+    let diags = validate_workflow_with(&wf, &ValidationOptions::default());
+    let clash = diags.iter().find(|d| d.code == "E152").expect("E152");
+    let first = &clash.related[0];
+    assert_eq!(
+        &src[first.span.start..first.span.end],
+        "(store/get-order {:id 1})"
+    );
+    let json = serde_json::to_value(clash).unwrap();
+    assert_eq!(json["message"], "Another step already has the id `log`");
+    assert_eq!(json["params"], json!({"id": "log"}));
+    assert_eq!(json["fix"], "rename-step");
+    assert_eq!(json["related"][0]["role"], "first-definition");
+    // The canvas names the construct at each span; validation leaves both empty.
+    assert!(json.get("nodeId").is_none());
+    assert!(json["related"][0].get("nodeId").is_none());
+}
+
+#[test]
+fn a_form_left_open_says_what_closes_it() {
+    let err = parse_workflow("(ns t)\n(defn run [data]\n  (+ 1 (inc 2))").unwrap_err();
+    let json = serde_json::to_value(&err).unwrap();
+    assert_eq!(json["code"], "L005");
+    assert_eq!(json["message"], "This `(` is never closed");
+    assert_eq!(json["params"], json!({"open": "(", "close": ")"}));
+    assert_eq!(json["fix"], "close-form");
+    // A diagnostic with nothing beside its message writes nothing of it.
+    let plain = Diagnostic::error("X", "x", Span::default());
+    let json = serde_json::to_value(&plain).unwrap();
+    for key in ["related", "params", "fix"] {
+        assert!(json.get(key).is_none(), "{key}: {json}");
+    }
+}
+
+#[test]
+fn every_diagnostic_carries_only_the_params_listed_for_its_code() {
+    let listed = |code: &str| {
+        runtara_lisp::DIAGNOSTIC_PARAMS
+            .iter()
+            .find(|(c, _)| *c == code)
+            .map(|(_, params)| *params)
+            .unwrap_or(&[])
+    };
+    let effects = sample_effects();
+    let options = ValidationOptions {
+        effects: Some(&effects),
+        ..ValidationOptions::default()
+    };
+    let mut seen = 0;
+    let mut check = |diags: Vec<Diagnostic>| {
+        for d in diags {
+            for key in d.params.keys() {
+                assert!(listed(&d.code).contains(&key.as_str()), "{d:?}");
+                seen += 1;
+            }
+        }
+    };
+    for entry in CORPUS {
+        if let Ok(wf) = parse_workflow(entry.lisp) {
+            check(validate_workflow_with(&wf, &options));
+        }
+    }
+    for bad in [
+        "(ns t (:require [nope :as nope])) (defn run [data] (nope/x {}))",
+        "(ns t (:require [crm :as crm])) (defn run [data] (crm/nothing {}))",
+        "(ns t (:require [crm :as crm])) (defn run [data] (crm/get-order {}))",
+        "(ns t (:require [crm :as crm])) (defn run [data] (crm/get-order 1 2))",
+        "(ns t (:require [crm :as crm])) (defn run [data] ^{:id \"Bad_Id\"} (crm/get-order {:id 1}))",
+        "(ns t) (defn run [data] missing)",
+        "(ns t) (defn run [data {:keys [variables]}] (:nope variables))",
+    ] {
+        check(validate_workflow_with(
+            &parse_workflow(bad).unwrap(),
+            &options,
+        ));
+    }
+    for bad in [
+        "(ns t) (defn run [data] (+ 1 2",
+        "(ns t) (defn run [data] 1))",
+        "(ns t) (defn run [data] {:a})",
+    ] {
+        check(vec![parse_workflow(bad).unwrap_err()]);
+    }
+    assert!(seen > 10, "only {seen} params were seen");
+}
+
+#[test]
+fn an_expression_is_validated_in_the_scope_of_the_place_it_is_for() {
+    let src = r#"(ns t (:require [crm :as crm]))
+(defn run [data]
+  (let [approval (crm/get-order {:id 1})]
+    (if (= (:decision approval) "approve") "yes" "no")))"#;
+    let wf = parse_workflow(src).unwrap();
+    let options = ValidationOptions::default();
+    let cond = r#"(= (:decision approval) "approve")"#;
+    let ids = runtara_lisp::node_ids::NodeIdMap::build(&wf);
+    let if_id = ids
+        .expr_node_ids
+        .values()
+        .find(|id| id.starts_with("if"))
+        .expect("the if has an id")
+        .clone();
+    // At the `if`, the earlier step's output is in scope.
+    assert_eq!(validate_expr(cond, &wf, Some(&if_id), &[], &options), []);
+    // With no place, only the run's parameters are, and what the caller adds.
+    let unbound = validate_expr(cond, &wf, None, &[], &options);
+    assert_eq!(unbound.len(), 1, "{unbound:?}");
+    assert_eq!(unbound[0].code, "L031");
+    assert_eq!(unbound[0].params["name"], "approval");
+    // Its spans are the expression's own.
+    assert_eq!(
+        &cond[unbound[0].span.start..unbound[0].span.end],
+        "approval"
+    );
+    assert_eq!(validate_expr(cond, &wf, None, &["approval"], &options), []);
+    // The step's own value is computed before its name is bound.
+    let own = validate_expr(cond, &wf, Some("approval"), &[], &options);
+    assert_eq!(own.len(), 1, "{own:?}");
+    // The run's parameters are in scope everywhere.
+    assert_eq!(validate_expr("(:id data)", &wf, None, &[], &options), []);
+    // A typo is the reader's diagnostic.
+    let open = validate_expr("(= (:decision approval)", &wf, Some(&if_id), &[], &options);
+    assert_eq!(open[0].fix, Some(FixKind::CloseForm));
+    // Effects are checked against their declarations.
+    let effects = sample_effects();
+    let with_effects = ValidationOptions {
+        effects: Some(&effects),
+        ..ValidationOptions::default()
+    };
+    let call = validate_expr("(crm/get-order {})", &wf, Some(&if_id), &[], &with_effects);
+    assert_eq!(call[0].code, "E022", "{call:?}");
 }

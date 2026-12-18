@@ -191,6 +191,30 @@ read the function's parameters.
 has three more: a call retried, a call with a handler, and a child workflow
 run in place.
 
+## Diagnostics for an editor
+
+Parsing and validation give `runtara_lisp::Diagnostic`s. `message` is a
+sentence for a reader; beside it is what an editor needs to say it its own
+way, each left out of the JSON when empty:
+
+- `code`, which is stable;
+- `params`: the values the message names, by name. `DIAGNOSTIC_PARAMS`
+  lists the names each code may carry;
+- `related`: other places the diagnostic is about, each with a `role`, such
+  as the first of two steps with one id (`first-definition`);
+- `fix`: the kind of edit that would mend it (`FixKind`), such as
+  `rename-step` or `close-form`.
+
+Validation leaves `nodeId` empty, on the diagnostic and on each related
+place: which construct a canvas shows at a span is the canvas's to say.
+
+`runtara_lisp_analysis::validate_expr` checks one expression before it is
+spliced into a workflow: against the effects' declarations, and with the
+names in scope at the construct it is for, given by its id (`if-1`, a step,
+a `let` binding). Names the workflow does not bind there yet can be added.
+What only a whole workflow says (step ids that clash, variables read and
+not declared) is checked once the expression is in it.
+
 ## The compiled module
 
 It exports its memory and two functions.
