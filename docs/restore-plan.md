@@ -219,14 +219,77 @@ embedder.
 - **`replay_measure`**: reads for each resume stay flat as the history
   grows (`docs/replay.md`).
 
-## Next: parallel forms
+## Parallel forms
 
-A program that suspends inside a parallel form restores from the last
-capture taken before it, and replays every record its bodies wrote. That
-is correct, and as costly as before for a long form: 100,000 events in a
-form's branches, captured at 90%, are still replayed whole. Restoring
-inside one needs a capture to take what the runtime holds while the form
-runs: its tickets, the bodies run ahead and their positions, the groups
-they entered, the wakes of the bodies that wait. Then each body's path is
-a target of its own, and the rewind descends into each. That is the next
-phase.
+A program that suspends inside a parallel form (`future`, `pmap`, branches
+that overlap) was refused a capture, and a resume replayed from the last
+capture before the form: for a loop of 100,000 passes with branches inside
+each, that is every pass since, as costly as before any of this. Runtara
+declares a start import for every agent's call, so its branches run in
+waves; whatever is done must hold for them.
+
+### What a complete capture is
+
+Inside a parallel form the program is in several places at once. Its
+state at a suspension is a tree: the path down to the form, as for a site,
+then for each branch its value or held failure where it finished, or its
+own path down to the effect it waits at, with its own values; a nested
+form branches again. The rest of what the runtime holds while a form runs
+is not state of its own:
+
+| Held | Rebuilt from |
+|---|---|
+| Tickets of calls started | The call's durability key: started again, it is answered from its record, or reaches the same call at the host, as on a replay. |
+| Bodies run ahead | The branches' positions. |
+| Groups entered ahead | The positions: the groups around a site are static. |
+| Wakes of other bodies | Each waiting branch asks its effect again. |
+
+So the capture's format is that tree, and each stage below fills in more
+of it; whatever a stage does not take, the run replays, as now.
+
+### Stage 1: the form's start
+
+Where a program suspends inside a parallel form that no other is around,
+what is live around the form is still held as it was when the form began:
+nothing outside a form changes while its branches run. The capture takes
+those values, with the form as its target, and leaves out the form's own
+state, which is rebuilt. A restore goes down to the form, in the pass it
+was in, and runs it as a replay would: its branches replay their records
+of this run of the form, and the run goes on.
+
+- **Target.** The form's first site, marked as a form (`"form": true`).
+  It is inside every node around the form, so their range checks lead
+  down to it; no site inside a parallel form has a check of its own, so
+  nothing else stops there. A form with no effect never suspends and is
+  never a target. For a mapping form whose items overlap, the target is
+  after its collection, which runs again on the way down (it is pure, or
+  replays).
+- **Description.** `Description::forms`: for each form a capture can be
+  taken at, by its target, what is live around it. Sites inside keep no
+  live map. The build covers it.
+- **Runtime.** `rt_capture_form_end` takes the capture where the form
+  suspends, refusing it only for a value with no encoding or other
+  deadlines than the compiler saw; a form capture's path is the form's,
+  shorter than its target site's, and has passes only.
+- **Plug.** A capture is stale where a step around the form has ended;
+  the steps inside the form are not looked at, as a branch that has
+  ended has its outcome recorded.
+
+That makes a resume of a long loop with branches inside cost what one
+run of the form recorded, whether or not its branches run in waves. It
+does not help a single branch that itself runs long: that branch's run is
+replayed.
+
+### Stage 2: branches as state machines, after a spike
+
+Resuming inside a branch needs each waiting branch's position and values.
+Descending into branches, as the sequential restore does, would have to
+work in both copies of a branch that waves emit (one to run ahead and
+start its calls, one to run in order). Compiling each branch as a state
+machine instead (a state number and a frame of what is live across its
+suspensions) removes the second copy: running ahead is stepping each
+branch until it waits. A branch's capture is its state and frame, which
+fill in the tree. The spike: compile one form's branches this way, and
+measure code size, run speed and how waves map onto it against the
+current emitter. If it does not hold up, the fallback is descending into
+branches without waves, with waves left on stage 1.
