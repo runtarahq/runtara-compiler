@@ -581,9 +581,12 @@ fn compile_prepared(
         let at = program.constant(build.as_bytes());
         (at, build.len() as u32)
     });
+    // Under a plug, a program with a site a capture is taken at asks for one to resume from.
+    let restores = has_plug && live.iter().any(Option::is_some);
     emit_run(
         &mut program,
         has_plug,
+        restores,
         tables,
         build_at,
         function,
@@ -633,6 +636,7 @@ fn compile_prepared(
 fn emit_run(
     program: &mut Program,
     has_plug: bool,
+    restores: bool,
     tables: Option<(u32, u32)>,
     build: Option<(u32, u32)>,
     body: u32,
@@ -642,6 +646,7 @@ fn emit_run(
     let install = has_plug.then(|| program.runtime("rt_plug_install"));
     let set_tables = tables.map(|_| program.runtime("rt_tables"));
     let set_build = build.map(|_| program.runtime("rt_build"));
+    let restore = restores.then(|| program.runtime("rt_restore_begin"));
     let decode = program.runtime("rt_json_decode");
     let encode = program.runtime("rt_json_encode");
     let status = program.runtime("rt_failure_status");
@@ -667,6 +672,11 @@ fn emit_run(
         f.instruction(&I::Call(set_tables));
         f.instruction(&I::I32Eqz);
         f.instruction(&I::BrIf(0));
+    }
+    // After the build and the tables, which the runtime checks a capture against.
+    if let Some(restore) = restore {
+        f.instruction(&I::Call(restore));
+        f.instruction(&I::Drop);
     }
     f.instruction(&I::LocalGet(0));
     f.instruction(&I::LocalGet(1));

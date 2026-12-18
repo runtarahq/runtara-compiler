@@ -511,6 +511,9 @@ pub(crate) struct Emit<'a, 'd> {
     /// How many forms around the expression being emitted hold what no capture takes: a
     /// parallel form's other bodies, a `:keys` pattern's keys while a default runs.
     uncapturable: u32,
+    /// Under a plug, the local holding the site a capture being restored was taken at, or -1:
+    /// while it is a site, the program is on its way down to it ([`Emit::rewinding`]).
+    target: Option<u32>,
 }
 
 /// Where a live value is held.
@@ -571,12 +574,19 @@ impl<'a, 'd> Emit<'a, 'd> {
             live: Vec::new(),
             deadlines: 0,
             uncapturable: 0,
+            target: None,
         }
     }
 
     /// Emit the root expression of a function, hoisting repeated top-level `Ref` root lookups
     /// into locals at function entry.
     pub(crate) fn expr_root(&mut self, expr: &GExpr) {
+        if self.module.has_plug && expr.has_effect() {
+            let target = self.local();
+            self.rt("rt_restore_target");
+            self.op(I::LocalSet(target));
+            self.target = Some(target);
+        }
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         count_ref_roots(expr, false, &mut counts);
         for (root, count) in counts {
@@ -836,6 +846,44 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.op(I::I32Const(self.deadlines as i32));
         self.rt("rt_capture_end");
         self.ops([I::End, I::End, I::LocalGet(TESTED)]);
+    }
+
+    /// How many sites have ids so far: the next site's id.
+    fn sites(&self) -> u32 {
+        self.module.tables.sites.len() as u32
+    }
+
+    /// Where a capture can be restored inside code that comes after this point and still
+    /// holds an effect (`ahead`): push whether the program is on its way down to a site in
+    /// that code, and give where the range of its sites is to be written once they have ids
+    /// ([`Emit::rewinding_range`]). `None`, and nothing pushed, where no capture is restored
+    /// there.
+    fn rewinding(&mut self, ahead: bool) -> Option<usize> {
+        let target = self.target?;
+        if !ahead || self.uncapturable > 0 || self.in_ahead_depth > 0 {
+            return None;
+        }
+        self.ops([I::LocalGet(target), I::I32Const(0), I::I32Sub]);
+        let at = self.code.len();
+        self.ops([I::I32Const(0), I::I32LtU]);
+        Some(at - 2)
+    }
+
+    /// The range of sites a [`Emit::rewinding`] test is for, `[lo, hi)`: the test is true
+    /// where the target is one of them. Where none of them is a site a capture is taken at,
+    /// it is never true.
+    fn rewinding_range(&mut self, at: usize, lo: u32, hi: u32) {
+        let capturable =
+            (lo..hi).any(|site| matches!(self.module.live.get(site as usize), Some(Some(_))));
+        let len = if capturable { hi - lo } else { 0 };
+        self.code[at] = I::I32Const(lo as i32);
+        self.code[at + 2] = I::I32Const(len as i32);
+    }
+
+    /// On the way down: the next value the capture holds, as a handle on the stack.
+    fn restored(&mut self) {
+        self.rt("rt_restore_next");
+        self.test();
     }
 
     /// The handle on the wasm stack may be 0, a refusal: return 0 if it is, else leave it.
@@ -1111,9 +1159,24 @@ impl<'a, 'd> Emit<'a, 'd> {
                 let in_scope = self.bound.len();
                 let live = self.live.len();
                 let mut locals = Vec::new();
-                for binding in bindings {
+                // On the way down to a site after a binding, the binding's value is the one
+                // captured, and its expression is not evaluated.
+                let mut rewound = Vec::new();
+                for (k, binding) in bindings.iter().enumerate() {
                     let value = self.local();
+                    let ahead =
+                        body.has_effect() || bindings[k + 1..].iter().any(|b| b.value.has_effect());
+                    let rewinding = self.rewinding(ahead);
+                    if rewinding.is_some() {
+                        self.op(I::If(BlockType::Result(I32)));
+                        self.restored();
+                        self.op(I::Else);
+                    }
                     self.expr(&binding.value, depth);
+                    if let Some(at) = rewinding {
+                        self.op(I::End);
+                        rewound.push((at, self.sites()));
+                    }
                     self.op(I::LocalSet(value));
                     locals.push(value);
                     self.live.push((
@@ -1123,6 +1186,10 @@ impl<'a, 'd> Emit<'a, 'd> {
                     self.bind(&binding.pattern, value, depth, &mut locals);
                 }
                 self.expr(body, depth);
+                let hi = self.sites();
+                for (at, lo) in rewound {
+                    self.rewinding_range(at, lo, hi);
+                }
                 self.bound.truncate(in_scope);
                 self.live.truncate(live);
                 self.free(&locals);
@@ -1187,6 +1254,21 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.module.held_at_suspension += 1;
         }
         let capture = self.live_at(site);
+        // The site a capture being restored was taken at: the program is where it was, with
+        // what it held, and runs on from here as any run does.
+        if let (Some(target), true) = (self.target, capture && self.module.has_plug) {
+            self.ops([
+                I::LocalGet(target),
+                I::I32Const(site as i32),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+                I::I32Const(site as i32),
+            ]);
+            self.rt("rt_restore_end");
+            self.ops([I::I32Eqz, I::If(BlockType::Empty)]);
+            self.fail();
+            self.ops([I::End, I::I32Const(-1), I::LocalSet(target), I::End]);
+        }
         let (input, options, status) = (self.local(), self.local(), self.local());
         self.expr(&call.input, depth);
         self.op(I::LocalSet(input));
@@ -1330,21 +1412,43 @@ impl<'a, 'd> Emit<'a, 'd> {
         // The block gives the loop's value. Inside the wasm loop, a `recur` branches back
         // to its start.
         self.ops([I::Block(BlockType::Result(I32)), I::Loop(BlockType::Empty)]);
+        // On the way down to a site inside the loop, the pass is the one the capture was
+        // taken on.
+        let effectful = body.has_effect() || bindings.iter().any(|b| b.value.has_effect());
+        let lo = self.sites();
+        let mut rewound = Vec::new();
         if let Some(count) = counter {
+            if let Some(at) = self.rewinding(effectful) {
+                self.op(I::If(BlockType::Empty));
+                self.op(I::I32Const(self.path_depth as i32 - 1));
+                self.rt("rt_restore_pass");
+                self.ops([I::LocalSet(count), I::End]);
+                rewound.push((at, lo));
+            }
             self.set_path(count);
         }
         self.rt("rt_scope_enter");
-        for (binding, carried_local) in bindings.iter().zip(&carried) {
+        for (k, (binding, carried_local)) in bindings.iter().zip(&carried).enumerate() {
             let val = self.local();
             locals.push(val);
+            // On the way down to a site after the binding, its value on this pass is the one
+            // captured.
+            let ahead = counter.is_some()
+                && (body.has_effect() || bindings[k + 1..].iter().any(|b| b.value.has_effect()));
+            let rewinding = self.rewinding(ahead);
+            if rewinding.is_some() {
+                self.op(I::If(BlockType::Result(I32)));
+                self.restored();
+                self.op(I::Else);
+            }
             self.ops([I::LocalGet(first), I::If(BlockType::Result(I32))]);
             self.expr(&binding.value, depth);
-            self.ops([
-                I::Else,
-                I::LocalGet(*carried_local),
-                I::End,
-                I::LocalSet(val),
-            ]);
+            self.ops([I::Else, I::LocalGet(*carried_local), I::End]);
+            if let Some(at) = rewinding {
+                self.op(I::End);
+                rewound.push((at, self.sites()));
+            }
+            self.op(I::LocalSet(val));
             self.live
                 .push((Live::Loop(pattern_name(&binding.pattern)), Held::Local(val)));
             self.bind(&binding.pattern, val, depth, &mut locals);
@@ -1357,6 +1461,10 @@ impl<'a, 'd> Emit<'a, 'd> {
         });
         self.expr(body, depth);
         self.iterating.pop();
+        let hi = self.sites();
+        for (at, lo) in rewound {
+            self.rewinding_range(at, lo, hi);
+        }
         self.bound.truncate(in_scope);
         self.live.truncate(live);
         // Reached by a tail that is not a `recur`: the value may be one that is carried, so
@@ -1719,9 +1827,21 @@ impl<'a, 'd> Emit<'a, 'd> {
         ] = std::array::from_fn(|_| self.local());
         let [until, ahead_at] = std::array::from_fn(|_| self.local());
         self.rt("rt_scope_enter");
+        // On the way down to a site in the body, the items and the results so far are the
+        // ones captured, and the collection is not evaluated.
+        let rewinding = self.rewinding(!overlap && body.has_effect());
+        if rewinding.is_some() {
+            self.op(I::If(BlockType::Result(I32)));
+            self.restored();
+            self.op(I::Else);
+        }
         self.expr(collection, depth);
         self.rt("rt_seq_items");
         self.test();
+        if rewinding.is_some() {
+            self.op(I::End);
+        }
+        let lo = self.sites();
         self.op(I::LocalSet(items));
         self.op(I::LocalGet(items));
         self.rt("rt_len");
@@ -1735,6 +1855,20 @@ impl<'a, 'd> Emit<'a, 'd> {
             I::I32Const(0),
             I::LocalSet(waiting),
         ]);
+        let results = rewinding.and_then(|_| self.rewinding(true));
+        if results.is_some() {
+            self.op(I::If(BlockType::Empty));
+            self.ops([I::LocalGet(buffer), I::LocalGet(count)]);
+            self.rt("rt_restore_items");
+            self.ops([
+                I::LocalTee(at),
+                I::I32Const(-1),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+            self.fail();
+            self.ops([I::End, I::End]);
+        }
         self.enter_path();
         let in_scope = self.bound.len();
         let live = self.live.len();
@@ -1874,6 +2008,10 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.ops([I::LocalGet(count), I::LocalSet(until)]);
             ordered(self);
         }
+        let hi = self.sites();
+        for at in rewinding.into_iter().chain(results) {
+            self.rewinding_range(at, lo, hi);
+        }
         self.bound.truncate(in_scope);
         self.live.truncate(live);
         if overlap {
@@ -1906,10 +2044,25 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.rt("rt_scope_depth");
         self.op(I::LocalSet(scopes));
         self.op(I::Block(BlockType::Result(I32)));
+        // On the way down to a site in the handler, the body is not run: the error it
+        // caught is the one captured.
+        let rewinding = self.rewinding(handler.body.has_effect());
+        if rewinding.is_some() {
+            self.op(I::If(BlockType::Empty));
+            if handler.error != "_" {
+                self.restored();
+            } else {
+                self.op(I::I32Const(NIL));
+            }
+            self.ops([I::LocalSet(caught), I::Else]);
+        }
         self.catch();
         self.expr(body, depth);
         self.end_catching();
-        self.ops([I::Br(1), I::End]);
+        // Out of the outer block with the body's value: past the test's `if` as well, where
+        // there is one.
+        let out = if rewinding.is_some() { 2 } else { 1 };
+        self.ops([I::Br(out), I::End]);
         // A failure arrives here. Close the scopes it passed, and take the error; a
         // suspension is not one, and goes on.
         self.op(I::LocalGet(scopes));
@@ -1918,12 +2071,20 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.ops([I::LocalTee(caught), I::I32Eqz, I::If(BlockType::Empty)]);
         self.fail();
         self.op(I::End);
+        if rewinding.is_some() {
+            self.op(I::End);
+        }
+        let lo = self.sites();
         if handler.error != "_" {
             self.bound.push((handler.error.clone(), caught));
             self.live
                 .push((Live::Handler(handler.error.clone()), Held::Local(caught)));
         }
         self.expr(&handler.body, depth);
+        if let Some(at) = rewinding {
+            let hi = self.sites();
+            self.rewinding_range(at, lo, hi);
+        }
         if handler.error != "_" {
             self.bound.pop();
             self.live.pop();
