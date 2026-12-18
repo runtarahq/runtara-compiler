@@ -62,6 +62,15 @@ impl Deferred {
     pub fn was_raised(&self) -> bool {
         self.raised.get()
     }
+
+    /// A future's failure as a snapshot held it: whether an `@` had raised it. Every place
+    /// that held it is to hold this one.
+    pub(crate) fn shared(error: RValue, raised: bool) -> Rc<Self> {
+        Rc::new(Self {
+            error,
+            raised: Cell::new(raised),
+        })
+    }
 }
 
 impl RValue {

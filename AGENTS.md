@@ -12,7 +12,10 @@ update the documentation in the same change.
 - `crates/runtara-lisp-rt` is the runtime: values, one function per
   operator (`ops.rs`), JSON, handle scopes, the hook trait, and the
   functions a wasm runtime module exports (`abi.rs`), the plug slot, the
-  site, group and fail tables, and the required-input check. It reads no
+  site, group and fail tables, the required-input check, and the encoding
+  of the values a snapshot holds (`snapshot.rs`): the exact encoding, with
+  a deferred error carried once and shared where it was held, and NaN and
+  the infinities refused rather than written as `null`. It reads no
   clock, no random source and no environment, and must stay so: the plain
   runtime module has no imports, and a plug's are its own crate's.
 - `crates/runtara-rt-plain` is that runtime as a wasm module with no plug.
