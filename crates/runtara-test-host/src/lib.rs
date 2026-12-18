@@ -80,6 +80,12 @@ pub struct Host {
     /// `rt_snapshot_taken` where the module exports it (a compile that keeps it), and `None`
     /// where it does not or nothing was taken.
     pub snapshot: Option<Value>,
+    /// A host that crashes: when it has answered this many calls with a value or an error,
+    /// the next call traps, as a process that dies in the middle of a run, and nothing the
+    /// call would have done is done. It crashes once; `None` after.
+    pub crash_at: Option<usize>,
+    /// Whether the last run ended in a crash ([`Host::crash_at`]).
+    pub crashed: bool,
 }
 
 impl Host {
@@ -305,13 +311,19 @@ pub fn run(
                               args_len: i32,
                               expiry: i64,
                               out: i32|
-                              -> i32 {
+                              -> wasmtime::Result<i32> {
+                            let host = caller.data_mut();
+                            if host.crash_at == Some(host.calls.len()) {
+                                host.crash_at = None;
+                                host.crashed = true;
+                                return Err(wasmtime::Error::msg("the host crashed"));
+                            }
                             let arguments: Value =
                                 serde_json::from_slice(&read(&mut caller, args, args_len))
                                     .expect("an effect's arguments are JSON");
                             caller.data_mut().events.push(format!("call {effect}"));
                             let answer = caller.data_mut().answer(&effect, &arguments, expiry);
-                            answered(&mut caller, answer, out)
+                            Ok(answered(&mut caller, answer, out))
                         },
                     )
                     .unwrap();
@@ -431,9 +443,15 @@ pub fn run(
     let function = instance
         .get_typed_func::<(i32, i32), i32>(&mut store, "run")
         .unwrap();
-    let record = function
-        .call(&mut store, (at, input.len() as i32))
-        .unwrap_or_else(|e| panic!("`run` trapped: {e}")) as usize;
+    store.data_mut().crashed = false;
+    let record = match function.call(&mut store, (at, input.len() as i32)) {
+        Ok(record) => record as usize,
+        Err(_) if store.data().crashed => {
+            let ended = Ended::Aborted(json!({"code": "HOST_CRASHED"}));
+            return (ended, store.into_data());
+        }
+        Err(e) => panic!("`run` trapped: {e}"),
+    };
     let word = |store: &Store<Host>, at: usize| {
         let mut bytes = [0; 4];
         memory.read(store, at, &mut bytes).unwrap();
