@@ -293,6 +293,10 @@ fn misplaced(key: &[u8]) -> Vec<u8> {
 /// Whether a capture taken at `site` on `path` can be resumed from: no step around the site
 /// has an outcome recorded at the path the capture was taken on. One that has may have had
 /// what was recorded inside it dropped, which a restore would replay.
+///
+/// A capture taken where a parallel form suspended names the form's first site and the
+/// form's path: the steps inside the form, whose paths are longer, are run again from their
+/// records, and one that has ended is not looked at.
 fn running_around<S: Store>(store: &mut S, site: u32, path: &[u32]) -> bool {
     let mut group = tables::site(site).and_then(|site| site.group);
     while let Some(id) = group {
@@ -300,7 +304,8 @@ fn running_around<S: Store>(store: &mut S, site: u32, path: &[u32]) -> bool {
             return false;
         };
         let Some(at) = path.get(..entered.path.len()) else {
-            return false;
+            group = entered.parent;
+            continue;
         };
         let key = tables::with_keys(|t| keys::group_key(id, at, t, None));
         match key {
