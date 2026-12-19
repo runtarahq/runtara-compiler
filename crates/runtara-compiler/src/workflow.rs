@@ -30,8 +30,10 @@
 //! see [`compile_keeping`] and `docs/embedding.md`.
 //!
 //! An instance runs a workflow once. To resume a suspended workflow, run it again in a new
-//! instance over the same store: the plug replays what was recorded.
+//! instance over the same store: the plug restores the capture it kept, and replays what
+//! was recorded after it, or all that was recorded where it has none it can use.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use runtara_lisp::pure_expr::PureExprOp;
@@ -148,6 +150,10 @@ pub struct Description {
     /// program suspends holds it: `None` where not all of it is in bindings and forms' own
     /// state, inside a parallel form or a `:keys` default. Kept off-Wasm.
     pub live: Vec<Option<Vec<Live>>>,
+    /// For each parallel form a capture can be taken at where it suspends, by its first
+    /// site: what is live around the form, in the order the capture holds it. A restore
+    /// goes down to the form and runs it again. Kept off-Wasm.
+    pub forms: BTreeMap<u32, Vec<Live>>,
     /// What a capture taken where the program suspends is good for: the SHA-256 of the code
     /// emitted for the program, with its constants, its tables and its live maps. Unlike
     /// `fingerprint`, it is what the compiler made of the source, not what it was given:
@@ -276,6 +282,7 @@ fn build(
     program: &Program,
     tables: &runtara_lisp_rt::tables::Tables,
     live: &[Option<Vec<Live>>],
+    forms: &BTreeMap<u32, Vec<Live>>,
 ) -> String {
     let mut hash = Sha256::new();
     let mut part = |part: &[u8]| {
@@ -286,6 +293,7 @@ fn build(
     part(&program.defined());
     part(tables.to_json().to_string().as_bytes());
     part(format!("{live:?}").as_bytes());
+    part(format!("{forms:?}").as_bytes());
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -574,13 +582,14 @@ fn compile_prepared(
     };
     let mut live = std::mem::take(&mut module.live);
     live.resize(module.tables.sites.len(), None);
-    let build = build(&program, &module.tables, &live);
+    let forms = std::mem::take(&mut module.forms);
+    let build = build(&program, &module.tables, &live, &forms);
     // Under a plug, the module tells its runtime module what it is: a capture is good for
     // a module of this build alone.
     // And a program with a site a capture is taken at asks for one to resume from.
     let plug = has_plug.then(|| RunPlug {
         build: (program.constant(build.as_bytes()), build.len() as u32),
-        restores: live.iter().any(Option::is_some),
+        restores: live.iter().any(Option::is_some) || !forms.is_empty(),
     });
     emit_run(&mut program, plug, tables, function, (stack, path), record);
     let linked = link(rt, &program, true)?;
@@ -616,6 +625,7 @@ fn compile_prepared(
             carried: module.tables.carried,
             fingerprint: fingerprint(source, effects, rt.bytes, keep, carried),
             live,
+            forms,
             build,
         },
     })

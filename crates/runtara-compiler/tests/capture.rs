@@ -232,7 +232,7 @@ fn a_future_s_failure_is_taken_with_whether_it_was_raised() {
 }
 
 #[test]
-fn a_call_inside_a_parallel_form_has_no_live_map_and_takes_nothing() {
+fn a_call_inside_a_parallel_form_has_no_live_map_and_the_capture_is_around_the_form() {
     let compiled = compile(
         "(defn run [data]
            (let [a (future (store/get-order {:id 1}))
@@ -241,6 +241,16 @@ fn a_call_inside_a_parallel_form_has_no_live_map_and_takes_nothing() {
     );
     assert!(!compiled.description.live.is_empty());
     assert!(compiled.description.live.iter().all(Option::is_none));
+    // The form is the target, at its first site, with nothing live around it.
+    assert_eq!(
+        compiled
+            .description
+            .forms
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [0]
+    );
     let engine = Engine::default();
     let module = Module::new(&engine, &compiled.module).unwrap();
     let mut host = Host::default();
@@ -249,7 +259,10 @@ fn a_call_inside_a_parallel_form_has_no_live_map_and_takes_nothing() {
     let input = json!({"data": {}, "variables": {}, "run": {}});
     let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
     assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
-    assert_eq!(host.snapshot, None);
+    let taken = host.snapshot.expect("a capture around the form");
+    assert_eq!(taken["form"], true, "{taken}");
+    assert_eq!(taken["site"], 0, "{taken}");
+    assert_eq!(taken["path"], json!([]), "{taken}");
 }
 
 #[test]
