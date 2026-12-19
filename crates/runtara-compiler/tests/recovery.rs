@@ -13,14 +13,16 @@
 //!   run after its first call;
 //!
 //! and call the same effects in the same order each way: where it has parallel bodies,
-//! whose calls a crash can reorder, the same calls in any order. Resumed from captures, it reads
+//! whose calls a crash can reorder, the same calls in any order. A workflow with parallel
+//! bodies is run all those ways again with effects that can be started, so that its bodies
+//! run in waves. Resumed from captures, it reads
 //! the store less than resumed from the start, where it suspends often.
 
 mod common;
 
 use std::path::Path;
 
-use common::drive::{Crash, Driven, Keeps, drive, ready};
+use common::drive::{Crash, Driven, Keeps, drive, ready_starting};
 use runtara_test_host::{Answer, Ended};
 use serde_json::{Value, json};
 
@@ -119,9 +121,19 @@ fn every_workflow_recovers_from_every_crash_and_any_capture_kept() {
     assert!(workflows.len() >= 6, "{} workflows", workflows.len());
     let mut failures = Vec::new();
     let mut ways = 0;
-    for workflow in &workflows {
-        let name = &workflow.name;
-        let ready = ready(&workflow.source);
+    let ways_to_run = workflows.iter().flat_map(|workflow| {
+        let parallel = workflow.source.contains("(pmap") || workflow.source.contains("(future");
+        [false, true]
+            .into_iter()
+            .filter(move |waves| !waves || parallel)
+            .map(move |waves| (workflow, waves))
+    });
+    for (workflow, waves) in ways_to_run {
+        let name = &match waves {
+            true => format!("{} in waves", workflow.name),
+            false => workflow.name.clone(),
+        };
+        let ready = ready_starting(&workflow.source, waves);
         let script: Vec<(&str, Answer)> = workflow
             .script
             .iter()
