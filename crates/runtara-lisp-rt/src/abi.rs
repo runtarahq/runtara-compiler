@@ -141,10 +141,43 @@ struct Runtime {
     build: Option<String>,
     /// A capture being restored ([`rt_restore_begin`]), until the program reaches its site.
     restore: Option<Restore>,
-    /// Where each body run ahead of its turn stopped in the last wave, by the body's id and
-    /// the path at its start: what it held there. The next wave goes down to it
-    /// ([`rt_frame_resume`]) and does not run the body again from its start.
-    frames: std::collections::HashMap<(u32, Vec<u32>), Restore>,
+    /// Where each body of a parallel form run ahead of its turn stopped in the last wave, by
+    /// the path where the body begins: what it held there, or that it ended. The next wave
+    /// goes down to it ([`rt_frame_resume`]) and does not run the body again from its start.
+    frames: std::collections::HashMap<Vec<u32>, Frame>,
+    /// The bodies of a parallel form that wait, in its ordered run, by the path where each
+    /// begins: what each held where it suspended, or `None` where it suspended where it
+    /// keeps nothing (inside a parallel form of its own). The form's capture takes them.
+    kept: std::collections::BTreeMap<Vec<u32>, Option<Restore>>,
+    /// The bodies of the parallel form a capture was restored to ([`rt_restore_end`]).
+    resuming: Option<Bodies>,
+}
+
+/// Where a body run ahead stopped.
+enum Frame {
+    /// At a site, with what it held there, as a capture holds it.
+    At(Restore),
+    /// It ended: nothing is left for it to start.
+    Ended,
+}
+
+/// The bodies of a parallel form, as its capture holds them: the form's path, the value
+/// each body that began gave (nil for one that waits), and for each body that waits, by its
+/// entry in the path, what it held where it suspended, or `None` to run it from its start.
+struct Bodies {
+    path: Vec<u32>,
+    values: Vec<RValue>,
+    waiting: std::collections::BTreeMap<u32, Option<Restore>>,
+}
+
+impl Bodies {
+    /// The entry of the body that begins at `path`, where it is one of these bodies.
+    fn entry(&self, path: &[u32]) -> Option<u32> {
+        match path.split_last() {
+            Some((entry, form)) if form == self.path.as_slice() => Some(*entry),
+            _ => None,
+        }
+    }
 }
 
 /// A capture being restored: where it was taken, and what is still to be handed back, in
@@ -154,6 +187,8 @@ struct Restore {
     path: Vec<u32>,
     values: std::collections::VecDeque<RValue>,
     deadlines: Vec<i64>,
+    /// Where the capture was taken around a parallel form: its bodies.
+    bodies: Option<Bodies>,
 }
 
 /// A capture's JSON read back: refused where it is not one this build took, or where its
@@ -210,13 +245,100 @@ fn read_capture(bytes: &[u8], build: Option<&str>) -> Result<Restore, String> {
                 .ok_or("not a capture: a deadline is no whole number")
         })
         .collect::<Result<_, _>>()?;
-    let values =
+    let mut values =
         crate::snapshot::decode(&taken["values"]).map_err(|e| format!("not a capture: {}", e.0))?;
+    let bodies = match (form, taken.get("waiting")) {
+        (true, Some(waiting)) => Some(read_bodies(waiting, &path, &mut values)?),
+        _ => None,
+    };
     Ok(Restore {
         site,
         path,
         values: values.into(),
         deadlines,
+        bodies,
+    })
+}
+
+/// The bodies of a capture taken around a parallel form: `waiting` names the bodies that
+/// wait, each `{"body": entry}` with the site, path and deadlines where it suspended, or
+/// marked `"again"`; the last of `values` are what each held there, one vector each, in
+/// that order, and the one before them the values the bodies gave. Both are taken off.
+fn read_bodies(
+    waiting: &serde_json::Value,
+    form: &[u32],
+    values: &mut Vec<RValue>,
+) -> Result<Bodies, String> {
+    let waiting = waiting.as_array().ok_or("not a capture: no bodies")?;
+    if values.len() < waiting.len() + 1 {
+        return Err("not a capture: fewer values than its bodies hold".to_string());
+    }
+    let held = values.split_off(values.len() - waiting.len());
+    let Some(RValue::Vector(given)) = values.pop() else {
+        return Err("not a capture: no values its bodies gave".to_string());
+    };
+    let number = |value: &serde_json::Value| {
+        value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| format!("not a capture: `{value}` is no 32-bit number"))
+    };
+    let mut bodies = std::collections::BTreeMap::new();
+    for (body, held) in waiting.iter().zip(held) {
+        let entry = number(&body["body"])?;
+        let frame = match (body.get("site"), body["again"].as_bool()) {
+            (Some(site), None | Some(false)) => {
+                let site = number(site)?;
+                let path = body["path"]
+                    .as_array()
+                    .ok_or("not a capture: a body has no path")?
+                    .iter()
+                    .map(number)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let Some(entries) = crate::tables::site(site).map(|site| site.path) else {
+                    return Err(format!(
+                        "the capture names site {site}, which the program has not"
+                    ));
+                };
+                // Down from the form, through its body's entry, and no parallel form after.
+                let inside = path.len() == entries.len()
+                    && path.len() > form.len()
+                    && path[..form.len()] == *form
+                    && path[form.len()] == entry
+                    && entries[form.len() + 1..]
+                        .iter()
+                        .all(|e| matches!(e, crate::tables::Entry::Pass(_)));
+                if !inside {
+                    return Err("a body's path is not its site's".to_string());
+                }
+                let deadlines = body["deadlines"]
+                    .as_array()
+                    .ok_or("not a capture: a body has no deadlines")?
+                    .iter()
+                    .map(|d| {
+                        d.as_i64()
+                            .ok_or("not a capture: a deadline is no whole number")
+                    })
+                    .collect::<Result<_, _>>()?;
+                let RValue::Vector(held) = held else {
+                    return Err("not a capture: what a body held is no vector".to_string());
+                };
+                Some(Restore {
+                    site,
+                    path,
+                    values: held.iter().cloned().collect(),
+                    deadlines,
+                    bodies: None,
+                })
+            }
+            _ => None,
+        };
+        bodies.insert(entry, frame);
+    }
+    Ok(Bodies {
+        path: form.to_vec(),
+        values: given.iter().cloned().collect(),
+        waiting: bodies,
     })
 }
 
@@ -1687,6 +1809,18 @@ export! {
 }
 
 export! {
+    /// The last `count` values held for a capture, as one vector in their place: the values
+    /// the bodies of a parallel form gave.
+    fn rt_capture_vector(count: u32) {
+        with(|runtime| {
+            let at = runtime.capture.len().saturating_sub(count as usize);
+            let items: Vec<RValue> = runtime.capture.split_off(at);
+            runtime.capture.push(RValue::Vector(items.into()));
+        });
+    }
+}
+
+export! {
     /// The values live where the program is suspending are gathered: take them, with the
     /// site and the path where it suspends and the deadlines around it.
     ///
@@ -1708,9 +1842,13 @@ export! {
 
 export! {
     /// [`rt_capture_end`] where a parallel form that no other is around suspends: `site` is
-    /// the form's first and `path` the form's own. What the runtime holds of the form
-    /// (tickets, bodies run ahead, groups entered ahead, wakes) is not taken: a restore runs
-    /// the form again, which rebuilds it. The capture is marked `"form": true`.
+    /// the form's first and `path` the form's own. The last value gathered is the values its
+    /// bodies gave, as a vector. The bodies that wait are taken from where they suspended
+    /// ([`rt_frame_keep`]): under `"waiting"`, each with its entry in the path and the site,
+    /// path and deadlines it kept, or marked `"again"` where it kept none; what each held is
+    /// one more vector after the others. What else the runtime holds of the form (tickets,
+    /// bodies run ahead, groups entered ahead, wakes) is not taken: a restore rebuilds it.
+    /// The capture is marked `"form": true`.
     fn rt_capture_form_end(site: u32, path: *const u32, path_len: u32, deadlines: u32) {
         // SAFETY: the caller's promise.
         let path = unsafe { slice(path, path_len) }.to_vec();
@@ -1722,7 +1860,31 @@ export! {
 /// where it was not refused.
 fn capture_end(site: u32, path: Vec<u32>, deadlines: u32, form: bool) {
     let offered = with(|runtime| {
-        let values = std::mem::take(&mut runtime.capture);
+        let mut values = std::mem::take(&mut runtime.capture);
+        let mut waiting = Vec::new();
+        if form {
+            for (at, kept) in std::mem::take(&mut runtime.kept) {
+                let entry = match at.split_last() {
+                    Some((entry, around)) if *around == path[..] => *entry,
+                    _ => continue,
+                };
+                waiting.push(match kept {
+                    Some(frame) => {
+                        values.push(RValue::Vector(frame.values.into_iter().collect()));
+                        serde_json::json!({
+                            "body": entry,
+                            "site": frame.site,
+                            "path": frame.path,
+                            "deadlines": frame.deadlines,
+                        })
+                    }
+                    None => {
+                        values.push(RValue::Vector(Vec::new().into()));
+                        serde_json::json!({"body": entry, "again": true})
+                    }
+                });
+            }
+        }
         let refused = runtime.capture_refused.take().or_else(|| match form {
             true => (runtime.deadlines.len() != deadlines as usize).then(|| {
                 format!(
@@ -1735,6 +1897,7 @@ fn capture_end(site: u32, path: Vec<u32>, deadlines: u32, form: bool) {
         let mut taken = serde_json::json!({"site": site, "path": path, "build": runtime.build});
         if form {
             taken["form"] = serde_json::Value::Bool(true);
+            taken["waiting"] = serde_json::Value::Array(waiting);
         }
         match refused.map_or_else(
             || crate::snapshot::encode(&values).map_err(|e| e.to_string()),
@@ -1888,6 +2051,10 @@ export! {
             Some(r)
                 if r.site == site && r.values.is_empty() && r.deadlines == runtime.deadlines =>
             {
+                // Around a parallel form: its bodies are restored as each begins.
+                if let Some(bodies) = r.bodies {
+                    runtime.resuming = Some(bodies);
+                }
                 1
             }
             _ => {
@@ -1899,82 +2066,184 @@ export! {
 }
 
 export! {
-    /// Whether what unwinds is a body run ahead stopping where no answer is known yet: 1
-    /// where it is, and the body can keep where it stopped ([`rt_frame_keep`]).
-    fn rt_ahead_stopping() -> i32 {
-        with(|runtime| i32::from(matches!(runtime.raised, Some(Raised::Ahead))))
-    }
-}
-
-export! {
-    /// A body run ahead stopped at `site`, on `path`: keep what [`rt_capture`] and
-    /// [`rt_capture_items`] gathered as the body's frame, by its id `body` and the first
-    /// `depth` entries of the path, where the body began. A value that cannot be taken
-    /// leaves no frame: the next wave runs the body from its start.
-    fn rt_frame_keep(body: u32, site: u32, path: *const u32, path_len: u32, depth: u32) {
-        // SAFETY: the caller's promise.
-        let path = unsafe { slice(path, path_len) }.to_vec();
+    /// Whether what unwinds is a body of a parallel form stopping where it can keep what it
+    /// holds ([`rt_frame_keep`]): run ahead, where no answer is known yet, or in its turn,
+    /// where it suspends. 1 where it is.
+    fn rt_frame_stopping() -> i32 {
         with(|runtime| {
-            let values = std::mem::take(&mut runtime.capture);
-            if runtime.capture_refused.take().is_some() {
-                return;
-            }
-            let at = path[..(depth as usize).min(path.len())].to_vec();
-            let frame = Restore {
-                site,
-                path,
-                values: values.into(),
-                deadlines: runtime.deadlines.clone(),
-            };
-            runtime.frames.insert((body, at), frame);
-        });
-    }
-}
-
-export! {
-    /// A body run ahead begins, with its id `body` and the path where it begins: where the
-    /// last wave kept a frame for it, the frame is restored as a capture is, and its site
-    /// given, for the body to go down to; else -1.
-    fn rt_frame_resume(body: u32, path: *const u32, path_len: u32) -> i32 {
-        // SAFETY: the caller's promise.
-        let path = unsafe { slice(path, path_len) }.to_vec();
-        with(|runtime| match runtime.frames.remove(&(body, path.clone())) {
-            Some(frame) if frame.site == u32::MAX => {
-                runtime.frames.insert((body, path), frame);
-                -2
-            }
-            Some(frame) => {
-                let site = frame.site as i32;
-                runtime.restore = Some(frame);
-                site
-            }
-            None => -1,
+            i32::from(matches!(
+                runtime.raised,
+                Some(Raised::Ahead | Raised::Suspended(_))
+            ))
         })
     }
 }
 
 export! {
-    /// A body run ahead ended, with its id `body` and the path where it began: later waves
-    /// pass it over ([`rt_frame_resume`] gives -2), as nothing it computed ahead is kept.
-    fn rt_frame_done(body: u32, path: *const u32, path_len: u32) {
+    /// A body of a parallel form stopped at `site`, on `path`: keep what [`rt_capture`] and
+    /// [`rt_capture_items`] gathered, as a capture holds it, by the first `depth` entries of
+    /// the path, where the body began. Run ahead, the next wave goes down to it; in its turn,
+    /// where it suspends, the form's capture takes it. A value that cannot be taken leaves
+    /// nothing kept, and the body is run from its start.
+    fn rt_frame_keep(site: u32, path: *const u32, path_len: u32, depth: u32) {
         // SAFETY: the caller's promise.
         let path = unsafe { slice(path, path_len) }.to_vec();
         with(|runtime| {
-            let done = Restore {
-                site: u32::MAX,
-                path: Vec::new(),
-                values: Default::default(),
-                deadlines: Vec::new(),
-            };
-            runtime.frames.insert((body, path), done);
+            let values = std::mem::take(&mut runtime.capture);
+            let refused = runtime.capture_refused.take().is_some();
+            let at = path[..(depth as usize).min(path.len())].to_vec();
+            let frame = (!refused).then(|| Restore {
+                site,
+                path,
+                values: values.into(),
+                deadlines: runtime.deadlines.clone(),
+                bodies: None,
+            });
+            match (&runtime.raised, frame) {
+                (Some(Raised::Ahead), Some(frame)) => {
+                    runtime.frames.insert(at, Frame::At(frame));
+                }
+                (Some(Raised::Suspended(_)), frame) => {
+                    runtime.kept.insert(at, frame);
+                }
+                _ => {}
+            }
         });
     }
 }
 
 export! {
-    /// The waves of a parallel form are over: the frames its bodies kept are dropped.
+    /// A body of a parallel form run ahead begins, at `path`: where the wave before kept a
+    /// frame for it, or a capture restored holds one, it is restored as a capture is, and its
+    /// site given, for the body to go down to; -2 where the body ended, and is passed over;
+    /// else -1, and it runs from its start.
+    fn rt_frame_resume(path: *const u32, path_len: u32) -> i32 {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) };
+        with(|runtime| {
+            if let Some(frame) = runtime.frames.remove(path) {
+                return match frame {
+                    Frame::At(frame) => {
+                        let site = frame.site as i32;
+                        runtime.restore = Some(frame);
+                        site
+                    }
+                    Frame::Ended => {
+                        runtime.frames.insert(path.to_vec(), Frame::Ended);
+                        -2
+                    }
+                };
+            }
+            let Some(bodies) = &runtime.resuming else {
+                return -1;
+            };
+            let Some(entry) = bodies.entry(path) else {
+                return -1;
+            };
+            match bodies.waiting.get(&entry) {
+                Some(Some(frame)) => {
+                    let frame = Restore {
+                        site: frame.site,
+                        path: frame.path.clone(),
+                        values: frame.values.clone(),
+                        deadlines: frame.deadlines.clone(),
+                        bodies: None,
+                    };
+                    let site = frame.site as i32;
+                    runtime.restore = Some(frame);
+                    site
+                }
+                Some(None) => -1,
+                None if (entry as usize) < bodies.values.len() => -2,
+                None => -1,
+            }
+        })
+    }
+}
+
+export! {
+    /// A body of a parallel form run ahead ended, at `path`: later waves pass it over
+    /// ([`rt_frame_resume`] gives -2), as nothing it computed ahead is kept.
+    fn rt_frame_done(path: *const u32, path_len: u32) {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) }.to_vec();
+        with(|runtime| {
+            runtime.frames.insert(path, Frame::Ended);
+        });
+    }
+}
+
+export! {
+    /// A parallel form that no other is around begins: what bodies kept before it is dropped.
     fn rt_frames_clear() {
-        with(|runtime| runtime.frames.clear());
+        with(|runtime| {
+            runtime.frames.clear();
+            runtime.kept.clear();
+            runtime.resuming = None;
+        });
+    }
+}
+
+export! {
+    /// A body of a parallel form begins its turn, at `path`. Where a capture restored to the
+    /// form holds it: its site, restored as a capture is, for the body to go down to, where
+    /// it was waiting and kept where; -3 where it ended, and its value is
+    /// [`rt_body_value`]'s. Else -1, and the body runs from its start.
+    fn rt_body_resume(path: *const u32, path_len: u32) -> i32 {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) };
+        with(|runtime| {
+            let Some(bodies) = runtime.resuming.as_mut() else {
+                return -1;
+            };
+            let Some(entry) = bodies.entry(path) else {
+                return -1;
+            };
+            match bodies.waiting.remove(&entry) {
+                Some(Some(frame)) => {
+                    let site = frame.site as i32;
+                    runtime.restore = Some(frame);
+                    site
+                }
+                Some(None) => -1,
+                None if (entry as usize) < bodies.values.len() => -3,
+                None => -1,
+            }
+        })
+    }
+}
+
+export! {
+    /// The value the body at `path` gave, as the capture restored holds it ([`rt_body_resume`]
+    /// gave -3). 0, and the run aborts, where it holds none.
+    fn rt_body_value(path: *const u32, path_len: u32) -> Handle {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) };
+        with(|runtime| {
+            let value = runtime.resuming.as_ref().and_then(|bodies| {
+                let entry = bodies.entry(path)?;
+                bodies.values.get(entry as usize).cloned()
+            });
+            match value {
+                Some(value) => runtime.handles.put(value),
+                None => {
+                    restore_mismatch(runtime);
+                    NO_HANDLE
+                }
+            }
+        })
+    }
+}
+
+export! {
+    /// The body of a parallel form at `path` waits, in its turn: where it kept nothing where
+    /// it suspended, the form's capture runs it from its start.
+    fn rt_body_waits(path: *const u32, path_len: u32) {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) }.to_vec();
+        with(|runtime| {
+            runtime.kept.entry(path).or_insert(None);
+        });
     }
 }
 
@@ -2894,11 +3163,15 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_capture_items",
     "rt_capture_end",
     "rt_capture_form_end",
-    "rt_ahead_stopping",
+    "rt_capture_vector",
+    "rt_frame_stopping",
     "rt_frame_keep",
     "rt_frame_resume",
     "rt_frame_done",
     "rt_frames_clear",
+    "rt_body_resume",
+    "rt_body_value",
+    "rt_body_waits",
     "rt_build",
     "rt_snapshot_taken",
     "rt_restore_begin",
@@ -3878,8 +4151,28 @@ mod tests {
         unsafe { rt_build(build.as_ptr(), build.len() as u32) };
         // What the form holds while it runs is not taken.
         with(|runtime| runtime.held.push((0, b"\"later\"".to_vec())));
-        // SAFETY: a live handle.
-        unsafe { rt_capture(str_handle("around")) };
+        // Of three bodies, the first ended; the second waits where it kept what it held, and
+        // the third where it kept nothing.
+        let waits = |entry: u32, held: Option<&str>| {
+            let frame = held.map(|held| Restore {
+                site: 0,
+                path: vec![3, entry],
+                values: [RValue::Str(held.into())].into(),
+                deadlines: Vec::new(),
+                bodies: None,
+            });
+            with(|runtime| runtime.kept.insert(vec![3, entry], frame));
+        };
+        waits(1, Some("inside"));
+        waits(2, None);
+        // SAFETY: live handles.
+        unsafe {
+            rt_capture(str_handle("around"));
+            rt_capture(str_handle("first"));
+            rt_capture(NIL);
+            rt_capture(NIL);
+            rt_capture_vector(3);
+        }
         let path = [3u32];
         // SAFETY: a live array.
         unsafe { rt_capture_form_end(0, path.as_ptr(), 1, 0) };
@@ -3887,11 +4180,61 @@ mod tests {
         let taken: serde_json::Value =
             serde_json::from_slice(kept.borrow().as_deref().expect("offered")).unwrap();
         assert_eq!(taken["form"], true, "{taken}");
+        assert_eq!(
+            taken["waiting"],
+            serde_json::json!([
+                {"body": 1, "site": 0, "path": [3, 1], "deadlines": []},
+                {"body": 2, "again": true},
+            ]),
+        );
         assert_eq!(unsafe { rt_restore_begin() }, 1);
         assert_eq!(unsafe { rt_restore_target() }, 0);
         assert_eq!(unsafe { rt_restore_pass(0) }, 3);
         assert_eq!(read(unsafe { rt_restore_next() }), "around");
         assert_eq!(unsafe { rt_restore_end(0) }, 1);
+        let body = |entry: u32| [3u32, entry];
+        // Run ahead: the first is passed over, the second goes down to where it waits, and
+        // the third runs from its start.
+        // SAFETY: live arrays, here and below.
+        assert_eq!(unsafe { rt_frame_resume(body(0).as_ptr(), 2) }, -2);
+        assert_eq!(unsafe { rt_frame_resume(body(1).as_ptr(), 2) }, 0);
+        assert_eq!(read(unsafe { rt_restore_next() }), "inside");
+        assert_eq!(unsafe { rt_restore_end(0) }, 1);
+        assert_eq!(unsafe { rt_frame_resume(body(2).as_ptr(), 2) }, -1);
+        // In their turn, the same: the first gives its value.
+        assert_eq!(unsafe { rt_body_resume(body(0).as_ptr(), 2) }, -3);
+        assert_eq!(read(unsafe { rt_body_value(body(0).as_ptr(), 2) }), "first");
+        assert_eq!(unsafe { rt_body_resume(body(1).as_ptr(), 2) }, 0);
+        assert_eq!(read(unsafe { rt_restore_next() }), "inside");
+        assert_eq!(unsafe { rt_restore_end(0) }, 1);
+        assert_eq!(unsafe { rt_body_resume(body(2).as_ptr(), 2) }, -1);
+        unsafe { rt_frames_clear() };
+    }
+
+    #[test]
+    fn a_body_that_waits_outside_the_form_is_not_restored() {
+        let kept = one_site(crate::tables::Entry::Branch);
+        let path: [u32; 0] = [];
+        // The body's path does not run through its entry.
+        with(|runtime| {
+            let frame = Restore {
+                site: 0,
+                path: vec![5],
+                values: Default::default(),
+                deadlines: Vec::new(),
+                bodies: None,
+            };
+            runtime.kept.insert(vec![1], Some(frame))
+        });
+        // SAFETY: live handles and array.
+        unsafe {
+            rt_capture(NIL);
+            rt_capture(NIL);
+            rt_capture_vector(2);
+            rt_capture_form_end(0, path.as_ptr(), 0, 0);
+        }
+        assert!(kept.borrow().is_some());
+        assert_eq!(unsafe { rt_restore_begin() }, 0);
     }
 
     #[test]

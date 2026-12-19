@@ -178,19 +178,15 @@ pub(crate) struct Module<'d> {
     /// For each parallel form a capture can be taken at, by its first site's id: what is
     /// live around it, in the order the capture holds it. The sites inside keep no live map.
     pub(crate) forms: BTreeMap<u32, Vec<Live>>,
-    /// Whether bodies run ahead keep where they stop (`resumable-branches`).
-    resumable: bool,
-    /// The sites a body run ahead can stop at and keep what it holds.
-    frame_sites: std::collections::BTreeSet<u32>,
-    /// The next id for a body that keeps frames.
-    next_body: u32,
+    /// What a body of a parallel form that no other is around holds at each site where it
+    /// can stop and keep it: from the body's start, what is live there.
+    pub(crate) frames: BTreeMap<u32, Vec<Live>>,
 }
 
-/// A body of a parallel form being emitted to run ahead and keep where it stops: its id,
-/// and how deep the forms, what is live and the path were where it begins.
+/// A body of a parallel form that no other is around, being emitted: how deep the forms,
+/// what is live and the path were where it begins. It keeps where it stops.
 #[derive(Clone, Copy)]
 struct FrameBase {
-    body: u32,
     uncapturable: u32,
     in_ahead_depth: u32,
     live: usize,
@@ -204,6 +200,14 @@ struct FormTarget {
     live: Vec<(Live, Held)>,
     path_depth: u32,
     deadlines: u32,
+}
+
+/// Where the values the bodies of a parallel form gave are: one local for each body, or a
+/// mapping form's results so far.
+#[derive(Clone, Copy)]
+enum Results<'r> {
+    Locals(&'r [u32]),
+    Buffer { buffer: u32, at: u32 },
 }
 
 impl<'d> Module<'d> {
@@ -233,9 +237,7 @@ impl<'d> Module<'d> {
             held_at_suspension: 0,
             live: Vec::new(),
             forms: BTreeMap::new(),
-            resumable: cfg!(feature = "resumable-branches"),
-            frame_sites: std::collections::BTreeSet::new(),
-            next_body: 0,
+            frames: BTreeMap::new(),
         }
     }
 
@@ -495,8 +497,9 @@ enum Given {
 enum Ids {
     /// The ids being given are noted, for a second emission.
     Noting(Vec<Given>),
-    /// The ids of a first emission are given again, in order.
-    Again(std::collections::VecDeque<Given>),
+    /// The ids of a first emission are given again, in order; then the id the first
+    /// emission's next site had.
+    Again(std::collections::VecDeque<Given>, u32),
 }
 
 /// The emission of one expression's function.
@@ -656,7 +659,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         if level == 0 {
             return new(self);
         }
-        if let Ids::Again(first) = &mut self.ids[level - 1] {
+        if let Ids::Again(first, _) = &mut self.ids[level - 1] {
             return first
                 .pop_front()
                 .expect("a body is emitted the same way twice");
@@ -912,9 +915,9 @@ impl<'a, 'd> Emit<'a, 'd> {
             return None;
         }
         let site = self.sites();
-        self.module
-            .forms
-            .insert(site, self.live.iter().map(|(l, _)| l.clone()).collect());
+        let live = self.live.iter().map(|(l, _)| l.clone());
+        let live = live.chain([Live::Bodies]).collect();
+        self.module.forms.insert(site, live);
         self.arrive(site);
         Some(FormTarget {
             site,
@@ -924,8 +927,9 @@ impl<'a, 'd> Emit<'a, 'd> {
         })
     }
 
-    /// Where a parallel form suspends: take what is live around it.
-    fn capture_form(&mut self, form: &FormTarget) {
+    /// Where a parallel form suspends: take what is live around it, then the values its
+    /// bodies gave, as one vector. The runtime adds what each body that waits kept.
+    fn capture_form(&mut self, form: &FormTarget, results: Results) {
         for (_, held) in &form.live {
             match *held {
                 Held::Local(local) => {
@@ -936,6 +940,20 @@ impl<'a, 'd> Emit<'a, 'd> {
                     self.ops([I::LocalGet(buffer), I::LocalGet(at)]);
                     self.rt("rt_capture_items");
                 }
+            }
+        }
+        match results {
+            Results::Locals(values) => {
+                for value in values {
+                    self.op(I::LocalGet(*value));
+                    self.rt("rt_capture");
+                }
+                self.op(I::I32Const(values.len() as i32));
+                self.rt("rt_capture_vector");
+            }
+            Results::Buffer { buffer, at } => {
+                self.ops([I::LocalGet(buffer), I::LocalGet(at)]);
+                self.rt("rt_capture_items");
             }
         }
         self.ops([
@@ -964,15 +982,17 @@ impl<'a, 'd> Emit<'a, 'd> {
         if !self.rewindable() {
             return None;
         }
-        self.module.frame_sites.insert(site);
+        let live = self.live[base.live..].iter().map(|(l, _)| l.clone());
+        self.module.frames.insert(site, live.collect());
         Some(base)
     }
 
-    /// On the handle on the wasm stack: where it is 0 because the body run ahead stopped
-    /// here, where no answer is known yet, keep what the body holds. The handle is left.
+    /// On the handle on the wasm stack: where it is 0 because the body stopped here, run
+    /// ahead where no answer is known yet or in its turn where it suspends, keep what the
+    /// body holds. The handle is left.
     fn keep_frame(&mut self, site: u32, base: FrameBase) {
         self.ops([I::LocalTee(TESTED), I::I32Eqz, I::If(BlockType::Empty)]);
-        self.rt("rt_ahead_stopping");
+        self.rt("rt_frame_stopping");
         self.op(I::If(BlockType::Empty));
         let held: Vec<Held> = self.live[base.live..].iter().map(|(_, h)| *h).collect();
         for held in held {
@@ -987,15 +1007,28 @@ impl<'a, 'd> Emit<'a, 'd> {
                 }
             }
         }
-        self.ops([I::I32Const(base.body as i32), I::I32Const(site as i32)]);
+        self.op(I::I32Const(site as i32));
         self.path();
         self.op(I::I32Const(base.path_depth as i32));
         self.rt("rt_frame_keep");
         self.ops([I::End, I::End, I::LocalGet(TESTED)]);
     }
 
-    /// How many sites have ids so far: the next site's id.
+    /// The next site's id: how many sites have ids so far, or, in a second emission of a
+    /// body, the id its first emission gave the site there.
     fn sites(&self) -> u32 {
+        // The ids are given by the innermost second emission, as [`Emit::given`] finds it.
+        for ids in self.ids.iter().rev() {
+            if let Ids::Again(first, end) = ids {
+                return first
+                    .iter()
+                    .find_map(|given| match given {
+                        Given::Site(Some((_, _, site, _))) => Some(*site),
+                        _ => None,
+                    })
+                    .unwrap_or(*end);
+            }
+        }
         self.module.tables.sites.len() as u32
     }
 
@@ -1022,7 +1055,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         let capturable = (lo..hi).any(|site| {
             matches!(self.module.live.get(site as usize), Some(Some(_)))
                 || self.module.forms.contains_key(&site)
-                || self.module.frame_sites.contains(&site)
+                || self.module.frames.contains_key(&site)
         });
         let len = if capturable { hi - lo } else { 0 };
         self.code[at] = I::I32Const(lo as i32);
@@ -1719,6 +1752,11 @@ impl<'a, 'd> Emit<'a, 'd> {
     /// branch), a catchable failure is captured as an `RValue::DeferredError` in `value`
     /// instead of failing the form immediately; suspensions and aborts still propagate.
     /// `scopes` holds how many handle scopes were open when the form began.
+    ///
+    /// With `resume`, the body keeps where it suspends, for the form's capture, and a capture
+    /// restored to the form gives the value of a body that ended, or where one waits to go
+    /// down to.
+    #[allow(clippy::too_many_arguments)]
     fn overlapping(
         &mut self,
         body: &GExpr,
@@ -1726,8 +1764,27 @@ impl<'a, 'd> Emit<'a, 'd> {
         waiting: u32,
         scopes: u32,
         defer_error: bool,
+        resume: bool,
         depth: u32,
     ) {
+        let outer = (self.target, self.frame);
+        let target = resume.then(|| self.local());
+        if let Some(target) = target {
+            self.path();
+            self.rt("rt_body_resume");
+            self.ops([
+                I::LocalTee(target),
+                I::I32Const(-3),
+                I::I32Eq,
+                I::If(BlockType::Empty),
+            ]);
+            self.path();
+            self.rt("rt_body_value");
+            self.test();
+            self.ops([I::LocalSet(value), I::Else]);
+            self.target = Some(target);
+            self.frame = Some(self.frame_base());
+        }
         self.op(I::Block(BlockType::Empty));
         self.catch();
         self.expr(body, depth);
@@ -1747,6 +1804,10 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.fail();
             self.op(I::End);
         }
+        if resume {
+            self.path();
+            self.rt("rt_body_waits");
+        }
         self.ops([
             I::I32Const(1),
             I::LocalSet(waiting),
@@ -1754,6 +1815,11 @@ impl<'a, 'd> Emit<'a, 'd> {
             I::LocalSet(value),
             I::End,
         ]);
+        if let Some(target) = target {
+            self.op(I::End);
+            (self.target, self.frame) = outer;
+            self.free(&[target]);
+        }
     }
 
     /// A body run ahead of its turn, in a wave: as far as the first effect whose outcome is
@@ -1771,19 +1837,22 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.op(I::End);
     }
 
-    /// [`Emit::ahead_body`], for a body that keeps where it stops: it goes down to where it
-    /// stopped in the wave before, if it did, and is passed over where it ended.
-    fn resumable_ahead_body(&mut self, body: &GExpr, scopes: u32, depth: u32) {
-        let base = FrameBase {
-            body: self.module.next_body,
+    /// A body of a parallel form that no other is around, beginning here.
+    fn frame_base(&self) -> FrameBase {
+        FrameBase {
             uncapturable: self.uncapturable,
             in_ahead_depth: self.in_ahead_depth,
             live: self.live.len(),
             path_depth: self.path_depth,
-        };
-        self.module.next_body += 1;
+        }
+    }
+
+    /// [`Emit::ahead_body`], for a body that keeps where it stops: it goes down to where it
+    /// stopped in the wave before, or where a capture restored holds it waiting, and is
+    /// passed over where it ended.
+    fn resumable_ahead_body(&mut self, body: &GExpr, scopes: u32, depth: u32) {
+        let base = self.frame_base();
         let target = self.local();
-        self.op(I::I32Const(base.body as i32));
         self.path();
         self.rt("rt_frame_resume");
         self.ops([
@@ -1800,7 +1869,6 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.expr(body, depth);
         self.end_catching();
         self.op(I::Drop);
-        self.op(I::I32Const(base.body as i32));
         self.path();
         self.rt("rt_frame_done");
         self.ops([I::Br(1), I::End]);
@@ -1838,7 +1906,8 @@ impl<'a, 'd> Emit<'a, 'd> {
         let Some(Ids::Noting(noted)) = self.ids.pop() else {
             unreachable!("the ids noted are the last pushed");
         };
-        self.ids.push(Ids::Again(noted.into()));
+        let end = self.sites();
+        self.ids.push(Ids::Again(noted.into(), end));
         ordered(self);
         self.ids.pop();
     }
@@ -1908,12 +1977,12 @@ impl<'a, 'd> Emit<'a, 'd> {
     }
 
     /// After the bodies of a parallel form: when any is waiting, the program suspends, and
-    /// where the form is a target, what is live around it is taken.
-    fn suspend_if(&mut self, waiting: u32, form: Option<&FormTarget>) {
+    /// where the form is a target, what is live around it and its bodies are taken.
+    fn suspend_if(&mut self, waiting: u32, form: Option<&FormTarget>, results: Results) {
         self.ops([I::LocalGet(waiting), I::If(BlockType::Empty)]);
         self.rt("rt_suspension_release");
         if let Some(form) = form {
-            self.capture_form(form);
+            self.capture_form(form, results);
         }
         self.fail();
         self.op(I::End);
@@ -1924,9 +1993,14 @@ impl<'a, 'd> Emit<'a, 'd> {
         if depth != 0 {
             self.module.held_at_suspension += 1;
         }
+        // A parallel form that no other is around: its bodies keep where they stop.
+        let resumable = self.uncapturable == 0 && self.in_ahead_depth == 0;
+        if resumable {
+            self.rt("rt_frames_clear");
+        }
         let form = self.form_target(bodies.iter().any(|b| b.body.has_effect()));
         self.uncapturable += 1;
-        self.parallel_bodies(bodies, depth, form.as_ref());
+        self.parallel_bodies(bodies, depth, form.as_ref(), resumable);
         self.uncapturable -= 1;
     }
 
@@ -1935,6 +2009,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         bodies: &[runtara_lisp_forms::ParallelBody],
         depth: u32,
         form: Option<&FormTarget>,
+        resumable: bool,
     ) {
         let [waiting, scopes, entry, result] = std::array::from_fn(|_| self.local());
         let values: Vec<u32> = bodies.iter().map(|_| self.local()).collect();
@@ -1947,8 +2022,6 @@ impl<'a, 'd> Emit<'a, 'd> {
             && bodies
                 .iter()
                 .any(|b| self.module.has_startable_effect(&b.body));
-        // A parallel form that no other is around: its bodies keep where they stop.
-        let resumable = self.module.resumable && self.uncapturable == 1 && self.in_ahead_depth == 0;
         self.waves(
             needs_waves,
             |emit, wave| {
@@ -1965,15 +2038,13 @@ impl<'a, 'd> Emit<'a, 'd> {
                 for (k, b) in bodies.iter().enumerate() {
                     emit.ops([I::I32Const(k as i32), I::LocalSet(entry)]);
                     emit.set_path(entry);
-                    emit.overlapping(&b.body, values[k], waiting, scopes, b.defer_error, depth);
+                    let defer = b.defer_error;
+                    emit.overlapping(&b.body, values[k], waiting, scopes, defer, resumable, depth);
                 }
             },
         );
-        if resumable && needs_waves {
-            self.rt("rt_frames_clear");
-        }
         self.leave_path();
-        self.suspend_if(waiting, form);
+        self.suspend_if(waiting, form, Results::Locals(&values));
         // The map of each body's value under its name.
         for (k, b) in bodies.iter().enumerate() {
             let at = depth + 2 * k as u32;
@@ -2049,6 +2120,11 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.op(I::LocalSet(items));
         // Bodies that overlap are a parallel form: after its collection, which runs again on
         // the way down.
+        // Bodies that overlap where no parallel form is around: they keep where they stop.
+        let resumable = overlap && self.uncapturable == 0 && self.in_ahead_depth == 0;
+        if resumable {
+            self.rt("rt_frames_clear");
+        }
         let form = if overlap {
             self.form_target(body.has_effect())
         } else {
@@ -2125,7 +2201,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             emit.op(I::LocalSet(scopes));
             bind(emit, at);
             if overlap {
-                emit.overlapping(body, value, waiting, scopes, false, depth);
+                emit.overlapping(body, value, waiting, scopes, false, resumable, depth);
             } else {
                 emit.expr(body, depth);
                 emit.op(I::LocalSet(value));
@@ -2195,7 +2271,10 @@ impl<'a, 'd> Emit<'a, 'd> {
                     ]);
                     emit.set_path(ahead_at);
                     bind(emit, ahead_at);
-                    emit.ahead_body(body, wave, depth);
+                    match resumable {
+                        true => emit.resumable_ahead_body(body, wave, depth),
+                        false => emit.ahead_body(body, wave, depth),
+                    }
                     emit.ops([
                         I::LocalGet(ahead_at),
                         I::I32Const(1),
@@ -2212,7 +2291,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             // overlap, the items after this chunk are not begun until none of
             // the chunk's bodies is waiting.
             if limit.is_some() {
-                self.suspend_if(waiting, form.as_ref());
+                self.suspend_if(waiting, form.as_ref(), Results::Buffer { buffer, at });
             }
             self.ops([I::Br(0), I::End, I::End]);
         } else {
@@ -2230,7 +2309,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         }
         self.leave_path();
         if overlap {
-            self.suspend_if(waiting, form.as_ref());
+            self.suspend_if(waiting, form.as_ref(), Results::Buffer { buffer, at });
         }
         self.ops([I::LocalGet(buffer), I::LocalGet(count)]);
         self.rt("rt_vector");

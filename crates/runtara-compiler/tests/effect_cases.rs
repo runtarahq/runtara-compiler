@@ -276,7 +276,30 @@ fn check_capture(
             "took {taken} at site {site}, which has no live map"
         ));
     };
-    let values = runtara_lisp_rt::snapshot::decode(&taken["values"]).map_err(|e| e.0)?;
+    let mut values = runtara_lisp_rt::snapshot::decode(&taken["values"]).map_err(|e| e.0)?;
+    // Around a form, a vector after the others for each body that waits: what it held where
+    // it suspended, as that site's frame says, or nothing where it runs again.
+    let waiting = taken["waiting"].as_array().cloned().unwrap_or_default();
+    if values.len() < waiting.len() {
+        return Err(format!(
+            "took {} values for {} bodies",
+            values.len(),
+            waiting.len()
+        ));
+    }
+    let held = values.split_off(values.len() - waiting.len());
+    for (body, held) in waiting.iter().zip(held) {
+        let runtara_lisp_rt::value::RValue::Vector(held) = held else {
+            return Err(format!("{body} held no vector"));
+        };
+        let frame = match body["site"].as_u64() {
+            Some(site) => description.frames.get(&(site as u32)).map(Vec::len),
+            None => Some(0),
+        };
+        if frame != Some(held.len()) {
+            return Err(format!("{body} held {} values for {frame:?}", held.len()));
+        }
+    }
     if values.len() != live.len() {
         return Err(format!("took {} values for {live:?}", values.len()));
     }

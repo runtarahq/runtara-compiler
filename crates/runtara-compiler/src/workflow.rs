@@ -151,9 +151,14 @@ pub struct Description {
     /// state, inside a parallel form or a `:keys` default. Kept off-Wasm.
     pub live: Vec<Option<Vec<Live>>>,
     /// For each parallel form a capture can be taken at where it suspends, by its first
-    /// site: what is live around the form, in the order the capture holds it. A restore
-    /// goes down to the form and runs it again. Kept off-Wasm.
+    /// site: what is live around the form, in the order the capture holds it, then the
+    /// values its bodies gave ([`Live::Bodies`]). A restore goes down to the form, takes the
+    /// value of each body that ended, and goes down into each that waits. Kept off-Wasm.
     pub forms: BTreeMap<u32, Vec<Live>>,
+    /// For each site where a body of such a form keeps what it holds where it suspends:
+    /// what is live there from the body's start, in the order the capture holds it for the
+    /// body. Kept off-Wasm.
+    pub frames: BTreeMap<u32, Vec<Live>>,
     /// What a capture taken where the program suspends is good for: the SHA-256 of the code
     /// emitted for the program, with its constants, its tables and its live maps. Unlike
     /// `fingerprint`, it is what the compiler made of the source, not what it was given:
@@ -177,6 +182,8 @@ pub enum Live {
     EachItems,
     /// The values of the items it has done, as a vector.
     EachResults,
+    /// The values the bodies of a parallel form gave, as a vector: nil for one that waits.
+    Bodies,
 }
 
 fn span_json(span: Option<Span>) -> Value {
@@ -283,6 +290,7 @@ fn build(
     tables: &runtara_lisp_rt::tables::Tables,
     live: &[Option<Vec<Live>>],
     forms: &BTreeMap<u32, Vec<Live>>,
+    frames: &BTreeMap<u32, Vec<Live>>,
 ) -> String {
     let mut hash = Sha256::new();
     let mut part = |part: &[u8]| {
@@ -294,6 +302,7 @@ fn build(
     part(tables.to_json().to_string().as_bytes());
     part(format!("{live:?}").as_bytes());
     part(format!("{forms:?}").as_bytes());
+    part(format!("{frames:?}").as_bytes());
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -583,7 +592,8 @@ fn compile_prepared(
     let mut live = std::mem::take(&mut module.live);
     live.resize(module.tables.sites.len(), None);
     let forms = std::mem::take(&mut module.forms);
-    let build = build(&program, &module.tables, &live, &forms);
+    let frames = std::mem::take(&mut module.frames);
+    let build = build(&program, &module.tables, &live, &forms, &frames);
     // Under a plug, the module tells its runtime module what it is: a capture is good for
     // a module of this build alone.
     // And a program with a site a capture is taken at asks for one to resume from.
@@ -626,6 +636,7 @@ fn compile_prepared(
             fingerprint: fingerprint(source, effects, rt.bytes, keep, carried),
             live,
             forms,
+            frames,
             build,
         },
     })

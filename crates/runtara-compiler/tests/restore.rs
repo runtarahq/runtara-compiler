@@ -422,7 +422,126 @@ fn items_that_overlap_in_a_long_loop_resume_from_the_form_in_their_pass() {
         restored.gets,
         restored.runs
     );
-    assert!(replayed.gets > 3 * restored.gets);
+    // Each item is one call, so nothing inside an item is skipped; the plug reads whether the
+    // steps around each item that waits have ended, a few reads more for each resume.
+    assert!(
+        replayed.gets > 2 * restored.gets,
+        "replayed {} in {} runs, restored {} in {} runs",
+        replayed.gets,
+        replayed.runs,
+        restored.gets,
+        restored.runs
+    );
+}
+
+/// Two branches, each a loop of `n` calls, each of which suspends once: the run suspends
+/// `2n` times inside the one form.
+fn long_branches(n: usize) -> String {
+    format!(
+        "(defn run [data]
+  (let [left  (future (loop [i 0 acc 0]
+                        (if (< i {n})
+                          (recur (inc i) (+ acc (:total ^{{:id \"l\"}} (store/get-order {{:id i}}))))
+                          acc)))
+        right (future (loop [i 0 acc 0]
+                        (if (< i {n})
+                          (recur (inc i) (+ acc (:total ^{{:id \"r\"}} (store/get-order {{:id (+ i 1000)}}))))
+                          acc)))]
+    (+ @left @right)))"
+    )
+}
+
+/// The three items of a mapping form, each a loop of `n` calls.
+fn long_items(n: usize) -> String {
+    format!(
+        "(defn run [data]
+  (reduce + 0 (pmap (fn [i]
+                      (loop [j 0 acc 0]
+                        (if (< j {n})
+                          (recur (inc j) (+ acc (:total (store/get-order {{:id (+ (* i 100) j)}}))))
+                          acc)))
+                    [0 1 2])))"
+    )
+}
+
+/// Drive the program `program(n)` makes, `bodies` bodies of `n` calls that each suspend
+/// once, every way: it ends as the replay does. And restored, a resume goes down into each
+/// body that waits: at twice the length, a resume reads as much as before, where replayed,
+/// it runs every body from its start and reads more.
+fn long_bodies(program: impl Fn(usize) -> String, bodies: usize, waves: bool) {
+    let reads = |n: usize| {
+        let source = program(n);
+        let ready = match waves {
+            true => ready_in_waves(&source),
+            false => ready(&source),
+        };
+        let calls = bodies * n;
+        let script = suspending("store/get-order", (0..calls).map(|_| json!({"total": 1})));
+        let replayed = drive(&ready, &json!({}), &script, Keeps::None, Crash::Never);
+        assert_eq!(replayed.ended, Ended::Value(json!(calls)));
+        let sorted = |driven: &Driven| {
+            let mut calls: Vec<String> = driven
+                .calls
+                .iter()
+                .map(|c| c.arguments.to_string())
+                .collect();
+            calls.sort();
+            calls
+        };
+        for (way, keeps, crash) in [
+            ("every capture kept", Keeps::Every, Crash::Never),
+            ("one capture in three kept", Keeps::OneIn(3), Crash::Never),
+            (
+                "every capture kept, crashing",
+                Keeps::Every,
+                Crash::EveryRun(2),
+            ),
+            (
+                "one in two kept, crashing",
+                Keeps::OneIn(2),
+                Crash::EveryRun(1),
+            ),
+        ] {
+            let driven = drive(&ready, &json!({}), &script, keeps, crash);
+            assert_eq!(driven.ended, replayed.ended, "{way}");
+            assert_eq!(sorted(&driven), sorted(&replayed), "{way}");
+        }
+        let restored = drive(&ready, &json!({}), &script, Keeps::Every, Crash::Never);
+        (
+            replayed.gets as f64 / replayed.runs as f64,
+            restored.gets as f64 / restored.runs as f64,
+        )
+    };
+    let (replayed, restored) = reads(40);
+    let (replayed_twice, restored_twice) = reads(80);
+    assert!(
+        restored_twice < restored * 1.1,
+        "a resume restored reads {restored:.1}, then {restored_twice:.1} at twice the length"
+    );
+    assert!(
+        replayed_twice > replayed * 1.6,
+        "a resume replayed reads {replayed:.1}, then {replayed_twice:.1} at twice the length"
+    );
+}
+
+#[test]
+fn long_branches_resume_inside_the_branch_that_waits() {
+    long_bodies(long_branches, 2, false);
+}
+
+#[test]
+fn long_branches_resume_inside_the_branch_that_waits_in_waves() {
+    long_bodies(long_branches, 2, true);
+}
+
+#[test]
+fn long_items_that_overlap_resume_inside_the_item_that_waits() {
+    long_bodies(long_items, 3, false);
+}
+
+#[test]
+fn long_items_that_overlap_resume_inside_the_item_that_waits_in_waves() {
+    long_bodies(long_items, 3, true);
 }
 
 /// A program whose capture, taken inside step `sum`, the store keeps after the step has
@@ -477,6 +596,73 @@ fn a_capture_inside_a_step_that_has_ended_is_not_resumed_from() {
     // it replays from the start instead, `sum` from its record.
     assert_eq!(ended, Ended::Value(json!([3, 30])));
     assert_eq!(host.calls.len(), calls + 1);
+}
+
+/// Two branches: `left` waits for two signals, and `right` for an order that is a long time
+/// coming.
+const STALE_BRANCH: &str = "(defn run [data]
+  (let [left  (future (loop [n 0 acc 0]
+                        (if (< n 2) (recur (inc n) (+ acc (:k (wf/wait-for-signal)))) acc)))
+        right (future (:total (store/get-order {:id 1})))]
+    [@left @right]))";
+
+#[test]
+fn a_branch_that_waits_inside_a_step_that_has_ended_runs_again() {
+    let Ready {
+        compiled,
+        engine,
+        module,
+    } = ready(STALE_BRANCH);
+    let mut host = Host::default();
+    for (effect, answer) in suspending(
+        "runtara.core/wait-for-signal",
+        [json!({"k": 1}), json!({"k": 2})],
+    ) {
+        host.script(effect, answer);
+    }
+    for _ in 0..4 {
+        host.script("store/get-order", Answer::NotYet(json!("later")));
+    }
+    host.script("store/get-order", Answer::Value(json!({"total": 7})));
+    let input = json!({"data": {}, "variables": {}, "run": {}});
+    let run_once = |host: Host| run(&engine, &module, &compiled.description, host, &input);
+    // Both wait; then `left` waits for its second signal: the capture is taken with it
+    // waiting there, inside its step.
+    for _ in 0..2 {
+        let (ended, after) = run_once(host);
+        assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
+        host = after;
+    }
+    let inside = host.store.get(CAPTURE).cloned().unwrap();
+    // `left` ends, and the form suspends for `right`; the store keeps the capture before.
+    let (ended, mut after) = run_once(host);
+    assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
+    assert!(
+        after.store.contains_key(b"left".as_slice()),
+        "the branch's step has ended"
+    );
+    after.store.insert(CAPTURE.to_vec(), inside);
+    // And drops what was recorded inside `left`, which its own record stands for now.
+    for prefix in runtara_durable_keys::inside("left") {
+        after
+            .store
+            .retain(|key, _| !prefix.contains(std::str::from_utf8(key).unwrap()));
+    }
+    let signals = |host: &Host| {
+        host.calls
+            .iter()
+            .filter(|c| c.effect == "runtara.core/wait-for-signal")
+            .count()
+    };
+    let asked = signals(&after);
+    // `left` is not gone down into, as the plug marks it to run again: from its start, where
+    // its step's record stands for it, and no signal is asked for again; `right` goes on
+    // from where it waits.
+    let (ended, after) = run_once(after);
+    assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
+    let (ended, after) = run_once(after);
+    assert_eq!(ended, Ended::Value(json!([3, 7])));
+    assert_eq!(signals(&after), asked);
 }
 
 #[test]
