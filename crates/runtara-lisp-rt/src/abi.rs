@@ -141,6 +141,10 @@ struct Runtime {
     build: Option<String>,
     /// A capture being restored ([`rt_restore_begin`]), until the program reaches its site.
     restore: Option<Restore>,
+    /// Where each body run ahead of its turn stopped in the last wave, by the body's id and
+    /// the path at its start: what it held there. The next wave goes down to it
+    /// ([`rt_frame_resume`]) and does not run the body again from its start.
+    frames: std::collections::HashMap<(u32, Vec<u32>), Restore>,
 }
 
 /// A capture being restored: where it was taken, and what is still to be handed back, in
@@ -1895,6 +1899,86 @@ export! {
 }
 
 export! {
+    /// Whether what unwinds is a body run ahead stopping where no answer is known yet: 1
+    /// where it is, and the body can keep where it stopped ([`rt_frame_keep`]).
+    fn rt_ahead_stopping() -> i32 {
+        with(|runtime| i32::from(matches!(runtime.raised, Some(Raised::Ahead))))
+    }
+}
+
+export! {
+    /// A body run ahead stopped at `site`, on `path`: keep what [`rt_capture`] and
+    /// [`rt_capture_items`] gathered as the body's frame, by its id `body` and the first
+    /// `depth` entries of the path, where the body began. A value that cannot be taken
+    /// leaves no frame: the next wave runs the body from its start.
+    fn rt_frame_keep(body: u32, site: u32, path: *const u32, path_len: u32, depth: u32) {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) }.to_vec();
+        with(|runtime| {
+            let values = std::mem::take(&mut runtime.capture);
+            if runtime.capture_refused.take().is_some() {
+                return;
+            }
+            let at = path[..(depth as usize).min(path.len())].to_vec();
+            let frame = Restore {
+                site,
+                path,
+                values: values.into(),
+                deadlines: runtime.deadlines.clone(),
+            };
+            runtime.frames.insert((body, at), frame);
+        });
+    }
+}
+
+export! {
+    /// A body run ahead begins, with its id `body` and the path where it begins: where the
+    /// last wave kept a frame for it, the frame is restored as a capture is, and its site
+    /// given, for the body to go down to; else -1.
+    fn rt_frame_resume(body: u32, path: *const u32, path_len: u32) -> i32 {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) }.to_vec();
+        with(|runtime| match runtime.frames.remove(&(body, path.clone())) {
+            Some(frame) if frame.site == u32::MAX => {
+                runtime.frames.insert((body, path), frame);
+                -2
+            }
+            Some(frame) => {
+                let site = frame.site as i32;
+                runtime.restore = Some(frame);
+                site
+            }
+            None => -1,
+        })
+    }
+}
+
+export! {
+    /// A body run ahead ended, with its id `body` and the path where it began: later waves
+    /// pass it over ([`rt_frame_resume`] gives -2), as nothing it computed ahead is kept.
+    fn rt_frame_done(body: u32, path: *const u32, path_len: u32) {
+        // SAFETY: the caller's promise.
+        let path = unsafe { slice(path, path_len) }.to_vec();
+        with(|runtime| {
+            let done = Restore {
+                site: u32::MAX,
+                path: Vec::new(),
+                values: Default::default(),
+                deadlines: Vec::new(),
+            };
+            runtime.frames.insert((body, path), done);
+        });
+    }
+}
+
+export! {
+    /// The waves of a parallel form are over: the frames its bodies kept are dropped.
+    fn rt_frames_clear() {
+        with(|runtime| runtime.frames.clear());
+    }
+}
+
+export! {
     /// Memory for `len` bytes that the innermost handle scope owns: it is given back when
     /// that scope is left, or unwound by a failure. Null when `len` is 0.
     fn rt_scope_alloc(len: u32) -> *mut u8 {
@@ -2810,6 +2894,11 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_capture_items",
     "rt_capture_end",
     "rt_capture_form_end",
+    "rt_ahead_stopping",
+    "rt_frame_keep",
+    "rt_frame_resume",
+    "rt_frame_done",
+    "rt_frames_clear",
     "rt_build",
     "rt_snapshot_taken",
     "rt_restore_begin",
