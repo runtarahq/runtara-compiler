@@ -294,9 +294,77 @@ Descending into branches, as the sequential restore does, would have to
 work in both copies of a branch that waves emit (one to run ahead and
 start its calls, one to run in order). Compiling each branch as a state
 machine instead (a state number and a frame of what is live across its
-suspensions) removes the second copy: running ahead is stepping each
-branch until it waits. A branch's capture is its state and frame, which
-fill in the tree. The spike: compile one form's branches this way, and
-measure code size, run speed and how waves map onto it against the
-current emitter. If it does not hold up, the fallback is descending into
-branches without waves, with waves left on stage 1.
+suspensions) was to remove the second copy. The spike below measured what
+the second copy and the waves cost, and tried the frame without the
+flattening.
+
+#### The spike (2026-12-19)
+
+`cargo run --release -p runtara-compiler --example waves_measure`: two
+branches, each a loop of `k` calls where each waits for the one before,
+one run with no plug.
+
+What waves cost today. Each wave runs every branch from its start, taking
+the answers the waves before it got, as far as the first call with no
+answer, and starts it; an ordered run follows. A branch of `k` dependent
+calls is run from its start `k` times:
+
+| k | Calls in turn | In waves | Per call, in waves |
+|---:|---:|---:|---:|
+| 10 | 0.17 ms | 0.73 ms | 36.5 µs |
+| 100 | 0.98 ms | 47.6 ms | 238 µs |
+| 500 | 4.57 ms | 1,161 ms | 1,161 µs |
+| 1,000 | 8.94 ms | 4,639 ms | 2,320 µs |
+
+So the waves are quadratic in a branch's length, with or without a plug,
+before any suspension. The second copy of the bodies costs little: 8 KB
+on a module of 705 KB.
+
+The prototype (`resumable-branches`, a feature of `runtara-compiler`, off
+by default). A body run ahead that stops where no answer is known keeps a
+frame: the site, the path, its deadlines and the values its own bindings
+hold, exactly a capture's, kept in memory by the body's id and the path
+where it begins (`rt_frame_keep`). The next wave goes down to the frame's
+site with the same rewind the sequential restore uses (`rt_frame_resume`,
+then the existing wrappers and `rt_restore_end`), and a body that ended is
+passed over (`rt_frame_done`). Only a parallel form that no other is
+around keeps frames; a body that stops inside a form of its own keeps
+none, and runs from its start in the next wave as before. The ordered run
+is unchanged: it runs each body from its start once, and tells the plug
+of each effect in order, which is what writes the records.
+
+| k | In waves, frames kept | Per call |
+|---:|---:|---:|
+| 10 | 0.32 ms | 16.2 µs |
+| 100 | 2.44 ms | 12.2 µs |
+| 500 | 14.7 ms | 14.7 µs |
+| 1,000 | 32.0 ms | 16.0 µs |
+
+Linear: 145 times faster at 1,000 calls a branch, for 4.8 KB more code.
+With the feature on, every test of `runtara-compiler` passes (136),
+among them the waves' properties over nested forms with suspensions,
+errors and skips, the effect cases with calls started, and the restore
+fuzz and the recovery workflows in waves.
+
+#### What it says
+
+- **No flattening.** What a state machine gives a branch, resuming where
+  it stopped with what it held, the frame and the rewind give without
+  turning structured code into a dispatch loop: no new way of emitting
+  loops, handlers or scopes, and a resume costs a range check for each
+  node on the way down. A dispatch loop would be a rewrite of the emitter
+  for no measured gain.
+- **The second copy stays.** It costs little, and it is what keeps the
+  plug told of effects in order. Removing it is not worth what it would
+  change.
+- **A frame is the tree's node for a branch.** The snapshot of a form that
+  suspends is what is live around it (stage 1) and, for each branch that
+  waits, its frame. That is what stage 2 is now:
+  1. resumable waves, as prototyped, made the default after a review of
+     nested forms (a frame for each form that keeps them, by its path);
+  2. in the ordered run, a body that waits keeps its frame too, and the
+     form's capture holds them, encoded as captures are;
+  3. a restore loads the frames, and the ordered run goes down into each
+     waiting body as the waves do. Effects before a frame's site are
+     recorded and are not told to the plug again, as for a sequential
+     restore.
