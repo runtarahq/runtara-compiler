@@ -178,6 +178,23 @@ pub(crate) struct Module<'d> {
     /// For each parallel form a capture can be taken at, by its first site's id: what is
     /// live around it, in the order the capture holds it. The sites inside keep no live map.
     pub(crate) forms: BTreeMap<u32, Vec<Live>>,
+    /// Whether bodies run ahead keep where they stop (`resumable-branches`).
+    resumable: bool,
+    /// The sites a body run ahead can stop at and keep what it holds.
+    frame_sites: std::collections::BTreeSet<u32>,
+    /// The next id for a body that keeps frames.
+    next_body: u32,
+}
+
+/// A body of a parallel form being emitted to run ahead and keep where it stops: its id,
+/// and how deep the forms, what is live and the path were where it begins.
+#[derive(Clone, Copy)]
+struct FrameBase {
+    body: u32,
+    uncapturable: u32,
+    in_ahead_depth: u32,
+    live: usize,
+    path_depth: u32,
 }
 
 /// A parallel form that a capture can be taken at where it suspends: its first site, what
@@ -216,6 +233,9 @@ impl<'d> Module<'d> {
             held_at_suspension: 0,
             live: Vec::new(),
             forms: BTreeMap::new(),
+            resumable: cfg!(feature = "resumable-branches"),
+            frame_sites: std::collections::BTreeSet::new(),
+            next_body: 0,
         }
     }
 
@@ -527,6 +547,8 @@ pub(crate) struct Emit<'a, 'd> {
     /// Under a plug, the local holding the site a capture being restored was taken at, or -1:
     /// while it is a site, the program is on its way down to it ([`Emit::rewinding`]).
     target: Option<u32>,
+    /// The body being emitted to run ahead and keep where it stops, if any.
+    frame: Option<FrameBase>,
 }
 
 /// Where a live value is held.
@@ -588,6 +610,7 @@ impl<'a, 'd> Emit<'a, 'd> {
             deadlines: 0,
             uncapturable: 0,
             target: None,
+            frame: None,
         }
     }
 
@@ -924,6 +947,53 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.rt("rt_capture_form_end");
     }
 
+    /// Whether code emitted here can be gone down into: outside every parallel form, or in a
+    /// body that keeps frames and outside every form inside it.
+    fn rewindable(&self) -> bool {
+        match self.frame {
+            Some(base) => {
+                self.uncapturable == base.uncapturable && self.in_ahead_depth == base.in_ahead_depth
+            }
+            None => self.uncapturable == 0 && self.in_ahead_depth == 0,
+        }
+    }
+
+    /// Where a body that keeps frames can stop at `site`: the body, noting the site.
+    fn frame_site(&mut self, site: u32) -> Option<FrameBase> {
+        let base = self.frame?;
+        if !self.rewindable() {
+            return None;
+        }
+        self.module.frame_sites.insert(site);
+        Some(base)
+    }
+
+    /// On the handle on the wasm stack: where it is 0 because the body run ahead stopped
+    /// here, where no answer is known yet, keep what the body holds. The handle is left.
+    fn keep_frame(&mut self, site: u32, base: FrameBase) {
+        self.ops([I::LocalTee(TESTED), I::I32Eqz, I::If(BlockType::Empty)]);
+        self.rt("rt_ahead_stopping");
+        self.op(I::If(BlockType::Empty));
+        let held: Vec<Held> = self.live[base.live..].iter().map(|(_, h)| *h).collect();
+        for held in held {
+            match held {
+                Held::Local(local) => {
+                    self.op(I::LocalGet(local));
+                    self.rt("rt_capture");
+                }
+                Held::Results { buffer, at } => {
+                    self.ops([I::LocalGet(buffer), I::LocalGet(at)]);
+                    self.rt("rt_capture_items");
+                }
+            }
+        }
+        self.ops([I::I32Const(base.body as i32), I::I32Const(site as i32)]);
+        self.path();
+        self.op(I::I32Const(base.path_depth as i32));
+        self.rt("rt_frame_keep");
+        self.ops([I::End, I::End, I::LocalGet(TESTED)]);
+    }
+
     /// How many sites have ids so far: the next site's id.
     fn sites(&self) -> u32 {
         self.module.tables.sites.len() as u32
@@ -936,7 +1006,7 @@ impl<'a, 'd> Emit<'a, 'd> {
     /// there.
     fn rewinding(&mut self, ahead: bool) -> Option<usize> {
         let target = self.target?;
-        if !ahead || self.uncapturable > 0 || self.in_ahead_depth > 0 {
+        if !ahead || !self.rewindable() {
             return None;
         }
         self.ops([I::LocalGet(target), I::I32Const(0), I::I32Sub]);
@@ -952,6 +1022,7 @@ impl<'a, 'd> Emit<'a, 'd> {
         let capturable = (lo..hi).any(|site| {
             matches!(self.module.live.get(site as usize), Some(Some(_)))
                 || self.module.forms.contains_key(&site)
+                || self.module.frame_sites.contains(&site)
         });
         let len = if capturable { hi - lo } else { 0 };
         self.code[at] = I::I32Const(lo as i32);
@@ -1332,9 +1403,10 @@ impl<'a, 'd> Emit<'a, 'd> {
             self.module.held_at_suspension += 1;
         }
         let capture = self.live_at(site);
-        // The site a capture being restored was taken at: the program is where it was, with
-        // what it held, and runs on from here as any run does.
-        if capture && self.module.has_plug {
+        let frame = self.frame_site(site);
+        // The site a capture being restored, or a body's frame, was taken at: the program is
+        // where it was, with what it held, and runs on from here as any run does.
+        if (capture && self.module.has_plug) || frame.is_some() {
             self.arrive(site);
         }
         let (input, options, status) = (self.local(), self.local(), self.local());
@@ -1407,6 +1479,9 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.rt("rt_effect_end");
         if capture && self.module.has_plug {
             self.capture(site);
+        }
+        if let Some(base) = frame {
+            self.keep_frame(site, base);
         }
         self.test();
         self.free(&[input, options, status]);
@@ -1696,6 +1771,49 @@ impl<'a, 'd> Emit<'a, 'd> {
         self.op(I::End);
     }
 
+    /// [`Emit::ahead_body`], for a body that keeps where it stops: it goes down to where it
+    /// stopped in the wave before, if it did, and is passed over where it ended.
+    fn resumable_ahead_body(&mut self, body: &GExpr, scopes: u32, depth: u32) {
+        let base = FrameBase {
+            body: self.module.next_body,
+            uncapturable: self.uncapturable,
+            in_ahead_depth: self.in_ahead_depth,
+            live: self.live.len(),
+            path_depth: self.path_depth,
+        };
+        self.module.next_body += 1;
+        let target = self.local();
+        self.op(I::I32Const(base.body as i32));
+        self.path();
+        self.rt("rt_frame_resume");
+        self.ops([
+            I::LocalTee(target),
+            I::I32Const(-2),
+            I::I32Ne,
+            I::If(BlockType::Empty),
+        ]);
+        let (outer_target, outer_frame) = (self.target, self.frame);
+        self.target = Some(target);
+        self.frame = Some(base);
+        self.op(I::Block(BlockType::Empty));
+        self.catch();
+        self.expr(body, depth);
+        self.end_catching();
+        self.op(I::Drop);
+        self.op(I::I32Const(base.body as i32));
+        self.path();
+        self.rt("rt_frame_done");
+        self.ops([I::Br(1), I::End]);
+        self.op(I::LocalGet(scopes));
+        self.rt("rt_scope_unwind");
+        self.rt("rt_ahead_stopped");
+        self.op(I::End);
+        self.target = outer_target;
+        self.frame = outer_frame;
+        self.op(I::End);
+        self.free(&[target]);
+    }
+
     /// The waves of a parallel form, ahead of its ordered run: `bodies` emits every body
     /// with [`Emit::ahead_body`], given the local that holds the wave's scope depth. Each wave
     /// starts the calls the bodies reach, then waits for them and takes their answers; the
@@ -1829,13 +1947,18 @@ impl<'a, 'd> Emit<'a, 'd> {
             && bodies
                 .iter()
                 .any(|b| self.module.has_startable_effect(&b.body));
+        // A parallel form that no other is around: its bodies keep where they stop.
+        let resumable = self.module.resumable && self.uncapturable == 1 && self.in_ahead_depth == 0;
         self.waves(
             needs_waves,
             |emit, wave| {
                 for (k, b) in bodies.iter().enumerate() {
                     emit.ops([I::I32Const(k as i32), I::LocalSet(entry)]);
                     emit.set_path(entry);
-                    emit.ahead_body(&b.body, wave, depth);
+                    match resumable {
+                        true => emit.resumable_ahead_body(&b.body, wave, depth),
+                        false => emit.ahead_body(&b.body, wave, depth),
+                    }
                 }
             },
             |emit| {
@@ -1846,6 +1969,9 @@ impl<'a, 'd> Emit<'a, 'd> {
                 }
             },
         );
+        if resumable && needs_waves {
+            self.rt("rt_frames_clear");
+        }
         self.leave_path();
         self.suspend_if(waiting, form);
         // The map of each body's value under its name.

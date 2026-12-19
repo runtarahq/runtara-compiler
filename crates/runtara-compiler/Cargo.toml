@@ -7,6 +7,11 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# A spike: a body of a parallel form run ahead in waves keeps where it stopped, and the
+# next wave goes down to it instead of running the body again from its start.
+resumable-branches = []
+
 [dependencies]
 runtara-durable-keys.workspace = true
 runtara-lisp = { path = "../runtara-lisp" }
