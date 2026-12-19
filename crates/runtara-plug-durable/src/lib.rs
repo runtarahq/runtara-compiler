@@ -317,9 +317,8 @@ fn running_around<S: Store>(store: &mut S, site: u32, path: &[u32]) -> bool {
     true
 }
 
-/// The site and path a capture names, read from its JSON.
-fn capture_place(capture: &[u8]) -> Option<(u32, Vec<u32>)> {
-    let taken: serde_json::Value = serde_json::from_slice(capture).ok()?;
+/// The site and path a capture, or a body it holds, names.
+fn capture_place(taken: &serde_json::Value) -> Option<(u32, Vec<u32>)> {
     let site = u32::try_from(taken["site"].as_u64()?).ok()?;
     let path = taken["path"]
         .as_array()?
@@ -463,15 +462,31 @@ impl<S: Store> Hook for Durable<S> {
 
     /// The capture kept under `_c`, where no step around its site has ended since it was
     /// taken; `None`, and the run replays from its start, where one has, or where there is no
-    /// capture to read.
+    /// capture to read. Taken around a parallel form, a body that waits where a step around
+    /// it has ended since is marked to run again from its start.
     fn restore(&mut self) -> Option<Vec<u8>> {
         let stored = self.store.get(&capture_key())?;
         let view = decode_record(&stored).ok()?;
         if view.kind != RecordKind::Capture {
             return None;
         }
-        let (site, path) = capture_place(view.payload)?;
-        running_around(&mut self.store, site, &path).then(|| view.payload.to_vec())
+        let mut taken: serde_json::Value = serde_json::from_slice(view.payload).ok()?;
+        let (site, path) = capture_place(&taken)?;
+        if !running_around(&mut self.store, site, &path) {
+            return None;
+        }
+        let Some(waiting) = taken.get_mut("waiting").and_then(|w| w.as_array_mut()) else {
+            return Some(view.payload.to_vec());
+        };
+        for body in waiting {
+            let Some((site, path)) = capture_place(body) else {
+                continue;
+            };
+            if !running_around(&mut self.store, site, &path) {
+                body["again"] = serde_json::Value::Bool(true);
+            }
+        }
+        Some(taken.to_string().into_bytes())
     }
 }
 
@@ -560,6 +575,33 @@ mod tests {
         );
         assert_eq!(group_key(Place { id: 0, path: &[] }), b"each-order");
         assert_eq!(site_key(Place { id: 2, path: &[] }), b"_e2");
+    }
+
+    #[test]
+    fn a_body_that_waits_inside_a_step_that_has_ended_is_run_again() {
+        let mut plug = plug();
+        // Taken where a form in pass 4 of `each-order` suspended, with body 1 waiting at
+        // `charge`'s site.
+        let taken = serde_json::json!({
+            "site": 3, "path": [4], "form": true, "build": "b", "deadlines": [],
+            "values": {"values": [], "deferred": []},
+            "waiting": [{"body": 1, "site": 3, "path": [4, 1], "deadlines": []}],
+        });
+        plug.captured(taken.to_string().as_bytes());
+        let restored = |plug: &mut Durable<Memory>| -> serde_json::Value {
+            serde_json::from_slice(&plug.restore().expect("restored")).unwrap()
+        };
+        assert_eq!(restored(&mut plug), taken);
+        // `charge` ended in that body since: what was recorded inside it may be gone, and
+        // the body runs again from its start, while the capture still holds.
+        let charge = group_key(Place {
+            id: 1,
+            path: &[4, 1],
+        });
+        plug.store().put(&charge, b"ended");
+        let again = restored(&mut plug);
+        assert_eq!(again["waiting"][0]["again"], true);
+        assert_eq!(again["site"], 3);
     }
 
     #[test]
