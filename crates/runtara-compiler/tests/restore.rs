@@ -24,10 +24,15 @@ use runtara_test_host::{Answer, Ended, Host, run};
 use serde_json::{Value, json};
 
 const HEADER: &str = "(ns case (:require [runtara.core :as wf] [store :as store] \
-                      [echo :as echo]))\n(def config {:name \"Case\"})\n";
+                      [echo :as echo] [mail :as mail]))\n(def config {:name \"Case\"})\n";
 
 fn ready(program: &str) -> Ready {
     common::drive::ready(&format!("{HEADER}{program}"))
+}
+
+/// [`ready`], with every effect one that can be started: parallel bodies run in waves.
+fn ready_in_waves(program: &str) -> Ready {
+    common::drive::ready_starting(&format!("{HEADER}{program}"), true)
 }
 
 /// Drive `program` every way, check each ends as the replay does, and give the replay's and
@@ -341,6 +346,85 @@ fn a_long_loop_resumes_in_constant_reads() {
     assert!(restored.gets < 201 * 12, "{}", restored.gets);
 }
 
+/// A loop of 100 passes with two branches in each, every call answered after a "not yet".
+const BRANCHES_IN_A_LOOP: &str = "(defn run [data]
+  (loop [n 0 acc 0]
+    (if (< n 100)
+      (let [left  (future (store/get-order {:id n}))
+            right (future (store/get-order {:id (+ n 1000)}))]
+        (recur (inc n) (+ acc (:total @left) (:total @right))))
+      acc)))";
+
+/// Drive [`BRANCHES_IN_A_LOOP`] replayed and restored: they end alike, and restored, a
+/// resume reads the store about as much at its last pass as at its first.
+fn branches_in_a_loop(ready: &Ready) {
+    let script = suspending("store/get-order", (0..200).map(|_| json!({"total": 1})));
+    let replayed = drive(ready, &json!({}), &script, Keeps::None, Crash::Never);
+    let restored = drive(ready, &json!({}), &script, Keeps::Every, Crash::Never);
+    assert_eq!(replayed.ended, Ended::Value(json!(200)));
+    assert_eq!(restored.ended, replayed.ended);
+    let calls = |driven: &Driven| {
+        let mut calls: Vec<String> = driven
+            .calls
+            .iter()
+            .map(|c| c.arguments.to_string())
+            .collect();
+        calls.sort();
+        calls
+    };
+    assert_eq!(calls(&restored), calls(&replayed));
+    // Replayed, each resume reads every pass before it: some thousands in all. Restored, a
+    // handful each.
+    let per_resume = restored.gets / restored.runs;
+    assert!(
+        per_resume < 20,
+        "{} reads in {} runs",
+        restored.gets,
+        restored.runs
+    );
+    assert!(
+        replayed.gets > 10 * restored.gets,
+        "replayed {}, restored {}",
+        replayed.gets,
+        restored.gets
+    );
+}
+
+#[test]
+fn branches_in_a_long_loop_resume_from_the_form_in_their_pass() {
+    branches_in_a_loop(&ready(BRANCHES_IN_A_LOOP));
+}
+
+#[test]
+fn branches_in_a_long_loop_resume_from_the_form_in_their_pass_in_waves() {
+    branches_in_a_loop(&ready_in_waves(BRANCHES_IN_A_LOOP));
+}
+
+#[test]
+fn items_that_overlap_in_a_long_loop_resume_from_the_form_in_their_pass() {
+    let compiled = ready(
+        "(defn run [data]
+           (loop [n 0 acc 0]
+             (if (< n 50)
+               (recur (inc n)
+                      (reduce + acc (pmap (fn [i] (:total (store/get-order {:id i}))) [n (+ n 1)])))
+               acc)))",
+    );
+    let script = suspending("store/get-order", (0..100).map(|_| json!({"total": 2})));
+    let replayed = drive(&compiled, &json!({}), &script, Keeps::None, Crash::Never);
+    let restored = drive(&compiled, &json!({}), &script, Keeps::Every, Crash::Never);
+    assert_eq!(replayed.ended, Ended::Value(json!(200)));
+    assert_eq!(restored.ended, replayed.ended);
+    // A resume reads a handful, however many passes came before.
+    assert!(
+        restored.gets / restored.runs < 15,
+        "{} reads in {} runs",
+        restored.gets,
+        restored.runs
+    );
+    assert!(replayed.gets > 3 * restored.gets);
+}
+
 /// A program whose capture, taken inside step `sum`, the store keeps after the step has
 /// ended, while it drops what was recorded inside the step.
 const STALE: &str = "(defn run [data]
@@ -562,11 +646,20 @@ fn program() -> impl Strategy<Value = String> {
                 .prop_map(|(a, b)| format!("(try (fn [] {a}) (fn [e] {b}))")),
             (inner.clone(), inner.clone(), inner.clone())
                 .prop_map(|(c, a, b)| format!("(if (odd? {c}) {a} {b})")),
-            inner.prop_map(|e| format!("(let [v {e}] (if (> v 12) (fail {{:code \"BIG\"}}) v))")),
+            inner
+                .clone()
+                .prop_map(|e| format!("(let [v {e}] (if (> v 12) (fail {{:code \"BIG\"}}) v))")),
+            // Parallel forms, with branches whose effect answers alike in any order.
+            (branch(), branch()).prop_map(|(a, b)| format!(
+                "(let [FUT (future {a}) FUT (future {b})] (+ @FUT @FUT))"
+            )),
+            branch()
+                .prop_map(|b| format!("(reduce + 0 {} (pmap (fn [x] (+ x {b})) [1 2]))", step(&b))),
         ]
     })
     .prop_map(|body| {
-        // Every step a name of its own.
+        // Every step a name of its own: each `ID` a text, and the four `FUT` of a pair of
+        // futures, which holds no other, its two bindings in turn.
         let mut named = String::new();
         for (n, part) in body.split("ID").enumerate() {
             if n > 0 {
@@ -574,7 +667,38 @@ fn program() -> impl Strategy<Value = String> {
             }
             named.push_str(part);
         }
-        named
+        let mut futures = String::new();
+        for (n, part) in named.split("FUT").enumerate() {
+            if n > 0 {
+                let pair = (n - 1) / 4;
+                let which = (n - 1) % 2;
+                futures.push_str(&format!("f{pair}x{which}"));
+            }
+            futures.push_str(part);
+        }
+        futures
+    })
+}
+
+/// The body of a parallel branch: its one effect, `mail/send`, answers the same whichever
+/// branch calls it first, so that the branches' order cannot change what the program gives.
+fn branch() -> impl Strategy<Value = String> {
+    let leaf = prop_oneof![
+        (0i64..9).prop_map(|n| n.to_string()),
+        (0i64..9).prop_map(|n| format!("(:id ^{{:id ID}} (mail/send {{:n {n}}}))")),
+    ];
+    leaf.prop_recursive(2, 8, 2, |inner| {
+        prop_oneof![
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("(let [a {a}] (+ a {b}))")),
+            (0i64..3, inner.clone()).prop_map(|(m, e)| format!(
+                "{} (loop [i 0 acc 0] (if (< i {m}) (recur (inc i) (+ acc i {e})) acc))",
+                step(&e)
+            )),
+            (inner.clone(), inner.clone())
+                .prop_map(|(a, b)| format!("(try (fn [] {a}) (fn [e] {b}))")),
+            inner
+                .prop_map(|e| format!("(reduce + 0 {} (pmap (fn [y] (+ y {e})) [1 2]))", step(&e))),
+        ]
     })
 }
 
@@ -610,22 +734,59 @@ fn script() -> impl Strategy<Value = Vec<(&'static str, Answer)>> {
         ));
         answers
     });
+    let mail = any::<bool>().prop_map(|wait| {
+        let mut answers = Vec::new();
+        if wait {
+            answers.push(("mail/send", Answer::NotYet(json!("later"))));
+        }
+        answers.push(("mail/send", Answer::Value(json!({"id": 3}))));
+        answers
+    });
     (
         prop::collection::vec(signal, 40),
         prop::collection::vec(order, 40),
+        prop::collection::vec(mail, 60),
     )
-        .prop_map(|(signals, orders)| signals.into_iter().chain(orders).flatten().collect())
+        .prop_map(|(signals, orders, mails)| {
+            signals
+                .into_iter()
+                .chain(orders)
+                .chain(mails)
+                .flatten()
+                .collect()
+        })
 }
 
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, ..ProptestConfig::default() })]
 
     /// Restored from every capture, from one in three, and crashing as it goes, a program
-    /// ends as its replay does and calls the same effects in the same order.
+    /// ends as its replay does and calls the same effects in the same order: in any order
+    /// where it has parallel forms, whose branches a crash can reorder. With `waves`, its
+    /// effects can be started, and parallel branches run in waves.
     #[test]
-    fn a_restored_run_ends_as_its_replay_does(body in program(), script in script()) {
+    fn a_restored_run_ends_as_its_replay_does(
+        body in program(),
+        script in script(),
+        waves in any::<bool>(),
+    ) {
         let program = format!("(defn run [data] {body})");
-        let compiled = ready(&program);
+        let compiled = match waves {
+            true => ready_in_waves(&program),
+            false => ready(&program),
+        };
+        let parallel = program.contains("(future") || program.contains("(pmap");
+        let calls = |driven: &Driven| {
+            let mut calls: Vec<String> = driven
+                .calls
+                .iter()
+                .map(|call| format!("{} {}", call.effect, call.arguments))
+                .collect();
+            if parallel {
+                calls.sort();
+            }
+            calls
+        };
         let data = json!({});
         let replayed = drive(&compiled, &data, &script, Keeps::None, Crash::Never);
         prop_assert!(!matches!(replayed.ended, Ended::Aborted(_)), "{:?}", replayed.ended);
@@ -636,7 +797,7 @@ proptest! {
         ] {
             let driven = drive(&compiled, &data, &script, keeps, crash_after);
             prop_assert_eq!(&driven.ended, &replayed.ended, "{:?} {:?}: {}", keeps, crash_after, program);
-            prop_assert_eq!(&driven.calls, &replayed.calls, "{:?} {:?}: {}", keeps, crash_after, program);
+            prop_assert_eq!(calls(&driven), calls(&replayed), "{:?} {:?}: {}", keeps, crash_after, program);
         }
     }
 }

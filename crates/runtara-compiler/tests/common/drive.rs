@@ -6,7 +6,7 @@
 
 use runtara_compiler::workflow::{Compiled, compile_with};
 use runtara_test_host::forms::TestForms;
-use runtara_test_host::{Answer, Call, Ended, Host, declarations, run};
+use runtara_test_host::{Answer, Call, Ended, Host, declarations_that_start, run};
 use serde_json::{Value, json};
 use wasmtime::{Engine, Module};
 
@@ -25,7 +25,13 @@ pub struct Ready {
 /// Compile `source`, a whole workflow, with the effects of `store`, `mail` and `echo`
 /// declared beside those of `runtara.core`.
 pub fn ready(source: &str) -> Ready {
-    let declared = declarations(&["store/get-order", "mail/send", "echo/e"], &[]);
+    ready_starting(source, false)
+}
+
+/// [`ready`], where with `start` every effect can also be started: a parallel form's
+/// bodies then run in waves, starting their calls ahead of their turn.
+pub fn ready_starting(source: &str, start: bool) -> Ready {
+    let declared = declarations_that_start(&["store/get-order", "mail/send", "echo/e"], &[], start);
     let forms = TestForms::new(&declared);
     let compiled = compile_with(source, &declared, &forms, durable_runtime_bytes())
         .unwrap_or_else(|e| panic!("{e}\n{source}"));
