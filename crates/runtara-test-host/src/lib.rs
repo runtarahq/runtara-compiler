@@ -70,6 +70,8 @@ pub struct Host {
     /// How many times the plug read and wrote the store.
     pub gets: usize,
     pub puts: usize,
+    /// The key of every put, in order.
+    pub put_keys: Vec<Vec<u8>>,
     /// The calls that were started and not yet taken, by ticket: the effect, its arguments
     /// and its expiry.
     pub started: BTreeMap<u32, (String, Value, i64)>,
@@ -420,6 +422,7 @@ pub fn run(
                             let value = read(&mut caller, value, value_len);
                             let host = caller.data_mut();
                             host.puts += 1;
+                            host.put_keys.push(key.clone());
                             host.store.insert(key, value);
                         },
                     )

@@ -266,7 +266,12 @@ fn check_capture(
         return Err(format!("the capture was refused: {why}"));
     }
     let site = taken["site"].as_u64().ok_or("no site")? as usize;
-    let Some(Some(live)) = description.live.get(site) else {
+    // Around a parallel form, what is live around it; at a site, what is live there.
+    let live = match taken["form"].as_bool() {
+        Some(true) => description.forms.get(&(site as u32)),
+        _ => description.live.get(site).and_then(Option::as_ref),
+    };
+    let Some(live) = live else {
         return Err(format!(
             "took {taken} at site {site}, which has no live map"
         ));

@@ -240,25 +240,29 @@ proptest! {
                 host.script("store/get-order", Answer::Value(json!({"v": v})));
             }
 
+            // A record is put once. The capture, under `_c`, is put again at each
+            // suspension.
+            let records = |host: &Host| host.store.keys().filter(|k| k.as_slice() != b"_c").count();
             let mut prev_keys = 0usize;
             let mut runs = 0usize;
             let ended = loop {
                 runs += 1;
                 prop_assert!(runs <= 15, "did not converge in 15 runs (use_start={use_start})");
-                host.puts = 0;
+                host.put_keys.clear();
                 let (e, next) = run(engine, &module, &compiled.description, host, &input);
                 host = next;
-                let new_keys = host.store.len() - prev_keys;
+                let new_keys = records(&host) - prev_keys;
+                let puts = host.put_keys.iter().filter(|k| k.as_slice() != b"_c").count();
                 prop_assert_eq!(
-                    host.puts,
+                    puts,
                     new_keys,
                     "duplicate store put on run {} (use_start={}): puts={}, new_keys={}",
                     runs,
                     use_start,
-                    host.puts,
+                    puts,
                     new_keys
                 );
-                prev_keys = host.store.len();
+                prev_keys = records(&host);
                 match e {
                     Ended::Suspended(wakes) => {
                         prop_assert!(
