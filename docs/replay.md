@@ -98,6 +98,21 @@ A run that suspends on every pass, all its resumes added up:
 | 10,000 | 1.3 s | 1.8 s |
 | 40,000 | 8.5 s | 11.4 s |
 
+Two branches a pass, a lookup and the wait, as futures whose calls are
+started ahead of their turn: the run suspends inside the parallel form on
+every pass, and a resume restores around the form, in its pass. With
+`REPLAY_ONLY` set, the same measurement keeps no capture.
+
+| N | Restored | `get`s | Replayed | `get`s |
+|---:|---:|---:|---:|---:|
+| 0 | 0.14 ms | 10 | 0.14 ms | 9 |
+| 1,000 | 0.15 ms | 10 | 10.1 ms | 2,009 |
+| 10,000 | 0.26 ms | 10 | 103 ms | 20,009 |
+| 40,000 | 0.32 ms | 10 | 411 ms | 80,009 |
+
+All its resumes added up: 10.8 s restored at 40,000 passes, 2.3 h
+replayed.
+
 - A resume reads the same whatever the history: the capture, the steps
   around its site (to know it is not stale), and the records of the pass
   it resumes in. Against a 0.2 ms store that is under 3 ms at any N,
@@ -109,6 +124,7 @@ A run that suspends on every pass, all its resumes added up:
   40,000 passes of one effect take 8.5 s, against 46 min replayed.
 
 A resume replays from the start where no capture can be used: none kept,
-one of another build, one inside a step that has ended, or one taken
-inside a parallel form, which is refused; there it costs what the baseline
-above says.
+one of another build, or one inside a step that has ended; there it costs
+what the baseline above says. Where it suspended inside a parallel form,
+it replays what that run of the form recorded: a single branch that runs
+long inside the form is replayed whole.

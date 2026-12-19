@@ -14,6 +14,9 @@
 //!
 //! The store is an in-memory map, so a `get` here costs next to nothing: against a real
 //! store, add the `get`s column times its latency.
+//!
+//! Each resume restores the capture the run kept. With `REPLAY_ONLY` set in the
+//! environment, the store keeps none, and each resume replays from the start.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -23,7 +26,7 @@ use std::time::{Duration, Instant};
 use common::durable_runtime_bytes;
 use runtara_compiler::workflow::{Compiled, compile_with};
 use runtara_test_host::forms::TestForms;
-use runtara_test_host::{Answer, Ended, Host, declarations, run};
+use runtara_test_host::{Answer, Ended, Host, declarations_that_start, run};
 use serde_json::{Value, json};
 use wasmtime::{Engine, Module};
 
@@ -46,6 +49,16 @@ const THREE: &str = "(defn run [data]
             order   (store/get-order {:id n})
             message (wf/wait-for-signal)]
         (recur (inc n) (+ total (:k message) (:k order))))
+      total)))";
+
+/// Two branches a pass, which overlap: a lookup and the wait. With `waves`, their calls can
+/// be started ahead of their turn.
+const BRANCHES: &str = "(defn run [data]
+  (loop [n 0 total 0]
+    (if (< n (:passes data))
+      (let [order   (future (store/get-order {:id n}))
+            message (future (wf/wait-for-signal))]
+        (recur (inc n) (+ total (:k @message) (:k @order))))
       total)))";
 
 const PASSES: [usize; 7] = [0, 100, 1_000, 5_000, 10_000, 25_000, 40_000];
@@ -98,6 +111,9 @@ fn resume(engine: &Engine, w: &Workload, input: &Value, store: &Host) -> Resume 
         store: store.store.clone(),
         ..Host::default()
     };
+    if std::env::var_os("REPLAY_ONLY").is_some() {
+        host.store.remove(b"_c".as_slice());
+    }
     // Pass N: its lookup was recorded before it suspended, its wait now answers.
     host.script(
         "runtara.core/wait-for-signal",
@@ -158,14 +174,15 @@ fn cumulative(points: &[(usize, Duration)], passes: usize) -> Duration {
 
 fn main() {
     let engine = Engine::default();
-    let declared = declarations(&["store/get-order"], &[]);
-    let forms = TestForms::new(&declared);
     let workloads: Vec<Workload> = [
-        ("one effect a pass", ONE, 1, false),
-        ("three effects a pass", THREE, 3, true),
+        ("one effect a pass", ONE, 1, false, false),
+        ("three effects a pass", THREE, 3, true, false),
+        ("two branches a pass, in waves", BRANCHES, 2, true, true),
     ]
     .into_iter()
-    .map(|(name, program, effects_a_pass, lookups)| {
+    .map(|(name, program, effects_a_pass, lookups, waves)| {
+        let declared = declarations_that_start(&["store/get-order"], &[], waves);
+        let forms = TestForms::new(&declared);
         let compiled = compile_with(
             &format!("{HEADER}{program}"),
             &declared,

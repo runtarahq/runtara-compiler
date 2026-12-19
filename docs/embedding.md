@@ -490,11 +490,19 @@ a run resumes from one.
    "values": {"values": [2, 13], "deferred": []}}
   ```
 
+- **Where a parallel form suspends, the capture is around the form.** A
+  site inside a parallel form has no live map: other branches hold values
+  no binding names. Where a form that no other is around suspends, the
+  program takes what is live around the form, marked `"form": true`, with
+  the form's first site as `site` and the form's own path. What the
+  runtime holds of the form (tickets, bodies run ahead, groups entered
+  ahead, other bodies' wakes) is left out: a restore runs the form again,
+  and its branches replay their records of this run of it, which rebuilds
+  all of that.
 - **A capture is refused** (`"refused": "why"` in place of `values` and
   `deadlines`) where it would not be all the program holds: a value with no
-  encoding, or a runtime holding what a parallel form holds while it runs
-  (tickets, bodies run ahead, groups entered ahead, other bodies' wakes), or
-  other deadlines than the compiler saw around the site.
+  encoding, a runtime holding what a parallel form holds at a site that is
+  not a form's, or other deadlines than the compiler saw around the site.
 - **A capture names its build** (`Description::build`), which the module
   hands its runtime module when it starts under a plug. It is good for a
   module of that build and no other.
@@ -755,9 +763,13 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   `EachResults` for a mapping form's items and its results so far.
   `None` for a site inside a parallel form or a `:keys` default, where
   other bodies, or a pattern's keys, hold values no binding names;
+- `forms` (Rust only, `Description::forms: BTreeMap<u32, Vec<Live>>`, not
+  in `to_json()`): for each parallel form a capture can be taken around,
+  by its first site, what is live around it, in the order the capture
+  takes it;
 - `build` (Rust only, `Description::build: String`, not in `to_json()`):
   the SHA-256 of the code emitted for the program, its constants, its
-  tables and its live maps. It is what a capture is good for. Where
+  tables, its live maps and its forms. It is what a capture is good for. Where
   `fingerprint` is what the compiler was given, `build` is what it made of
   it: it changes whenever that code does, even with the source unchanged,
   and not when the source changes only in its layout.

@@ -247,7 +247,7 @@ is not state of its own:
 So the capture's format is that tree, and each stage below fills in more
 of it; whatever a stage does not take, the run replays, as now.
 
-### Stage 1: the form's start
+### Stage 1: the form's start (done)
 
 Where a program suspends inside a parallel form that no other is around,
 what is live around the form is still held as it was when the form began:
@@ -276,9 +276,16 @@ of this run of the form, and the run goes on.
   ended has its outcome recorded.
 
 That makes a resume of a long loop with branches inside cost what one
-run of the form recorded, whether or not its branches run in waves. It
-does not help a single branch that itself runs long: that branch's run is
-replayed.
+run of the form recorded, whether or not its branches run in waves
+(`docs/replay.md`: 10 reads a resume at any pass, against 80,009 replayed
+at pass 40,000). It does not help a single branch that itself runs long:
+that branch's run is replayed.
+
+Tested by `tests/restore.rs` (loops with branches and with items that
+overlap, in waves and not; the fuzz writes nested futures and overlapping
+mapping forms, half of them in waves) and `tests/recovery.rs` (a sync whose
+every pass suspends inside its branches, crashed at each call; every
+workflow with a parallel form is recovered in waves too).
 
 ### Stage 2: branches as state machines, after a spike
 
