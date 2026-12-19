@@ -278,8 +278,8 @@ of this run of the form, and the run goes on.
 That makes a resume of a long loop with branches inside cost what one
 run of the form recorded, whether or not its branches run in waves
 (`docs/replay.md`: 10 reads a resume at any pass, against 80,009 replayed
-at pass 40,000). It does not help a single branch that itself runs long:
-that branch's run is replayed.
+at pass 40,000). It did not help a single branch that itself runs long:
+that branch's run was replayed, until stage 2.
 
 Tested by `tests/restore.rs` (loops with branches and with items that
 overlap, in waves and not; the fuzz writes nested futures and overlapping
@@ -287,7 +287,7 @@ mapping forms, half of them in waves) and `tests/recovery.rs` (a sync whose
 every pass suspends inside its branches, crashed at each call; every
 workflow with a parallel form is recovered in waves too).
 
-### Stage 2: branches as state machines, after a spike
+### Stage 2: branches resumed where they wait
 
 Resuming inside a branch needs each waiting branch's position and values.
 Descending into branches, as the sequential restore does, would have to
@@ -320,8 +320,8 @@ So the waves are quadratic in a branch's length, with or without a plug,
 before any suspension. The second copy of the bodies costs little: 8 KB
 on a module of 705 KB.
 
-The prototype (`resumable-branches`, a feature of `runtara-compiler`, off
-by default). A body run ahead that stops where no answer is known keeps a
+The prototype (then `resumable-branches`, a feature of `runtara-compiler`;
+the default since). A body run ahead that stops where no answer is known keeps a
 frame: the site, the path, its deadlines and the values its own bindings
 hold, exactly a capture's, kept in memory by the body's id and the path
 where it begins (`rt_frame_keep`). The next wave goes down to the frame's
@@ -359,12 +359,68 @@ fuzz and the recovery workflows in waves.
   change.
 - **A frame is the tree's node for a branch.** The snapshot of a form that
   suspends is what is live around it (stage 1) and, for each branch that
-  waits, its frame. That is what stage 2 is now:
-  1. resumable waves, as prototyped, made the default after a review of
-     nested forms (a frame for each form that keeps them, by its path);
-  2. in the ordered run, a body that waits keeps its frame too, and the
-     form's capture holds them, encoded as captures are;
-  3. a restore loads the frames, and the ordered run goes down into each
-     waiting body as the waves do. Effects before a frame's site are
-     recorded and are not told to the plug again, as for a sequential
-     restore.
+  waits, its frame. That is what stage 2 is.
+
+#### What was built (done)
+
+- **Waves keep frames, always.** A body of a parallel form that no other
+  is around, run ahead, keeps where it stops (`rt_frame_keep`) by the path
+  where it begins; the next wave goes down to it (`rt_frame_resume`), and
+  passes over a body that ended (`rt_frame_done`). A form clears what its
+  bodies kept as it begins (`rt_frames_clear`). The same holds for the
+  items of a mapping form whose items overlap.
+- **The ordered run keeps frames where a body suspends.** The same sites
+  keep what the body holds where it suspends in its turn; a body that
+  suspends inside a parallel form of its own keeps nothing, and says it
+  waits (`rt_body_waits`).
+- **The form's capture holds its bodies.** After what is live around the
+  form: the values its bodies gave, one vector (`Live::Bodies`), then one
+  vector for each body that waits, what it held from its start, all in
+  one encoding, so a future's failure held in two places stays one.
+  `"waiting"` names each by its entry in the path, with the site, path and
+  deadlines where it suspended, or marks it `"again"`. The description
+  gives each frame site what is live there from the body's start
+  (`Description::frames`); the build covers it.
+- **A restore goes down into each body.** Arrived at the form, the
+  runtime holds its bodies (`resuming`). In waves and in its turn, a body
+  that ended gives its value (`rt_body_resume`, `rt_body_value`) and is
+  not run; one that waits goes down to its frame with the rewind the
+  sequential restore uses, its own target local in place of the
+  function's; one marked `"again"`, or not begun, runs from its start.
+  The ordered run goes down to the frame the capture holds, not to where
+  the waves have since taken the body: everything before that frame's
+  site is recorded, and what the waves did after it is not yet.
+- **The second copy's sites.** The ordered copy reuses the ids its first
+  emission gave; the rewind's ranges inside it read the next id from those
+  (`Emit::sites`), where they had always been empty.
+- **The plug** checks each waiting body as it checks a capture: one
+  inside a step that has ended since is marked `"again"`. The rewind
+  would not reach its site anyway, as a step with a record is skipped on
+  the way down; the mark keeps the frame from being installed and left
+  half restored. The same holds of the check on a whole capture: the
+  sequential test of a capture inside a step that has ended passes with
+  the check off, so the check is a guard, not what makes it pass.
+
+Nested forms: a form inside a body keeps no frames of its own, and a body
+that stops inside one keeps none either; it runs again from its start, in
+the next wave or on a restore. Only the outermost form's bodies resume in
+place.
+
+Tested by `tests/restore.rs`: two branches and three overlapping items,
+each a loop of calls that each suspend, in waves and not, every way the
+other tests drive (captures kept or not, crashes); at twice the length a
+resume reads as much as before, where a replay reads more, and with the
+ordered run made to run bodies from their start the test fails. A branch
+waiting in a step that has ended since runs again from its record. The
+fuzz and the recovery workflows run unchanged over frames; the effect
+cases check each body's frame against `Description::frames`.
+
+Measured (`replay_measure`, "one long branch, in waves": a future that is
+the loop, waiting on every pass, beside one that looked an order up once):
+a resume at pass 40,000 reads 8 records in 0.26 ms, where before stage 2
+it replayed the branch, 40,007 reads in 212 ms; all 40,000 resumes add up
+to 9.0 s, against 70 min. Two branches a pass read 11 where stage 1 read
+10: the plug's check of the body that waits. `waves_measure` stays linear
+(27.6 ms for two branches of 1,000 calls in waves); its module, two
+branches with no plug, grew from 705 to 722 KB in turn and from 713 to
+733 KB in waves, the runtime's new functions with it.

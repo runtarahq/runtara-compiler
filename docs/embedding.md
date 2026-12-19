@@ -494,11 +494,26 @@ a run resumes from one.
   site inside a parallel form has no live map: other branches hold values
   no binding names. Where a form that no other is around suspends, the
   program takes what is live around the form, marked `"form": true`, with
-  the form's first site as `site` and the form's own path. What the
-  runtime holds of the form (tickets, bodies run ahead, groups entered
-  ahead, other bodies' wakes) is left out: a restore runs the form again,
-  and its branches replay their records of this run of it, which rebuilds
-  all of that.
+  the form's first site as `site` and the form's own path, then the
+  values its bodies gave, as one vector, `nil` for a body that waits. Each
+  body that waits is under `"waiting"`, by its entry in the path: where
+  it suspended at an effect of its own, with that site, its path and the
+  deadlines there, and what it held from its start (one more vector after
+  the others, in the same encoding, so a future's failure held in two
+  places is still one); where it suspended inside a parallel form of its
+  own, marked `"again"`, with an empty vector. What else the runtime holds
+  of the form (tickets, bodies run ahead, groups entered ahead, other
+  bodies' wakes) is left out: a restore rebuilds it. A restore goes down
+  to the form, takes the value of each body that ended, goes down into
+  each body that waits to where it suspended, and runs one marked
+  `"again"` from its start.
+
+  ```json
+  {"site": 0, "path": [7], "form": true, "build": "…", "deadlines": [],
+   "values": {"values": [12, [3, null], [1, 2]], "deferred": []},
+   "waiting": [{"body": 1, "site": 1, "path": [7, 1, 2], "deadlines": []}]}
+  ```
+
 - **A capture is refused** (`"refused": "why"` in place of `values` and
   `deadlines`) where it would not be all the program holds: a value with no
   encoding, a runtime holding what a parallel form holds at a site that is
@@ -530,7 +545,9 @@ asked once at the start of a run. The durable plug:
    another build, one that does not decode, one taken inside a parallel
    form, or one inside a step that has an outcome recorded since (the
    store may have dropped what was recorded inside it): the program runs
-   from its start over the records. A bad capture never fails a run. A
+   from its start over the records. Around a parallel form, a body that
+   waits inside a step that has an outcome recorded since is marked
+   `"again"`, and runs from its start. A bad capture never fails a run. A
    program that takes other than a capture of its own build holds is a
    fault of the compiler, and aborts.
 4. **The steps around the site are entered again**, `group_enter`
@@ -766,10 +783,14 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
 - `forms` (Rust only, `Description::forms: BTreeMap<u32, Vec<Live>>`, not
   in `to_json()`): for each parallel form a capture can be taken around,
   by its first site, what is live around it, in the order the capture
-  takes it;
+  takes it, then `Bodies`, the values its bodies gave;
+- `frames` (Rust only, `Description::frames: BTreeMap<u32, Vec<Live>>`,
+  not in `to_json()`): for each site where a body of such a form keeps
+  what it holds where it suspends, what is live there from the body's
+  start, in the order the capture takes it for the body;
 - `build` (Rust only, `Description::build: String`, not in `to_json()`):
   the SHA-256 of the code emitted for the program, its constants, its
-  tables, its live maps and its forms. It is what a capture is good for. Where
+  tables, its live maps, its forms and its frames. It is what a capture is good for. Where
   `fingerprint` is what the compiler was given, `build` is what it made of
   it: it changes whenever that code does, even with the source unchanged,
   and not when the source changes only in its layout.

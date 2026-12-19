@@ -7,10 +7,13 @@
 //! ```
 //!
 //! Two branches, each a loop of `k` calls where each call waits for the one before. Where
-//! the effects can be started, the branches run in waves: each wave runs every branch from
-//! its start, taking the answers the waves before it got, as far as a call no answer is
-//! known for, and starts it; an ordered run follows. Where they cannot, each branch runs in
-//! its turn and calls its effects one after another. No plug: one run, nothing recorded.
+//! the effects can be started, the branches run in waves: each wave takes every branch on
+//! from where it stopped in the wave before, as far as a call no answer is known for, and
+//! starts it; an ordered run follows. Where they cannot, each branch runs in its turn and
+//! calls its effects one after another. No plug: one run, nothing recorded.
+//!
+//! Before a branch kept where it stopped, each wave ran it again from its start, and a
+//! branch of `k` calls cost `k` runs of it (`docs/restore-plan.md`).
 
 #[path = "../tests/common/mod.rs"]
 mod common;

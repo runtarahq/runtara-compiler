@@ -61,6 +61,17 @@ const BRANCHES: &str = "(defn run [data]
         (recur (inc n) (+ total (:k @message) (:k @order))))
       total)))";
 
+/// One branch that is the loop, beside one that looked an order up once: every pass is
+/// inside the branch, which waits at pass N.
+const LONG_BRANCH: &str = "(defn run [data]
+  (let [order (future (store/get-order {:id 0}))
+        total (future (loop [n 0 total 0]
+                        (if (< n (:passes data))
+                          (let [message (wf/wait-for-signal)]
+                            (recur (inc n) (+ total (:k message))))
+                          total)))]
+    (+ (:k @order) @total)))";
+
 const PASSES: [usize; 7] = [0, 100, 1_000, 5_000, 10_000, 25_000, 40_000];
 
 /// What one pass's effects answer: every effect but the wait answers at once.
@@ -75,6 +86,8 @@ struct Workload {
     name: &'static str,
     effects_a_pass: usize,
     lookups: bool,
+    /// One lookup, before the first pass, in place of one a pass.
+    lookup_once: bool,
     compiled: Compiled,
     module: Module,
 }
@@ -82,6 +95,9 @@ struct Workload {
 /// A store with `passes` passes recorded and the run suspended at the next.
 fn recorded(engine: &Engine, w: &Workload, input: &Value, passes: usize) -> Host {
     let mut host = Host::default();
+    if w.lookup_once {
+        host.script("store/get-order", Answer::Value(json!({"k": 1})));
+    }
     for _ in 0..passes {
         script_pass(&mut host, w.lookups, Answer::Value(json!({"k": 1})));
     }
@@ -175,30 +191,48 @@ fn cumulative(points: &[(usize, Duration)], passes: usize) -> Duration {
 fn main() {
     let engine = Engine::default();
     let workloads: Vec<Workload> = [
-        ("one effect a pass", ONE, 1, false, false),
-        ("three effects a pass", THREE, 3, true, false),
-        ("two branches a pass, in waves", BRANCHES, 2, true, true),
+        ("one effect a pass", ONE, 1, false, false, false),
+        ("three effects a pass", THREE, 3, true, false, false),
+        (
+            "two branches a pass, in waves",
+            BRANCHES,
+            2,
+            true,
+            false,
+            true,
+        ),
+        (
+            "one long branch, in waves",
+            LONG_BRANCH,
+            1,
+            false,
+            true,
+            true,
+        ),
     ]
     .into_iter()
-    .map(|(name, program, effects_a_pass, lookups, waves)| {
-        let declared = declarations_that_start(&["store/get-order"], &[], waves);
-        let forms = TestForms::new(&declared);
-        let compiled = compile_with(
-            &format!("{HEADER}{program}"),
-            &declared,
-            &forms,
-            durable_runtime_bytes(),
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let module = Module::new(&engine, &compiled.module).expect("wasmtime compiles");
-        Workload {
-            name,
-            effects_a_pass,
-            lookups,
-            compiled,
-            module,
-        }
-    })
+    .map(
+        |(name, program, effects_a_pass, lookups, lookup_once, waves)| {
+            let declared = declarations_that_start(&["store/get-order"], &[], waves);
+            let forms = TestForms::new(&declared);
+            let compiled = compile_with(
+                &format!("{HEADER}{program}"),
+                &declared,
+                &forms,
+                durable_runtime_bytes(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let module = Module::new(&engine, &compiled.module).expect("wasmtime compiles");
+            Workload {
+                name,
+                effects_a_pass,
+                lookups,
+                lookup_once,
+                compiled,
+                module,
+            }
+        },
+    )
     .collect();
 
     // Enough passes that the loop never ends here.

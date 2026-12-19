@@ -123,8 +123,23 @@ replayed.
 - A run's total grows linearly with its passes, not with their square:
   40,000 passes of one effect take 8.5 s, against 46 min replayed.
 
+One long branch: a future that is the loop, waiting on every pass, beside
+one that looked an order up once. The run suspends inside the form on every
+pass, and a resume goes down into the branch, to the pass it waits in.
+
+| N | Restored | `get`s | Replayed | `get`s |
+|---:|---:|---:|---:|---:|
+| 0 | 0.15 ms | 8 | 0.13 ms | 7 |
+| 1,000 | 0.15 ms | 8 | 5.19 ms | 1,007 |
+| 10,000 | 0.19 ms | 8 | 51.9 ms | 10,007 |
+| 40,000 | 0.26 ms | 8 | 212 ms | 40,007 |
+
+All its resumes added up: 9.0 s restored at 40,000 passes, 70 min
+replayed. With two branches a pass, a resume now reads 11 where it read
+10: the plug checks that no step around the body that waits has ended.
+
 A resume replays from the start where no capture can be used: none kept,
 one of another build, or one inside a step that has ended; there it costs
-what the baseline above says. Where it suspended inside a parallel form,
-it replays what that run of the form recorded: a single branch that runs
-long inside the form is replayed whole.
+what the baseline above says. Inside a parallel form, a body that waits
+inside a parallel form of its own runs again from its start, and replays
+what it recorded.

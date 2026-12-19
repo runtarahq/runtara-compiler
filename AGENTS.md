@@ -80,7 +80,10 @@ update the documentation in the same change.
   runtime holds what it does not take: a parallel form's state, or other
   deadlines than the compiler saw. Where a parallel form that no other is
   around suspends, the capture is around the form (`Description::forms`),
-  and a restore runs the form again; a branch is not restored inside yet.
+  with the value of each body that ended and, for each that waits, what
+  it held from its start where it suspended (`Description::frames`); a
+  restore goes down into each waiting body. Run ahead in waves, a body
+  keeps where it stops the same way, and the next wave goes down to it.
   `tests/capture.rs` checks what is taken; `tests/restore.rs` checks a
   restored run against a replay, with a fuzz, and `tests/recovery.rs` runs
   the workflows in `tests/recovery/` through a crash at each of their calls.
