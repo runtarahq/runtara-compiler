@@ -1,5 +1,8 @@
 # Resuming from a capture
 
+`docs/event-horizon.md` proposes replacing the parallel stages below with
+one rule at every depth, and the spikes that decide it.
+
 Carried out on branch `volodymyr/snapshotable-state`; where the code went
 another way than first planned, this says what it does. A program under a
 plug takes a capture where it suspends (`docs/embedding.md`, "Captures
