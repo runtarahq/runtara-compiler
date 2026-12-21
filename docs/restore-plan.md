@@ -190,14 +190,11 @@ embedder.
 ## Part 1: keys and pins
 
 - `runtara-durable-keys`: `run_key` and the kind `c`, with their proofs
-  (`docs/capture-key.md`; branch `run-key`). Committed in that repository
-  and its Lean proofs build; still to push, and to run its CI's
-  `check-proofs.sh` (it checks the hand-written `run_key` in `Funs.lean`
-  against Aeneas).
-- This workspace: until that branch is pushed, `[patch]` in `Cargo.toml`,
-  `examples/embedder/Cargo.toml` and `examples/upgrade-scenarios/Cargo.toml`
-  builds it from the checkout beside this one. Once pushed, the patch goes
-  and the pinned revision moves.
+  (`docs/capture-key.md`; branch `run-key`). Pushed, at `955312a`,
+  and its Lean proofs build; its CI's `check-proofs.sh`, which checks the
+  hand-written `run_key` in `Funs.lean` against Aeneas, passes.
+- This workspace: `Cargo.toml`, `examples/upgrade-scenarios/host/Cargo.toml`
+  and the examples' lock files pin that revision.
 - Runtara: its pin moves from `runtara-compiler` at `95c3aa1` to
   `runtara-durable-keys` at the new revision, before any runtime writes
   `_c`: its store and server parse keys, and refuse a kind they do not

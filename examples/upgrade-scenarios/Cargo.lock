@@ -722,6 +722,7 @@ dependencies = [
 [[package]]
 name = "runtara-durable-keys"
 version = "0.0.0"
+source = "git+https://github.com/runtarahq/runtara-durable-keys?rev=955312a7802fbee15c1907fe4e3d93c512c600be#955312a7802fbee15c1907fe4e3d93c512c600be"
 
 [[package]]
 name = "runtara-lisp"

@@ -1,11 +1,11 @@
 # A key for a run's capture: changes to `runtara-durable-keys`
 
-Done on branch `run-key` of `runtara-durable-keys` (not committed): the
+Done on branch `run-key` of `runtara-durable-keys` (pushed, at `955312a`): the
 Rust, its tests and the Lean below. The Rust passes the crate's checks;
 the proofs build with `lake build`, with no `sorry` and Lean's standard
 axioms only. `run_key`'s Lean in `Funs.lean` was written by hand to match
 what Aeneas makes of the code around it; `scripts/check-proofs.sh`, which
-translates again, is still to be run. The rest is a plan.
+translates again, passes in that repository's CI. The rest is a plan.
 
 Resuming from state (`docs/replay.md`) needs a
 store key for the capture a program takes where it suspends

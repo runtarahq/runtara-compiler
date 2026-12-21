@@ -11,7 +11,7 @@ license = "AGPL-3.0-or-later"
 repository = "https://github.com/runtarahq/runtara-compiler"
 
 [workspace.dependencies]
-runtara-durable-keys = { git = "https://github.com/runtarahq/runtara-durable-keys", rev = "9d1ab592e26b45f38a2afa2dd06ca3f5daec473e" }
+runtara-durable-keys = { git = "https://github.com/runtarahq/runtara-durable-keys", rev = "955312a7802fbee15c1907fe4e3d93c512c600be" }
 
 # A wasm runtime module is linked into every compiled program, so it is built
 # for size:
@@ -23,8 +23,3 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# The run's key (`run_key`, `_c`) is on branch `run-key` of runtara-durable-keys, not yet
-# pushed: built from the checkout beside this one until it is, then pinned by `rev` above.
-[patch."https://github.com/runtarahq/runtara-durable-keys"]
-runtara-durable-keys = { path = "../runtara-durable-keys" }

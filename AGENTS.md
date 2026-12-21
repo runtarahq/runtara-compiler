@@ -26,10 +26,9 @@ update the documentation in the same change.
   keys built from a place and the tables, parsing and the prefix ranges, and
   the step ID rule (`[a-z0-9-]`, 1 to 64 characters) with its normalization.
   It has no dependencies: this workspace, Runtara's store and server all use
-  it as it is. No other code joins or splits a key. Until its branch
-  `run-key` (the run's key, `_c`) is pushed, a `[patch]` in the workspace's
-  and the examples' `Cargo.toml` builds it from the checkout beside this
-  one, `../runtara-durable-keys`.
+  it as it is. No other code joins or splits a key. The workspace and the
+  examples pin it by revision, on its branch `run-key` (the run's key,
+  `_c`).
 - `crates/runtara-plug-durable` is the durable plug, a `Hook` over a store.
   It keeps each capture under the run's key `_c`, and restores from it
   where no step around its site has ended since.
