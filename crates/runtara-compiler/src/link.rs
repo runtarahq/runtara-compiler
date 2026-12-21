@@ -594,6 +594,42 @@ impl Program {
     }
 
     /// The body of a declared function, and the name the linked module exports it under.
+    /// What the program has defined so far, as bytes that change exactly when it does: the
+    /// imports and runtime exports it calls, in the order of the indices its code uses, each
+    /// function's code, and its constants.
+    pub fn defined(&self) -> Vec<u8> {
+        use wasm_encoder::Encode;
+        let mut out = Vec::new();
+        let text = |out: &mut Vec<u8>, t: &str| {
+            out.extend((t.len() as u64).to_le_bytes());
+            out.extend(t.as_bytes());
+        };
+        for (module, name, signature) in &self.imports {
+            text(&mut out, module);
+            text(&mut out, name);
+            text(&mut out, &format!("{signature:?}"));
+        }
+        for (name, signature) in &self.runtime {
+            text(&mut out, name);
+            text(&mut out, &format!("{signature:?}"));
+        }
+        for function in &self.functions {
+            text(&mut out, &format!("{:?}", function.signature));
+            let mut code = Vec::new();
+            if let Some(body) = &function.body {
+                body.encode(&mut code);
+            }
+            out.extend((code.len() as u64).to_le_bytes());
+            out.extend(code);
+        }
+        for (offset, bytes) in &self.segments {
+            out.extend(offset.to_le_bytes());
+            out.extend((bytes.len() as u64).to_le_bytes());
+            out.extend(bytes);
+        }
+        out
+    }
+
     pub fn define(&mut self, function: u32, body: Function, export: Option<&str>) {
         let emitted = &mut self.functions[(function - OWN_BASE) as usize];
         emitted.body = Some(body);

@@ -115,6 +115,24 @@ pub trait Hook {
     fn fail(&mut self, fail: Place<'_>, error: &[u8]) {
         let _ = (fail, error);
     }
+
+    /// Whether the runtime should capture a periodic checkpoint at the current point.
+    /// Called in ordered execution when the plug may want to bound tail replay length.
+    fn checkpoint(&mut self) -> bool {
+        false
+    }
+
+    /// Persist a branch pair (`_c`, `x_c`, `each~i_c`) under `key`.
+    fn put_pair(&mut self, key: &[u8], pair: &[u8]) {
+        let _ = (key, pair);
+    }
+
+    /// Read a branch pair under `key` for a branch entering at `branch_path`, returning `None`
+    /// if absent, unparseable, or stale.
+    fn get_pair(&mut self, key: &[u8], branch_path: &[u32]) -> Option<Vec<u8>> {
+        let _ = (key, branch_path);
+        None
+    }
 }
 
 #[cfg(test)]

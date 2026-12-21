@@ -1334,3 +1334,117 @@ store/get-order => {"paid": false}
 store/get-order {"input": {"id": 1}}
 --- result
 = "UNPAID"
+
+=== an argument before an effect is evaluated first, and its refusal stops the call
+(defn run [data]
+  (+ (/ 10 (:n data)) (:total (store/get-order {:id 1}))))
+--- input
+{"n": 0}
+--- result
+! {"message": "division by zero", "code": null, "category": "unknown", "severity": "error"}
+
+=== an effect among a call's arguments suspends and resumes with those before it
+(defn run [data]
+  (str (:name data) "-" (:tag (store/get-order {:id 1})) "-" (count (:items data))))
+--- input
+{"name": "order", "items": [1, 2]}
+--- script
+store/get-order ~> "order-ready"
+store/get-order => {"tag": "paid"}
+--- calls
+store/get-order {"input": {"id": 1}}
+--- result
+= "order-paid-2"
+
+=== effects among the items of a vector and a map run in order and resume in place
+(defn run [data]
+  {:first ^{:id "first"} (store/get-order {:id 1})
+   :both  [(:a data) ^{:id "second"} (store/get-order {:id 2}) (mail/send {:to (:a data)})]})
+--- input
+{"a": "x"}
+--- script
+store/get-order => 1
+store/get-order ~> "second"
+store/get-order => 2
+mail/send ~> "sent"
+mail/send => "ok"
+--- calls
+store/get-order {"input": {"id": 1}}
+store/get-order {"input": {"id": 2}}
+mail/send {"input": {"to": "x"}}
+--- result
+= {"first": 1, "both": ["x", 2, "ok"]}
+
+=== an effect among a recur's arguments resumes at its pass
+(defn run [data]
+  (loop [n 0 total 0]
+    (if (< n 2)
+      (recur (inc n) (+ total (:k (store/get-order {:id n}))))
+      total)))
+--- script
+store/get-order => {"k": 1}
+store/get-order ~> "next"
+store/get-order => {"k": 2}
+--- calls
+store/get-order {"input": {"id": 0}}
+store/get-order {"input": {"id": 1}}
+--- result
+= 3
+
+=== an effect in a call's options runs after its input
+(defn run [data]
+  ^{:retry (:retry ^{:id "policy"} (store/get-order {:id 2}))}
+  (mail/send {:to (:to ^{:id "order"} (store/get-order {:id 1}))}))
+--- script
+store/get-order => {"to": "x"}
+store/get-order ~> "later"
+store/get-order => {"retry": 3}
+mail/send => "ok"
+--- calls
+store/get-order {"input": {"id": 1}}
+store/get-order {"input": {"id": 2}}
+mail/send {"input": {"to": "x"}, "options": {"retry": 3}}
+--- result
+= "ok"
+
+=== a deferred error caught inside a sibling branch after suspending is not raised again when the outer let ends
+(defn run [data]
+  (let [f (future (store/get-order {:id 0}))]
+    (let [b1 (future (let [_ (wf/wait-for-signal)] (try (fn [] @f) (fn [e] (:code e)))))
+          b2 (future (let [m (wf/wait-for-signal)] (:k m)))]
+      [@b1 @b2])))
+--- script
+store/get-order !> {"code": "GONE"}
+runtara.core/wait-for-signal ~> {"signal": "b1"}
+runtara.core/wait-for-signal ~> {"signal": "b2"}
+runtara.core/wait-for-signal => {}
+runtara.core/wait-for-signal => {"k": 7}
+--- runs
+2
+--- calls, in any order
+store/get-order {"input": {"id": 0}}
+runtara.core/wait-for-signal {"input": {}}
+runtara.core/wait-for-signal {"input": {}}
+--- result
+= ["GONE", 7]
+
+=== a deferred error unread across sibling branches that suspend fails the outer let when it ends
+(defn run [data]
+  (let [f (future (store/get-order {:id 0}))]
+    (let [b1 (future (let [m1 (wf/wait-for-signal)] (if (:read m1) @f "skipped")))
+          b2 (future (let [m2 (wf/wait-for-signal)] (:k m2)))]
+      [@b1 @b2])))
+--- script
+store/get-order !> {"code": "GONE"}
+runtara.core/wait-for-signal ~> {"signal": "b1"}
+runtara.core/wait-for-signal ~> {"signal": "b2"}
+runtara.core/wait-for-signal => {"read": false}
+runtara.core/wait-for-signal => {"k": 7}
+--- runs
+2
+--- calls, in any order
+store/get-order {"input": {"id": 0}}
+runtara.core/wait-for-signal {"input": {}}
+runtara.core/wait-for-signal {"input": {}}
+--- result
+!code GONE

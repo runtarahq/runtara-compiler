@@ -27,6 +27,7 @@ pub mod hook;
 pub mod ops;
 pub mod plug;
 pub mod required;
+pub mod snapshot;
 pub mod tables;
 pub mod text;
 #[cfg(feature = "time")]

@@ -24,7 +24,8 @@
 use std::cell::RefCell;
 #[cfg(target_arch = "wasm32")]
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use num_bigint::BigInt;
 
@@ -32,9 +33,9 @@ use serde_json::Value;
 
 use crate::error::OpError;
 use crate::handles::{FALSE, Handle, Handles, NIL, NO_HANDLE, TRUE};
-use crate::hook::{After, Before, GroupEnter, GroupOutcome, Outcome, Place, Settled};
+use crate::hook::{After, Before, GroupEnter, GroupOutcome, Hook, Outcome, Place, Settled};
 use crate::ops::{self, for_each_operator};
-use crate::value::{self, RMap, RSet, RValue, RVector};
+use crate::value::{self, Deferred, RMap, RSet, RValue, RVector};
 use crate::{plug, required, tables};
 
 /// What is unwinding a program: an error on its way to the nearest `try`, a suspension on
@@ -60,8 +61,10 @@ enum Ticketed {
     /// The plug skipped the effect (`Before::Skipped`).
     Skipped,
     /// Probing checked `before_effect` and required inputs and saw `Before::Run`; ready to
-    /// start in the non-probing pass of this wave, or run directly if ordered.
-    Pending,
+    /// start in the non-probing pass of this wave, or run directly if ordered. Carries the
+    /// `probe_epoch` in which it was last counted so nested probes transitioning into ordered
+    /// passes during an outer probe do not double-count `pending_hits`.
+    Pending(u64),
     /// The plug said to call the import, and the call was not started: the effect has no
     /// way to start, so it is called when its turn comes.
     Deferred,
@@ -71,6 +74,13 @@ enum Ticketed {
     Settled(Answer),
 }
 
+/// Maximum number of tickets kept in `Runtime::tickets` before wave probing yields to
+/// ordered execution, bounding linear memory on long parallel chains.
+const MAX_WAVE_TICKETS: usize = 512;
+
+/// Stop wave probing once `<= 1` branch has pending calls for this many consecutive waves.
+const CONSECUTIVE_SINGLE_BRANCH_LIMIT: u32 = 2;
+
 /// One active wave pass of a parallel form.
 #[derive(Default)]
 struct AheadFrame {
@@ -78,6 +88,8 @@ struct AheadFrame {
     probing: bool,
     /// Set while probing when any branch reaches an unrecorded effect ready to start.
     pending: bool,
+    /// Number of pending unrecorded effects seen during this probe pass (including nested probes).
+    pending_hits: u32,
     /// Tickets started during a non-probing wave pass.
     tickets: Vec<u32>,
 }
@@ -114,14 +126,22 @@ struct Runtime {
     /// Memory owned by a scope, each with how many scopes were open when it was taken: it is
     /// given back when that scope is left or unwound.
     buffers: Vec<(usize, usize, u32)>,
-    /// The ticket table: what a run ahead learned of each effect site, by site and path.
-    tickets: HashMap<(u32, Vec<u32>), Ticketed>,
+    /// The ticket table: what a run ahead learned of each effect site, by site and path,
+    /// tagged with its fork epoch.
+    tickets: HashMap<(u32, Vec<u32>), (u32, Ticketed)>,
+    /// Reverse index from a started ticket ID to its `(site, path)` key in `tickets`.
+    started_by_ticket: HashMap<u32, (u32, Vec<u32>)>,
     /// For each parallel form running its bodies ahead, innermost last: the active wave frame,
     /// so an inner parallel form waits only for its own tickets and respects enclosing probes.
     ahead: Vec<AheadFrame>,
+    /// Consecutive waves with `pending_hits <= 1`, indexed by `ahead` stack depth.
+    wave_single_counts: Vec<u32>,
+    /// Monotonic counter incremented when an outermost probe pass begins, used to deduplicate
+    /// `Pending` hits within the same probe pass.
+    probe_epoch: u64,
     /// What "group enter" answered for a group entered ahead of its turn, by group and path,
-    /// so that the plug is asked once.
-    entered: HashMap<(u32, Vec<u32>), GroupEnter>,
+    /// tagged with its fork epoch so that the plug is asked once.
+    entered: HashMap<(u32, Vec<u32>), (u32, GroupEnter)>,
     /// The tickets a wait is for, and how many of them were handed out by
     /// [`rt_ticket_next`].
     waited: Vec<u32>,
@@ -129,6 +149,95 @@ struct Runtime {
     /// When each deadline around the code running expires, innermost last: the clock's
     /// milliseconds. An inner one is never later than the one around it.
     deadlines: Vec<i64>,
+    /// The values live where the program is suspending, in the order the site's live map
+    /// gives them, while [`rt_branch_capture_slot`] gathers them.
+    capture: Vec<RValue>,
+    /// Why a value could not be gathered, when one could not.
+    capture_refused: Option<String>,
+    /// What was taken where the program suspended (see [`rt_branch_capture_end`]), and the
+    /// address and length of its bytes, which [`rt_snapshot_taken`] points at.
+    snapshot: Option<(Vec<u8>, Box<[u32; 2]>)>,
+    /// The fingerprint of the module running ([`rt_build`]): what a capture is good for.
+    build: Option<String>,
+    /// In-memory branch pairs and cached store `get_pair` results produced during
+    /// `waves_ahead` (`mode == 1`), tagged by fork epoch.
+    wave_pairs: HashMap<(u32, Vec<u32>), (u32, WaveSlot)>,
+    /// Stack of active compiled branches (outermost first, innermost last).
+    branch_stack: Vec<BranchFrame>,
+    /// Lightweight wave stack used by `rt_wave_*` when no plug is present.
+    wave_stack: Vec<WaveFrame>,
+    /// Pending restore payload for the currently entering branch prologue:
+    /// `(prev_deadline_len, BranchRestore)`, consumed by [`rt_branch_restore_done`].
+    branch_restore: Option<(usize, BranchRestore)>,
+    /// Monotonic counter used to assign a unique epoch to each nested `ForkPar`/`ForkEach`.
+    next_fork_epoch: u32,
+    /// Active innermost fork epoch (`0` outside any `ForkPar`/`ForkEach`).
+    current_fork_epoch: u32,
+    /// Stack of active `ForkPar`/`ForkEach` epochs.
+    fork_epochs: Vec<u32>,
+    /// Identified deferred errors created or decoded in ordered mode, by `Deferred.id`.
+    deferred_by_id: HashMap<Rc<str>, Rc<Deferred>>,
+    /// Identified deferred errors decoded during `waves_ahead` (`mode == 1`), isolated from
+    /// `deferred_by_id` so lookahead never mutates ordered state, tagged by fork epoch.
+    wave_deferred_by_id: Vec<(u32, Rc<str>, Rc<Deferred>)>,
+    /// Value returned by an ended child branch when [`rt_branch_enter`] returns `-2`.
+    branch_ended_value: Option<RValue>,
+}
+
+struct WaveFrame {
+    branch_id: u32,
+    prev_deadline_len: usize,
+}
+
+#[derive(Clone, Default)]
+struct WaveSlot {
+    store_checked: Option<Option<Vec<u8>>>,
+    pair: Option<WavePair>,
+}
+
+/// Where a branch stopped in a wave pass (in memory only until ordered commit).
+#[derive(Clone)]
+enum WavePair {
+    Paused {
+        pc: u32,
+        local_path: Vec<u32>,
+        deadlines: Vec<i64>,
+        values: Vec<RValue>,
+        raised_ids: Vec<String>,
+        raised_groups: Vec<bool>,
+    },
+    Ended {
+        value: RValue,
+        raised_ids: Vec<String>,
+    },
+}
+
+/// An open group on the active branch's stack, tracking which deferred errors were created
+/// inside this group vs outside/before it.
+struct GroupFrame {
+    group: u32,
+    created_in_group: Vec<Rc<str>>,
+    raised_ancestor_deferred: bool,
+}
+
+/// What a branch restore holds while jumping O(1) to `pc`.
+struct BranchRestore {
+    local_path: Vec<u32>,
+    deadlines: Vec<i64>,
+    values: VecDeque<RValue>,
+}
+
+/// Per-branch execution state on [`Runtime::branch_stack`].
+struct BranchFrame {
+    branch_id: u32,
+    bp_key: Vec<u8>,
+    branch_frame_path: Option<Rc<str>>,
+    ancestor_ids: Vec<Rc<str>>,
+    raised_ids: Vec<Rc<str>>,
+    prev_deadline_len: usize,
+    open_groups: Vec<GroupFrame>,
+    pending_ended_pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    mode: i32,
 }
 
 impl Runtime {
@@ -191,6 +300,19 @@ fn give(result: Result<RValue, String>) -> Handle {
     })
 }
 
+#[inline(never)]
+fn handle_not_live(h: Handle) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = h;
+        "handle is not live".to_string()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        format!("handle {h} is not live")
+    }
+}
+
 /// The values of `handles`, or the reason one of them is not live.
 fn values(handles: &[Handle]) -> Result<Vec<RValue>, String> {
     with(|runtime| {
@@ -198,7 +320,7 @@ fn values(handles: &[Handle]) -> Result<Vec<RValue>, String> {
             .iter()
             .map(|h| match runtime.handles.get(*h) {
                 Some(value) => Ok(RValue::clone(value)),
-                None => Err(format!("handle {h} is not live")),
+                None => Err(handle_not_live(*h)),
             })
             .collect()
     })
@@ -324,6 +446,9 @@ export! {
 export! {
     /// Release one handle ahead of its scope: the value a loop's iteration replaced.
     fn rt_release(handle: Handle) {
+        if handle == NO_HANDLE {
+            return;
+        }
         with(|runtime| runtime.handles.release(handle));
     }
 }
@@ -439,7 +564,7 @@ export! {
         with(|runtime| match runtime.handles.get(handle) {
             Some(value) => i32::from(value.truthy()),
             None => {
-                runtime.error = Some(format!("handle {handle} is not live"));
+                runtime.error = Some(handle_not_live(handle));
                 0
             }
         })
@@ -484,7 +609,7 @@ export! {
                 }
             },
             None => {
-                runtime.error = Some(format!("handle {collection} is not live"));
+                runtime.error = Some(handle_not_live(collection));
                 NO_HANDLE
             }
         })
@@ -549,7 +674,7 @@ export! {
                 NO_HANDLE
             }
             None => {
-                runtime.error = Some(format!("handle {value} is not live"));
+                runtime.error = Some(handle_not_live(value));
                 NO_HANDLE
             }
         })
@@ -612,7 +737,7 @@ export! {
                 runtime.handles.put(cloned)
             }
             None => {
-                runtime.error = Some(format!("handle {handle} is not live"));
+                runtime.error = Some(handle_not_live(handle));
                 NO_HANDLE
             }
         })
@@ -642,7 +767,7 @@ export! {
             let mut out = Vec::new();
             for &h in handles {
                 let Some(chunk) = runtime.handles.get(h) else {
-                    runtime.error = Some(format!("handle {h} is not live"));
+                    runtime.error = Some(handle_not_live(h));
                     return NO_HANDLE;
                 };
                 match ops::seq_items(chunk, "mapcat") {
@@ -702,11 +827,11 @@ export! {
     fn rt_lookup(collection: Handle, key: Handle, missing: Handle) -> Handle {
         with(|runtime| {
             let Some(coll) = runtime.handles.get(collection) else {
-                runtime.error = Some(format!("handle {collection} is not live"));
+                runtime.error = Some(handle_not_live(collection));
                 return NO_HANDLE;
             };
             let Some(k) = runtime.handles.get(key) else {
-                runtime.error = Some(format!("handle {key} is not live"));
+                runtime.error = Some(handle_not_live(key));
                 return NO_HANDLE;
             };
             match ops::lookup(coll, k) {
@@ -744,6 +869,7 @@ fn error_value(code: &str, message: &str) -> RValue {
 
 /// An error that is only a text, as a value: the text as `message`, no `code`, and the
 /// category `unknown`. A refusal is one, once something catches it or it ends the program.
+#[inline(never)]
 fn refusal_error(reason: &str) -> RValue {
     let mut map = RMap::new();
     let text = |text: &str| RValue::Str(text.to_string().into());
@@ -777,7 +903,16 @@ fn answered(status: i32, bytes: Vec<u8>) -> Answer {
     let outcome = match status {
         0 => {
             let read = serde_json::from_slice::<Value>(&bytes)
-                .map_err(|e| format!("an effect's value is not JSON: {e}"))
+                .map_err(|_e| {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        "an effect's value is not JSON".to_string()
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        format!("an effect's value is not JSON: {_e}")
+                    }
+                })
                 .and_then(|json| value::decode_owned(json).map_err(|e| e.0))
                 .and_then(|v| value::encode_exact_to_string(&v).map_err(|e| e.0));
             match read {
@@ -787,10 +922,16 @@ fn answered(status: i32, bytes: Vec<u8>) -> Answer {
         }
         1 => Outcome::Error(bytes_of_error(&error_of_answer(&bytes))),
         2 => return Answer::NotYet(bytes),
-        other => Outcome::Error(bytes_of_error(&error_value(
-            "EFFECT_STATUS",
-            &format!("an effect's import returned the status {other}"),
-        ))),
+        other => {
+            #[cfg(target_arch = "wasm32")]
+            let msg = {
+                let _ = other;
+                "unexpected effect import status"
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let msg = &format!("an effect's import returned the status {other}");
+            Outcome::Error(bytes_of_error(&error_value("EFFECT_STATUS", msg)))
+        }
     };
     Answer::Outcome(outcome)
 }
@@ -802,13 +943,10 @@ fn read_outcome(bytes: &[u8]) -> Result<RValue, String> {
         .and_then(|json| value::decode_exact_owned(json).map_err(|e| e.0))
 }
 
-/// An error outcome as the value it raises.
 fn error_of_outcome(bytes: &[u8]) -> RValue {
     read_outcome(bytes).unwrap_or_else(|reason| refusal_error(&reason))
 }
 
-/// `error` with the id of the step it came from as `stepId`, where it is a map that has
-/// none: a handler can always ask which step failed.
 fn with_step_id(error: RValue, site: u32) -> RValue {
     let RValue::Map(mut map) = error else {
         return error;
@@ -829,17 +967,28 @@ fn with_step_id(error: RValue, site: u32) -> RValue {
     RValue::Map(map)
 }
 
+fn insertion_sort<T: Ord>(items: &mut [T]) {
+    for i in 1..items.len() {
+        let mut j = i;
+        while j > 0 && items[j] < items[j - 1] {
+            items.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
 /// Uncatchable abort payload for a durable record whose payload fails to decode.
+#[inline(never)]
 fn record_format_abort(message: &str) -> Vec<u8> {
-    serde_json::json!({
-        "code": "RECORD_FORMAT_INCOMPATIBLE",
-        "message": message,
-    })
-    .to_string()
-    .into_bytes()
+    let mut out = String::with_capacity(64 + message.len());
+    out.push_str("{\"code\":\"RECORD_FORMAT_INCOMPATIBLE\",\"message\":");
+    push_json_str(&mut out, message);
+    out.push('}');
+    out.into_bytes()
 }
 
 /// An error value as the embedder is given it, when it ends the program: its JSON.
+#[inline(never)]
 fn json_of_error(error: &RValue) -> Vec<u8> {
     match value::encode_to_string(error) {
         Ok(json) => json.into_bytes(),
@@ -850,6 +999,7 @@ fn json_of_error(error: &RValue) -> Vec<u8> {
 }
 
 /// An error value as the bytes of an outcome: its exact encoding.
+#[inline(never)]
 fn bytes_of_error(error: &RValue) -> Vec<u8> {
     match value::encode_exact_to_string(error) {
         Ok(text) => text.into_bytes(),
@@ -910,16 +1060,22 @@ export! {
             let known = if !runtime.tickets.is_empty() {
                 let key = (site, path_slice.to_vec());
                 if ahead {
-                    runtime.tickets.get(&key).map(|entry| match entry {
+                    runtime.tickets.get_mut(&key).map(|(_, entry)| match entry {
                         Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome.clone())), 0),
                         Ticketed::Skipped => (Some(Answer::Skipped), 0),
                         Ticketed::Settled(Answer::Outcome(outcome)) => {
                             (Some(Answer::Outcome(outcome.clone())), 0)
                         }
-                        Ticketed::Pending => {
+                        Ticketed::Pending(seen_epoch) => {
                             if probing {
+                                let epoch = runtime.probe_epoch;
+                                let fresh_hit = *seen_epoch != epoch;
+                                *seen_epoch = epoch;
                                 if let Some(frame) = runtime.ahead.last_mut() {
                                     frame.pending = true;
+                                    if fresh_hit {
+                                        frame.pending_hits = frame.pending_hits.saturating_add(1);
+                                    }
                                 }
                                 (None, 0)
                             } else {
@@ -932,12 +1088,16 @@ export! {
                         }
                     })
                 } else {
-                    runtime.tickets.remove(&key).map(|entry| match entry {
+                    runtime.tickets.remove(&key).map(|(_, entry)| match entry {
                         Ticketed::Outcome(outcome) => (Some(Answer::Outcome(outcome)), 0),
                         Ticketed::Skipped => (Some(Answer::Skipped), 0),
                         Ticketed::Settled(answer) => (Some(answer), 0),
                         // The call was not made: it is made now, in its turn.
-                        Ticketed::Pending | Ticketed::Deferred | Ticketed::Started(_) => (None, 1),
+                        Ticketed::Pending(_) | Ticketed::Deferred => (None, 1),
+                        Ticketed::Started(t) => {
+                            runtime.started_by_ticket.remove(&t);
+                            (None, 1)
+                        }
                     })
                 }
             } else {
@@ -957,14 +1117,14 @@ export! {
                 let input_val = runtime
                     .handles
                     .get(input)
-                    .ok_or_else(|| refused(format!("handle {input} is not live")))?;
+                    .ok_or_else(|| refusal_error(&handle_not_live(input)))?;
                 let mut buf = String::from("{\"input\":");
                 value::encode_into(&mut buf, input_val).map_err(|e| refused(e.0))?;
                 if options != NO_HANDLE {
                     let options_val = runtime
                         .handles
                         .get(options)
-                        .ok_or_else(|| refused(format!("handle {options} is not live")))?;
+                        .ok_or_else(|| refusal_error(&handle_not_live(options)))?;
                     buf.push_str(",\"options\":");
                     value::encode_into(&mut buf, options_val).map_err(|e| refused(e.0))?;
                 }
@@ -1046,9 +1206,16 @@ export! {
                     // branches in the wave have been checked without aborting.
                     let key = (site, path.clone());
                     with(|runtime| {
-                        runtime.tickets.insert(key, Ticketed::Pending);
+                        let epoch = runtime.probe_epoch;
+                        let ep = runtime.current_fork_epoch;
+                        if let Some((_, Ticketed::Started(old))) =
+                            runtime.tickets.insert(key, (ep, Ticketed::Pending(epoch)))
+                        {
+                            runtime.started_by_ticket.remove(&old);
+                        }
                         if let Some(frame) = runtime.ahead.last_mut() {
                             frame.pending = true;
+                            frame.pending_hits = frame.pending_hits.saturating_add(1);
                         }
                     });
                     (None, 0)
@@ -1064,6 +1231,12 @@ export! {
                     Outcome::Error(bytes) => ("error", bytes),
                 };
                 if let Err(reason) = read_outcome(bytes) {
+                    #[cfg(target_arch = "wasm32")]
+                    let payload = {
+                        let _ = (what, reason);
+                        record_format_abort("a recorded effect does not read")
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
                     let payload = record_format_abort(&format!(
                         "a recorded effect's {what} does not read: {reason}"
                     ));
@@ -1076,9 +1249,10 @@ export! {
                 if ahead {
                     let key = (site, path.clone());
                     with(|runtime| {
+                        let ep = runtime.current_fork_epoch;
                         runtime
                             .tickets
-                            .insert(key, Ticketed::Outcome(outcome.clone()));
+                            .insert(key, (ep, Ticketed::Outcome(outcome.clone())));
                     });
                 }
                 (Some(Answer::Outcome(outcome)), 0)
@@ -1087,7 +1261,8 @@ export! {
                 if ahead {
                     let key = (site, path.clone());
                     with(|runtime| {
-                        runtime.tickets.insert(key, Ticketed::Skipped);
+                        let ep = runtime.current_fork_epoch;
+                        runtime.tickets.insert(key, (ep, Ticketed::Skipped));
                     });
                 }
                 (Some(Answer::Skipped), 0)
@@ -1262,7 +1437,14 @@ export! {
     fn rt_effect_started(ticket: u32) {
         with(|runtime| {
             if let Some(call) = &runtime.call {
-                runtime.tickets.insert((call.site, call.path.clone()), Ticketed::Started(ticket));
+                let key = (call.site, call.path.clone());
+                let ep = runtime.current_fork_epoch;
+                if let Some((_, Ticketed::Started(old))) =
+                    runtime.tickets.insert(key.clone(), (ep, Ticketed::Started(ticket)))
+                {
+                    runtime.started_by_ticket.remove(&old);
+                }
+                runtime.started_by_ticket.insert(ticket, key);
                 if let Some(wave) = runtime.ahead.last_mut() {
                     wave.tickets.push(ticket);
                 }
@@ -1276,7 +1458,13 @@ export! {
     fn rt_effect_deferred() {
         with(|runtime| {
             if let Some(call) = &runtime.call {
-                runtime.tickets.insert((call.site, call.path.clone()), Ticketed::Deferred);
+                let key = (call.site, call.path.clone());
+                let ep = runtime.current_fork_epoch;
+                if let Some((_, Ticketed::Started(old))) =
+                    runtime.tickets.insert(key, (ep, Ticketed::Deferred))
+                {
+                    runtime.started_by_ticket.remove(&old);
+                }
             }
         });
     }
@@ -1288,10 +1476,15 @@ export! {
     /// pending calls are started.
     fn rt_ahead_begin(probing: i32) {
         with(|runtime| {
-            let probing = probing != 0 || runtime.is_probing();
+            let outer_probing = runtime.is_probing();
+            let probing = probing != 0 || outer_probing;
+            if probing && !outer_probing {
+                runtime.probe_epoch = runtime.probe_epoch.wrapping_add(1);
+            }
             runtime.ahead.push(AheadFrame {
                 probing,
                 pending: false,
+                pending_hits: 0,
                 tickets: Vec::new(),
             });
         });
@@ -1321,36 +1514,73 @@ export! {
     fn rt_ahead_end() -> u32 {
         with(|runtime| {
             let frame = runtime.ahead.pop().unwrap_or_default();
+            let depth = runtime.ahead.len();
+            let reset_single = |counts: &mut Vec<u32>| {
+                if let Some(count) = counts.get_mut(depth) {
+                    *count = 0;
+                }
+            };
             if matches!(runtime.raised, Some(Raised::Aborted(_))) {
                 runtime.waited.clear();
                 runtime.taken = 0;
+                reset_single(&mut runtime.wave_single_counts);
                 return 0;
             }
             if frame.probing {
-                if frame.pending {
-                    if let Some(outer) = runtime.ahead.last_mut()
-                        && outer.probing
-                    {
-                        outer.pending = true;
+                if let Some(outer) = runtime.ahead.last_mut()
+                    && outer.probing
+                {
+                    outer.pending |= frame.pending;
+                    outer.pending_hits = outer.pending_hits.saturating_add(frame.pending_hits);
+                    return 0;
+                }
+                if frame.pending_hits == 0 || !frame.pending {
+                    reset_single(&mut runtime.wave_single_counts);
+                    return 0;
+                }
+                if runtime.tickets.len() >= MAX_WAVE_TICKETS {
+                    reset_single(&mut runtime.wave_single_counts);
+                    return 0;
+                }
+                if frame.pending_hits <= 1 {
+                    if runtime.wave_single_counts.len() <= depth {
+                        runtime.wave_single_counts.resize(depth + 1, 0);
+                    }
+                    runtime.wave_single_counts[depth] =
+                        runtime.wave_single_counts[depth].saturating_add(1);
+                    if runtime.wave_single_counts[depth] >= CONSECUTIVE_SINGLE_BRANCH_LIMIT {
+                        runtime.wave_single_counts[depth] = 0;
                         return 0;
                     }
                     return 1;
                 }
-                return 0;
+                reset_single(&mut runtime.wave_single_counts);
+                return 1;
             }
-            runtime.waited = frame
-                .tickets
-                .into_iter()
-                .filter(|ticket| {
-                    runtime
-                        .tickets
-                        .values()
-                        .any(|entry| matches!(entry, Ticketed::Started(t) if t == ticket))
-                })
-                .collect();
-            runtime.waited.sort_unstable();
-            runtime.waited.dedup();
+            runtime.waited.clear();
+            for ticket in frame.tickets {
+                if runtime
+                    .started_by_ticket
+                    .get(&ticket)
+                    .and_then(|key| runtime.tickets.get(key))
+                    .is_some_and(|(_, entry)| matches!(entry, Ticketed::Started(t) if *t == ticket))
+                {
+                    runtime.waited.push(ticket);
+                }
+            }
+            insertion_sort(&mut runtime.waited);
+            let mut w = 0usize;
+            for r in 0..runtime.waited.len() {
+                if w == 0 || runtime.waited[r] != runtime.waited[w - 1] {
+                    runtime.waited[w] = runtime.waited[r];
+                    w += 1;
+                }
+            }
+            runtime.waited.truncate(w);
             runtime.taken = 0;
+            if runtime.waited.is_empty() {
+                reset_single(&mut runtime.wave_single_counts);
+            }
             runtime.waited.len() as u32
         })
     }
@@ -1385,11 +1615,11 @@ export! {
         unsafe { rt_free(ptr, len) };
         let answer = answered(status, bytes);
         with(|runtime| {
-            for entry in runtime.tickets.values_mut() {
-                if matches!(entry, Ticketed::Started(started) if *started == ticket) {
-                    *entry = Ticketed::Settled(answer);
-                    break;
-                }
+            if let Some(key) = runtime.started_by_ticket.remove(&ticket)
+                && let Some((_, entry)) = runtime.tickets.get_mut(&key)
+                && matches!(entry, Ticketed::Started(started) if *started == ticket)
+            {
+                *entry = Ticketed::Settled(answer);
             }
         });
     }
@@ -1417,26 +1647,72 @@ export! {
     }
 }
 
+fn take_deferrable_error(runtime: &mut Runtime) -> Option<RValue> {
+    match runtime.raised.take() {
+        Some(Raised::Error(error)) => {
+            runtime.error = None;
+            Some(error)
+        }
+        Some(other) => {
+            runtime.raised = Some(other);
+            None
+        }
+        None => runtime.error.take().map(|reason| refusal_error(&reason)),
+    }
+}
+
+export! {
+    /// Catch a failure unwinding from a `future` branch in plain (no-plug) mode without
+    /// pulling durable id maps into plain runtime modules.
+    fn rt_wave_defer_error() -> Handle {
+        with(|runtime| {
+            let Some(error) = take_deferrable_error(runtime) else {
+                return NO_HANDLE;
+            };
+            runtime
+                .handles
+                .put(RValue::DeferredError(Deferred::shared(error, false)))
+        })
+    }
+}
+
 export! {
     /// Catch a failure unwinding from a `future` branch and wrap it in an unconstructible
     /// [`RValue::DeferredError`], to be raised when `@future` is dereferenced.
+    /// Attaches the failing branch's key (`branch_frame_path`) as `Deferred.id` and
+    /// registers it in `deferred_by_id` (in ordered mode) so descendant branches can
+    /// reference it by id without payload duplication.
     /// Gives [`NO_HANDLE`] for a suspension or abort, which must not be deferred.
     fn rt_defer_error() -> Handle {
-        with(|runtime| match runtime.raised.take() {
-            Some(Raised::Error(error)) => {
-                runtime.error = None;
-                runtime.handles.put(RValue::deferred(error))
-            }
-            Some(other) => {
-                runtime.raised = Some(other);
-                NO_HANDLE
-            }
-            None => match runtime.error.take() {
-                Some(reason) => runtime
-                    .handles
-                    .put(RValue::deferred(refusal_error(&reason))),
-                None => NO_HANDLE,
-            },
+        with(|runtime| {
+            let Some(error) = take_deferrable_error(runtime) else {
+                return NO_HANDLE;
+            };
+            let (id, mode) = runtime
+                .branch_stack
+                .last()
+                .map_or((None, 0), |f| (f.branch_frame_path.clone(), f.mode));
+            let ordered = mode == 0 && runtime.ahead.is_empty();
+            let d = match id {
+                Some(id) if ordered => {
+                    let d = Deferred::shared_with_id(Some(Rc::clone(&id)), error, false);
+                    runtime.deferred_by_id.insert(Rc::clone(&id), Rc::clone(&d));
+                    for bframe in &mut runtime.branch_stack {
+                        for gframe in &mut bframe.open_groups {
+                            push_unique_rc(&mut gframe.created_in_group, Rc::clone(&id));
+                        }
+                    }
+                    d
+                }
+                Some(id) => {
+                    let d = Deferred::shared_with_id(Some(Rc::clone(&id)), error, false);
+                    let ep = runtime.current_fork_epoch;
+                    push_wave_deferred(&mut runtime.wave_deferred_by_id, ep, id, Rc::clone(&d));
+                    d
+                }
+                None => Deferred::shared(error, false),
+            };
+            runtime.handles.put(RValue::DeferredError(d))
         })
     }
 }
@@ -1462,15 +1738,19 @@ export! {
         with(|runtime| {
             let text = match (runtime.raised.take(), runtime.error.take()) {
                 (Some(Raised::Suspended(wakes)), _) => {
-                    let wakes = wakes
-                        .iter()
-                        .map(|wake| {
-                            serde_json::from_slice::<Value>(wake).unwrap_or_else(|_| {
-                                Value::String(String::from_utf8_lossy(wake).into_owned())
-                            })
-                        })
-                        .collect();
-                    Value::Array(wakes).to_string().into_bytes()
+                    let mut out = String::from("[");
+                    for (i, wake) in wakes.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        if serde_json::from_slice::<Value>(wake).is_ok() {
+                            out.push_str(&String::from_utf8_lossy(wake));
+                        } else {
+                            push_json_str(&mut out, &String::from_utf8_lossy(wake));
+                        }
+                    }
+                    out.push(']');
+                    out.into_bytes()
                 }
                 (Some(Raised::Aborted(bytes)), _) => {
                     if serde_json::from_slice::<Value>(&bytes).is_ok() {
@@ -1493,17 +1773,20 @@ export! {
 }
 
 export! {
-    /// A body of a parallel form did not finish. When it suspended, keep what would wake it
-    /// and give 1: the form's other bodies still run. When it failed, give 0 and leave the
-    /// error unwinding.
+    /// A body of a parallel form did not finish. When it suspended (or stopped ahead of its
+    /// turn in wave mode), keep what would wake it and give 1: the form's other bodies still
+    /// run. When it failed, give 0 and leave the error unwinding.
     fn rt_suspension_hold() -> i32 {
         with(|runtime| {
             let depth = runtime.handles.depth();
             match runtime.raised.take() {
                 Some(Raised::Suspended(wakes)) => {
-                    runtime.held.extend(wakes.into_iter().map(|w| (depth, w)));
+                    for w in wakes {
+                        runtime.held.push((depth, w));
+                    }
                     1
                 }
+                Some(Raised::Ahead) => 1,
                 other => {
                     runtime.raised = other;
                     0
@@ -1514,22 +1797,1357 @@ export! {
 }
 
 export! {
-    /// A parallel form has run all its bodies and some suspended: the program suspends, with
-    /// what would wake each of them.
+    /// A parallel form has run all its bodies and some suspended (or stopped ahead): the
+    /// program suspends (or stops ahead in wave mode).
     fn rt_suspension_release() {
         with(|runtime| {
             let depth = runtime.handles.depth();
             let mut wakes = Vec::new();
-            runtime.held.retain(|(owner, wake)| {
-                if *owner >= depth {
-                    wakes.push(wake.clone());
-                    false
+            let mut i = 0;
+            while i < runtime.held.len() {
+                if runtime.held[i].0 >= depth {
+                    wakes.push(runtime.held.swap_remove(i).1);
                 } else {
-                    true
+                    i += 1;
+                }
+            }
+            if !runtime.ahead.is_empty() {
+                runtime.raised = Some(Raised::Ahead);
+            } else {
+                runtime.raised = Some(Raised::Suspended(wakes));
+            }
+        });
+    }
+}
+
+export! {
+    /// Whether the program is suspending or stopping ahead in wave mode: 1 when what unwinds
+    /// is a suspension or `Raised::Ahead`.
+    fn rt_suspending() -> i32 {
+        with(|runtime| {
+            i32::from(matches!(
+                runtime.raised,
+                Some(Raised::Suspended(_) | Raised::Ahead)
+            ))
+        })
+    }
+}
+
+export! {
+    /// The fingerprint of the module running, as the compiler wrote it: what was taken where
+    /// the program suspends is good for this module and no other.
+    fn rt_build(ptr: *const u8, len: u32) {
+        // SAFETY: the caller's promise.
+        let build = unsafe { text(ptr, len) }.ok().map(str::to_string);
+        with(|runtime| runtime.build = build);
+    }
+}
+
+export! {
+    /// The address of two 32-bit integers, the address and length of what was taken where
+    /// the program last suspended ([`rt_branch_capture_end`]); 0 when nothing was.
+    fn rt_snapshot_taken() -> *const u32 {
+        with(|runtime| {
+            runtime
+                .snapshot
+                .as_ref()
+                .map_or(std::ptr::null(), |(_, at)| at.as_ptr())
+        })
+    }
+}
+
+/// The program takes other than the capture holds: it was not taken where the program is
+/// going. Abort, rather than run on from state that is not the program's own.
+#[inline(never)]
+fn restore_mismatch(runtime: &mut Runtime) {
+    runtime.branch_restore = None;
+    runtime.raised = Some(Raised::Aborted(
+        br#"{"error":"the program did not take what the capture holds"}"#.to_vec(),
+    ));
+}
+
+// ============================================================================
+// Event Horizon branch pairs and checkpoints
+// ============================================================================
+
+#[inline(never)]
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                out.push_str("\\u00");
+                let hi = (code >> 4) & 0xf;
+                let lo = code & 0xf;
+                out.push(char::from_digit(hi, 16).unwrap_or('0'));
+                out.push(char::from_digit(lo, 16).unwrap_or('0'));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_opt_json_str(out: &mut String, s: Option<&str>) {
+    match s {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline(never)]
+fn push_i64_dec(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    let mut mag = n.unsigned_abs();
+    if mag == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while mag > 0 {
+        i -= 1;
+        buf[i] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    // SAFETY: ASCII digits only.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
+fn push_u32_array(out: &mut String, xs: &[u32]) {
+    out.push('[');
+    for (i, &x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_i64_dec(out, i64::from(x));
+    }
+    out.push(']');
+}
+
+fn push_i64_array(out: &mut String, xs: &[i64]) {
+    out.push('[');
+    for (i, &x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_i64_dec(out, x);
+    }
+    out.push(']');
+}
+
+fn has_id_rc(ids: &[Rc<str>], needle: &str) -> bool {
+    ids.iter().any(|s| &**s == needle)
+}
+
+fn push_unique_rc(ids: &mut Vec<Rc<str>>, id: Rc<str>) {
+    if !has_id_rc(ids, &id) {
+        ids.push(id);
+    }
+}
+
+fn push_wave_deferred(
+    list: &mut Vec<(u32, Rc<str>, Rc<Deferred>)>,
+    ep: u32,
+    id: Rc<str>,
+    d: Rc<Deferred>,
+) {
+    for (slot_ep, existing_id, existing_d) in list.iter_mut() {
+        if **existing_id == *id {
+            *slot_ep = ep;
+            *existing_d = d;
+            return;
+        }
+    }
+    list.push((ep, id, d));
+}
+
+fn push_raised_field(out: &mut String, raised_ids: &[Rc<str>]) {
+    if raised_ids.is_empty() {
+        return;
+    }
+    let mut raised: Vec<&str> = raised_ids.iter().map(|s| &**s).collect();
+    insertion_sort(&mut raised);
+    out.push_str(",\"raised\":[");
+    for (i, id) in raised.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, id);
+    }
+    out.push(']');
+}
+
+fn push_pair_header(
+    out: &mut String,
+    build: Option<&str>,
+    branch_id: u32,
+    pc: u32,
+    local_path: &[u32],
+) {
+    out.push_str("{\"build\":");
+    push_opt_json_str(out, build);
+    out.push_str(",\"branch\":");
+    push_i64_dec(out, i64::from(branch_id));
+    out.push_str(",\"pc\":");
+    push_i64_dec(out, i64::from(pc));
+    out.push_str(",\"path\":");
+    push_u32_array(out, local_path);
+}
+
+#[inline(never)]
+fn restore_paused_branch(
+    runtime: &mut Runtime,
+    branch_id: u32,
+    pc: u32,
+    local_path: Vec<u32>,
+    deadlines: Vec<i64>,
+    values: Vec<RValue>,
+    (raised_ids, raised_groups): (&[String], &[bool]),
+) -> i32 {
+    let meta = tables::with(|t| {
+        t.branch(branch_id)
+            .filter(|b| pc < b.num_states)
+            .and_then(|b| b.states.get(&pc))
+            .map(|s| (s.open_groups.clone(), s.deadline_depth))
+    });
+    let Some((open_groups, deadline_depth)) = meta else {
+        return -1;
+    };
+    if deadlines.len() != deadline_depth as usize
+        || (!raised_groups.is_empty() && raised_groups.len() != open_groups.len())
+    {
+        return -1;
+    }
+    let mut prev_dl = runtime.deadlines.len();
+    if let Some(frame) = runtime.branch_stack.last_mut() {
+        prev_dl = frame.prev_deadline_len;
+        for (idx, gid) in open_groups.into_iter().rev().enumerate() {
+            frame.open_groups.push(GroupFrame {
+                group: gid,
+                created_in_group: Vec::new(),
+                raised_ancestor_deferred: raised_groups.get(idx).copied().unwrap_or(false),
+            });
+        }
+        for id in raised_ids {
+            push_unique_rc(&mut frame.raised_ids, Rc::from(id.as_str()));
+        }
+    }
+    runtime.branch_restore = Some((
+        prev_dl,
+        BranchRestore {
+            local_path,
+            deadlines,
+            values: values.into(),
+        },
+    ));
+    pc as i32
+}
+
+fn propagate_raised_to_parent(branch_stack: &mut [BranchFrame], raised_ids: Vec<Rc<str>>) {
+    if let Some(parent) = branch_stack.last_mut() {
+        for id in raised_ids {
+            if has_id_rc(&parent.ancestor_ids, &id) {
+                push_unique_rc(&mut parent.raised_ids, id);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn encode_with_vec_ancestors(values: &[RValue], ancestors: &[Rc<str>]) -> Result<Value, String> {
+    let anc_set: HashSet<Rc<str>> = ancestors.iter().cloned().collect();
+    crate::snapshot::encode_with_ancestors(values, &anc_set).map_err(|e| e.to_string())
+}
+
+fn json_u32(v: &Value, key: &str) -> Option<u32> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn clear_root_durable_state(runtime: &mut Runtime) {
+    runtime.branch_stack.clear();
+    runtime.wave_pairs.clear();
+    runtime.deferred_by_id.clear();
+    runtime.wave_deferred_by_id.clear();
+    runtime.fork_epochs.clear();
+    runtime.current_fork_epoch = 0;
+}
+
+fn branch_pair_key(branch_id: u32, path_slice: &[u32]) -> Option<Vec<u8>> {
+    let branch_info = tables::with(|t| t.branch(branch_id).map(|m| (m.group, m.is_each_item)));
+    if let Some((group, is_each_item)) = branch_info {
+        let key = if is_each_item {
+            let (&item_idx, parent_path) = path_slice.split_last()?;
+            tables::with_keys(|t| {
+                runtara_durable_keys::pair_key(group, parent_path, Some(item_idx), t)
+            })
+        } else {
+            tables::with_keys(|t| runtara_durable_keys::pair_key(group, path_slice, None, t))
+        };
+        key.ok().map(|k| k.to_string().into_bytes())
+    } else if branch_id == 0 && path_slice.is_empty() {
+        tables::with_keys(|t| runtara_durable_keys::pair_key(None, &[], None, t))
+            .ok()
+            .map(|k| k.to_string().into_bytes())
+    } else {
+        None
+    }
+}
+
+fn mark_group_frames_raised(branch_stack: &mut [BranchFrame], id: &str) {
+    for bframe in branch_stack {
+        for gframe in &mut bframe.open_groups {
+            if !has_id_rc(&gframe.created_in_group, id) {
+                gframe.raised_ancestor_deferred = true;
+            }
+        }
+    }
+}
+
+fn parse_u32_array(value: Option<&Value>) -> Option<Vec<u32>> {
+    let arr = value?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        out.push(u32::try_from(v.as_u64()?).ok()?);
+    }
+    Some(out)
+}
+
+fn parse_i64_array(value: Option<&Value>) -> Option<Vec<i64>> {
+    let arr = value?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        out.push(v.as_i64()?);
+    }
+    Some(out)
+}
+
+fn parse_bool_array(value: Option<&Value>) -> Option<Vec<bool>> {
+    let Some(val) = value else {
+        return Some(Vec::new());
+    };
+    let arr = val.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        out.push(v.as_bool()?);
+    }
+    Some(out)
+}
+
+fn parse_raised_array(value: Option<&Value>) -> Option<Vec<String>> {
+    let Some(val) = value else {
+        return Some(Vec::new());
+    };
+    let arr = val.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        out.push(v.as_str()?.to_string());
+    }
+    Some(out)
+}
+
+#[inline(never)]
+fn decode_pair_values(
+    runtime: &mut Runtime,
+    snapshot_json: &Value,
+    mode: i32,
+) -> Option<Vec<RValue>> {
+    if mode == 0 {
+        crate::snapshot::decode_with_ancestors(snapshot_json, &mut runtime.deferred_by_id).ok()
+    } else {
+        let mut map = runtime.deferred_by_id.clone();
+        for (_, k, v) in &runtime.wave_deferred_by_id {
+            map.entry(Rc::clone(k)).or_insert_with(|| Rc::clone(v));
+        }
+        let vals = crate::snapshot::decode_with_ancestors(snapshot_json, &mut map).ok()?;
+        let ep = runtime.current_fork_epoch;
+        for (k, v) in map {
+            if !runtime.deferred_by_id.contains_key(&k) {
+                push_wave_deferred(&mut runtime.wave_deferred_by_id, ep, k, v);
+            }
+        }
+        Some(vals)
+    }
+}
+
+fn push_branch_frame(runtime: &mut Runtime, branch_id: u32, bp_key: Vec<u8>, mode: i32) {
+    let ancestor_ids = if branch_id == 0 {
+        Vec::new()
+    } else {
+        let mut ids = runtime
+            .branch_stack
+            .last()
+            .map(|p| p.ancestor_ids.clone())
+            .unwrap_or_default();
+        for k in runtime.deferred_by_id.keys() {
+            push_unique_rc(&mut ids, Rc::clone(k));
+        }
+        if mode == 1 {
+            for (_, k, _) in &runtime.wave_deferred_by_id {
+                push_unique_rc(&mut ids, Rc::clone(k));
+            }
+        }
+        ids
+    };
+    let prev_deadline_len = runtime.deadlines.len();
+    let branch_frame_path = std::str::from_utf8(&bp_key)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(Rc::from);
+    runtime.branch_stack.push(BranchFrame {
+        branch_id,
+        bp_key,
+        branch_frame_path,
+        ancestor_ids,
+        raised_ids: Vec::new(),
+        prev_deadline_len,
+        open_groups: Vec::new(),
+        pending_ended_pairs: Vec::new(),
+        mode,
+    });
+}
+
+fn enter_branch_wave_pair(
+    runtime: &mut Runtime,
+    branch_id: u32,
+    path_slice: &[u32],
+) -> Option<i32> {
+    let key = (branch_id, path_slice.to_vec());
+    let wp = runtime.wave_pairs.get(&key)?.1.pair.clone()?;
+    match wp {
+        WavePair::Ended { value, raised_ids } => {
+            if branch_id == 0 {
+                return Some(-1);
+            }
+            if let Some(frame) = runtime.branch_stack.pop() {
+                runtime.deadlines.truncate(frame.prev_deadline_len);
+            }
+            let rcs: Vec<Rc<str>> = raised_ids.into_iter().map(Rc::from).collect();
+            propagate_raised_to_parent(&mut runtime.branch_stack, rcs);
+            runtime.branch_ended_value = Some(value);
+            Some(-2)
+        }
+        WavePair::Paused {
+            pc,
+            local_path,
+            deadlines,
+            values,
+            raised_ids,
+            raised_groups,
+        } => Some(restore_paused_branch(
+            runtime,
+            branch_id,
+            pc,
+            local_path,
+            deadlines,
+            values,
+            (&raised_ids, &raised_groups),
+        )),
+    }
+}
+
+fn capture_wave_pair_common(
+    runtime: &mut Runtime,
+    branch_id: u32,
+    path_slice: &[u32],
+    local_path_len: u32,
+    pc: u32,
+    deadline_depth: u32,
+    frame_info: (usize, Vec<String>, Vec<bool>),
+) {
+    let local_start = path_slice.len().saturating_sub(local_path_len as usize);
+    let (branch_path, local_path) = path_slice.split_at(local_start);
+    let (prev_dl, raised_ids, raised_groups) = frame_info;
+    let values = std::mem::take(&mut runtime.capture);
+    let refused = runtime.capture_refused.take().is_some();
+    let branch_deadlines = &runtime.deadlines[prev_dl.min(runtime.deadlines.len())..];
+    let key = (branch_id, branch_path.to_vec());
+    if refused || branch_deadlines.len() != deadline_depth as usize {
+        if let Some((_, slot)) = runtime.wave_pairs.get_mut(&key) {
+            slot.pair = None;
+        }
+        return;
+    }
+    let ep = runtime.current_fork_epoch;
+    let paused = WavePair::Paused {
+        pc,
+        local_path: local_path.to_vec(),
+        deadlines: branch_deadlines.to_vec(),
+        values,
+        raised_ids,
+        raised_groups,
+    };
+    let entry = runtime
+        .wave_pairs
+        .entry(key)
+        .or_insert_with(|| (ep, WaveSlot::default()));
+    entry.0 = ep;
+    entry.1.pair = Some(paused);
+}
+
+export! {
+    /// Lightweight in-memory wave-mode branch entry used when no plug is present.
+    fn rt_wave_enter(
+        branch_id: u32,
+        path_ptr: *const u32,
+        path_len: u32,
+        mode: i32
+    ) -> i32 {
+        // SAFETY: the caller's promise.
+        let path_slice = unsafe { slice(path_ptr, path_len) };
+        with(|runtime| {
+            let prev_deadline_len = runtime.deadlines.len();
+            runtime.branch_restore = None;
+            runtime.wave_stack.push(WaveFrame {
+                branch_id,
+                prev_deadline_len,
+            });
+            if mode == 0 {
+                runtime.wave_pairs.remove(&(branch_id, path_slice.to_vec()));
+            } else if mode == 1
+                && let Some(wp) = runtime
+                    .wave_pairs
+                    .get(&(branch_id, path_slice.to_vec()))
+                    .and_then(|(_, slot)| slot.pair.clone())
+            {
+                match wp {
+                    WavePair::Ended { value, .. } => {
+                        if branch_id == 0 {
+                            return -1;
+                        }
+                        runtime.wave_stack.pop();
+                        runtime.deadlines.truncate(prev_deadline_len);
+                        runtime.branch_ended_value = Some(value);
+                        return -2;
+                    }
+                    WavePair::Paused {
+                        pc,
+                        local_path,
+                        deadlines,
+                        values,
+                        ..
+                    } => {
+                        runtime.branch_restore = Some((
+                            prev_deadline_len,
+                            BranchRestore {
+                                local_path,
+                                deadlines,
+                                values: values.into(),
+                            },
+                        ));
+                        return pc as i32;
+                    }
+                }
+            }
+            -1
+        })
+    }
+}
+
+export! {
+    /// Lightweight in-memory wave-mode branch capture finalization (no plug).
+    fn rt_wave_capture_end(
+        branch_id: u32,
+        pc: u32,
+        path_ptr: *const u32,
+        path_len: u32,
+        local_path_len: u32,
+        deadline_depth: u32,
+        mode: i32
+    ) {
+        // SAFETY: the caller's promise.
+        let path_slice = unsafe { slice(path_ptr, path_len) };
+        with(|runtime| {
+            if mode == 1 {
+                let prev_dl = runtime
+                    .wave_stack
+                    .iter()
+                    .rposition(|f| f.branch_id == branch_id)
+                    .map_or(0, |idx| runtime.wave_stack[idx].prev_deadline_len);
+                capture_wave_pair_common(
+                    runtime,
+                    branch_id,
+                    path_slice,
+                    local_path_len,
+                    pc,
+                    deadline_depth,
+                    (prev_dl, Vec::new(), Vec::new()),
+                );
+            } else {
+                runtime.capture.clear();
+                runtime.capture_refused = None;
+            }
+        });
+    }
+}
+
+export! {
+    /// Lightweight in-memory wave-mode branch completion (no plug).
+    fn rt_wave_end(
+        branch_id: u32,
+        path_ptr: *const u32,
+        path_len: u32,
+        val_handle: Handle,
+        mode: i32
+    ) {
+        // SAFETY: the caller's promise.
+        let path_slice = unsafe { slice(path_ptr, path_len) };
+        with(|runtime| {
+            let Some(frame) = runtime.wave_stack.pop() else {
+                if branch_id == 0 && mode == 0 {
+                    runtime.wave_pairs.clear();
+                    runtime.fork_epochs.clear();
+                    runtime.current_fork_epoch = 0;
+                }
+                return;
+            };
+            runtime.deadlines.truncate(frame.prev_deadline_len);
+            if branch_id > 0
+                && mode == 1
+                && let Some(val) = runtime.handles.get(val_handle).cloned()
+            {
+                let key = (branch_id, path_slice.to_vec());
+                let ep = runtime.current_fork_epoch;
+                let ended = WavePair::Ended {
+                    value: val,
+                    raised_ids: Vec::new(),
+                };
+                let entry = runtime
+                    .wave_pairs
+                    .entry(key)
+                    .or_insert_with(|| (ep, WaveSlot::default()));
+                entry.0 = ep;
+                entry.1.pair = Some(ended);
+            }
+            if branch_id == 0 && mode == 0 {
+                runtime.wave_stack.clear();
+                runtime.wave_pairs.clear();
+                runtime.fork_epochs.clear();
+                runtime.current_fork_epoch = 0;
+            }
+        });
+    }
+}
+
+export! {
+    /// Leave the active wave branch on suspension or uncaught error unwind (no plug).
+    fn rt_wave_leave(mode: i32) {
+        with(|runtime| {
+            runtime.branch_restore = None;
+            let Some(frame) = runtime.wave_stack.pop() else {
+                return;
+            };
+            runtime.deadlines.truncate(frame.prev_deadline_len);
+            if frame.branch_id == 0 && mode == 0 {
+                runtime.wave_stack.clear();
+                runtime.wave_pairs.clear();
+                runtime.fork_epochs.clear();
+                runtime.current_fork_epoch = 0;
+            }
+        });
+    }
+}
+
+export! {
+    /// Begin a `ForkPar`/`ForkEach` wave scope so nested forks clean up only their own
+    /// wave/ahead entries without leaking or clobbering enclosing siblings.
+    fn rt_ahead_fork_enter() {
+        with(|runtime| {
+            runtime.next_fork_epoch = runtime.next_fork_epoch.wrapping_add(1);
+            if runtime.next_fork_epoch == 0 {
+                runtime.next_fork_epoch = 1;
+            }
+            let ep = runtime.next_fork_epoch;
+            runtime.fork_epochs.push(ep);
+            runtime.current_fork_epoch = ep;
+        });
+    }
+}
+
+fn clear_fork_scope(runtime: &mut Runtime, mode: i32, suspend: i32, durable: bool) {
+    let ep_opt = runtime.fork_epochs.pop();
+    let parent_ep = runtime.fork_epochs.last().copied().unwrap_or(0);
+    runtime.current_fork_epoch = parent_ep;
+    if suspend != 0 && mode != 0 {
+        if runtime.fork_epochs.is_empty() {
+            runtime.wave_single_counts.clear();
+        }
+        return;
+    }
+    if mode == 0
+        && suspend == 0
+        && durable
+        && runtime.ahead.is_empty()
+        && let Some(frame) = runtime.branch_stack.last_mut()
+    {
+        frame.pending_ended_pairs.clear();
+    }
+    let Some(ep) = ep_opt else {
+        if mode == 0 {
+            runtime.tickets.clear();
+            runtime.started_by_ticket.clear();
+        } else {
+            runtime.tickets.retain(|_, (_, t)| {
+                matches!(
+                    t,
+                    Ticketed::Started(_) | Ticketed::Settled(_) | Ticketed::Deferred
+                )
+            });
+            runtime
+                .started_by_ticket
+                .retain(|_, key| runtime.tickets.contains_key(key));
+        }
+        runtime.wave_pairs.clear();
+        if durable {
+            runtime.entered.clear();
+            runtime.wave_deferred_by_id.clear();
+        }
+        runtime.wave_single_counts.clear();
+        return;
+    };
+
+    runtime.tickets.retain(|_, (e, entry)| {
+        if *e < ep {
+            return true;
+        }
+        if mode != 0
+            && matches!(
+                entry,
+                Ticketed::Started(_) | Ticketed::Settled(_) | Ticketed::Deferred
+            )
+        {
+            *e = parent_ep;
+            return true;
+        }
+        if let Ticketed::Started(t) = entry {
+            runtime.started_by_ticket.remove(t);
+        }
+        false
+    });
+    runtime.wave_pairs.retain(|_, (e, _)| *e < ep);
+    if durable {
+        runtime.entered.retain(|_, (e, _)| *e < ep);
+        runtime.wave_deferred_by_id.retain(|(e, _, _)| *e < ep);
+    }
+    if runtime.fork_epochs.is_empty() {
+        runtime.wave_single_counts.clear();
+    }
+}
+
+export! {
+    /// Clear wave-ahead state in plain (no-plug) mode for the current fork scope.
+    fn rt_wave_ahead_clear(mode: i32, suspend: i32) {
+        with(|runtime| clear_fork_scope(runtime, mode, suspend, false));
+    }
+}
+
+export! {
+    /// Enter compiled branch `branch_id` at `path` in `mode` (`0 = ordered`, `1 = ahead`).
+    ///
+    /// Returns:
+    /// - `-2` when a valid ended pair exists for this child branch (value in [`rt_branch_ended_value`]);
+    /// - `pc >= 0` when a valid non-stale paused pair exists for this branch;
+    /// - `-1` when no usable pair exists (start from `pc = 0`).
+    fn rt_branch_enter(
+        branch_id: u32,
+        path_ptr: *const u32,
+        path_len: u32,
+        mode: i32
+    ) -> i32 {
+        // SAFETY: the caller's promise.
+        let path_slice = unsafe { slice(path_ptr, path_len) };
+        let path_vec = path_slice.to_vec();
+        let bp_key = branch_pair_key(branch_id, path_slice);
+        if mode == 1
+            && let Some(res) = with(|runtime| {
+                let key_bytes = bp_key.clone().unwrap_or_default();
+                runtime.branch_restore = None;
+                push_branch_frame(runtime, branch_id, key_bytes, mode);
+                enter_branch_wave_pair(runtime, branch_id, path_slice)
+            })
+        {
+            return res;
+        }
+        let pair_bytes = bp_key.as_ref().and_then(|key| {
+            let cached = with(|runtime| {
+                if mode == 1 {
+                    runtime
+                        .wave_pairs
+                        .get(&(branch_id, path_vec.clone()))
+                        .and_then(|(_, slot)| slot.store_checked.clone())
+                } else {
+                    runtime
+                        .wave_pairs
+                        .remove(&(branch_id, path_vec.clone()))
+                        .and_then(|(_, slot)| slot.store_checked)
                 }
             });
-            runtime.raised = Some(Raised::Suspended(wakes));
+            if let Some(hit) = cached {
+                return hit;
+            }
+            let fetched =
+                plug::with_hook(|hook| hook.and_then(|h| h.get_pair(key, path_slice)));
+            if mode == 1 {
+                with(|runtime| {
+                    let ep = runtime.current_fork_epoch;
+                    let entry = runtime
+                        .wave_pairs
+                        .entry((branch_id, path_vec.clone()))
+                        .or_insert_with(|| (ep, WaveSlot::default()));
+                    entry.0 = ep;
+                    entry.1.store_checked = Some(fetched.clone());
+                });
+            }
+            fetched
         });
+
+        with(|runtime| {
+            if mode != 1 || runtime.branch_stack.last().is_none_or(|f| f.branch_id != branch_id) {
+                runtime.branch_restore = None;
+                let key_bytes = bp_key.unwrap_or_default();
+                push_branch_frame(runtime, branch_id, key_bytes, mode);
+            }
+            let prev_deadline_len = runtime
+                .branch_stack
+                .last()
+                .map_or(runtime.deadlines.len(), |f| f.prev_deadline_len);
+
+            let Some(bytes) = pair_bytes else {
+                return -1;
+            };
+            let Ok(taken) = serde_json::from_slice::<Value>(&bytes) else {
+                return -1;
+            };
+            let taken_by = taken.get("build").and_then(Value::as_str);
+            if taken_by.is_none() || taken_by != runtime.build.as_deref() {
+                return -1;
+            }
+
+            if let Some(ended_json) = taken.get("ended") {
+                if branch_id == 0 {
+                    return -1;
+                }
+                let Some(raised_list) = parse_raised_array(taken.get("raised")) else {
+                    return -1;
+                };
+                let Some(mut vals) = decode_pair_values(runtime, ended_json, mode) else {
+                    return -1;
+                };
+                if vals.len() != 1 {
+                    return -1;
+                }
+                let val = vals.pop().expect("len == 1");
+                runtime.branch_stack.pop();
+                runtime.deadlines.truncate(prev_deadline_len);
+                if mode == 0 {
+                    crate::snapshot::apply_raised(&raised_list, &runtime.deferred_by_id);
+                    for id in &raised_list {
+                        mark_group_frames_raised(&mut runtime.branch_stack, id);
+                    }
+                }
+                let rcs: Vec<Rc<str>> = raised_list.into_iter().map(Rc::from).collect();
+                propagate_raised_to_parent(&mut runtime.branch_stack, rcs);
+                runtime.branch_ended_value = Some(val);
+                return -2;
+            }
+
+            let Some(branch) = json_u32(&taken, "branch") else {
+                return -1;
+            };
+            if branch != branch_id {
+                return -1;
+            }
+            let Some(pc) = json_u32(&taken, "pc") else {
+                return -1;
+            };
+            let Some(local_path) = parse_u32_array(taken.get("path")) else {
+                return -1;
+            };
+            let Some(deadlines) = parse_i64_array(taken.get("deadlines")) else {
+                return -1;
+            };
+            let Some(raised_list) = parse_raised_array(taken.get("raised")) else {
+                return -1;
+            };
+            let Some(raised_groups) = parse_bool_array(taken.get("raisedGroups")) else {
+                return -1;
+            };
+            let Some(values_json) = taken.get("values") else {
+                return -1;
+            };
+            let Some(decoded_vals) = decode_pair_values(runtime, values_json, mode) else {
+                return -1;
+            };
+
+            let res = restore_paused_branch(
+                runtime,
+                branch_id,
+                pc,
+                local_path,
+                deadlines,
+                decoded_vals,
+                (&raised_list, &raised_groups),
+            );
+            if res >= 0 && mode == 0 {
+                crate::snapshot::apply_raised(&raised_list, &runtime.deferred_by_id);
+                for id in &raised_list {
+                    mark_group_frames_raised(&mut runtime.branch_stack, id);
+                }
+            }
+            res
+        })
+    }
+}
+
+export! {
+    /// Take the value of an ended child branch restored by [`rt_branch_enter`] (`-2`).
+    fn rt_branch_ended_value() -> Handle {
+        with(|runtime| match runtime.branch_ended_value.take() {
+            Some(value) => runtime.handles.put(value),
+            None => {
+                restore_mismatch(runtime);
+                NO_HANDLE
+            }
+        })
+    }
+}
+
+export! {
+    /// Pop the next restored live-slot value for the active branch.
+    fn rt_branch_restore_slot() -> Handle {
+        with(|runtime| {
+            let next = runtime
+                .branch_restore
+                .as_mut()
+                .and_then(|(_, r)| r.values.pop_front());
+            match next {
+                Some(value) => runtime.handles.put(value),
+                None => {
+                    restore_mismatch(runtime);
+                    NO_HANDLE
+                }
+            }
+        })
+    }
+}
+
+export! {
+    /// Pop the next restored sequential-each item vector into `handles[0..room]`.
+    fn rt_branch_restore_items(handles: *mut Handle, room: u32) -> u32 {
+        with(|runtime| {
+            let next = runtime
+                .branch_restore
+                .as_mut()
+                .and_then(|(_, r)| r.values.pop_front());
+            let items = match next {
+                Some(RValue::Vector(items)) if items.len() <= room as usize => items,
+                _ => {
+                    restore_mismatch(runtime);
+                    return u32::MAX;
+                }
+            };
+            for (i, item) in items.iter().enumerate() {
+                let handle = runtime.handles.put(item.clone());
+                // SAFETY: caller guarantees `room` writable `Handle` slots at `handles`.
+                unsafe { *handles.add(i) = handle };
+            }
+            items.len() as u32
+        })
+    }
+}
+
+export! {
+    /// Read entry `at` of the active branch's restored branch-local path.
+    fn rt_branch_restore_pass(at: u32) -> u32 {
+        with(|runtime| {
+            runtime
+                .branch_restore
+                .as_ref()
+                .and_then(|(_, r)| r.local_path.get(at as usize).copied())
+                .unwrap_or(0)
+        })
+    }
+}
+
+export! {
+    /// Validate and restore the active branch's deadlines (`expected_depth` entries).
+    fn rt_branch_restore_deadlines(expected_depth: u32) -> i32 {
+        with(|runtime| {
+            let matches = runtime
+                .branch_restore
+                .as_ref()
+                .filter(|(_, r)| r.deadlines.len() == expected_depth as usize)
+                .map(|(_, r)| r.deadlines.clone());
+            match matches {
+                Some(deadlines) => {
+                    runtime.deadlines.extend_from_slice(&deadlines);
+                    1
+                }
+                None => {
+                    restore_mismatch(runtime);
+                    0
+                }
+            }
+        })
+    }
+}
+
+export! {
+    /// Finish restoring the active branch, verifying all values and deadlines were consumed.
+    fn rt_branch_restore_done() -> i32 {
+        with(|runtime| {
+            let restored_dl_len = runtime.deadlines.len();
+            let frame_check = runtime.branch_restore.take().and_then(|(prev_dl, r)| {
+                let dl_added = restored_dl_len.checked_sub(prev_dl)?;
+                Some(r.values.is_empty() && dl_added == r.deadlines.len())
+            });
+            match frame_check {
+                Some(true) => 1,
+                _ => {
+                    restore_mismatch(runtime);
+                    0
+                }
+            }
+        })
+    }
+}
+
+export! {
+    /// Gather one live slot handle for the current branch pair capture.
+    fn rt_branch_capture_slot(handle: Handle) {
+        with(|runtime| match runtime.handles.get(handle) {
+            Some(value) => {
+                let value = RValue::clone(value);
+                runtime.capture.push(value);
+            }
+            None => {
+                runtime.capture_refused = Some(handle_not_live(handle));
+                runtime.capture.push(RValue::Nil);
+            }
+        });
+    }
+}
+
+export! {
+    /// Gather `count` sequential-each item handles as one vector for the current branch pair.
+    fn rt_branch_capture_items(handles: *const Handle, count: u32) {
+        // SAFETY: caller's promise.
+        let handles = unsafe { slice(handles, count) };
+        match values(handles) {
+            Ok(items) => with(|runtime| runtime.capture.push(RValue::Vector(items.into()))),
+            Err(reason) => with(|runtime| {
+                runtime.capture_refused = Some(reason);
+                runtime.capture.push(RValue::Nil);
+            }),
+        }
+    }
+}
+
+export! {
+    /// Finalize a paused branch pair capture for `branch_id` at `pc`, slicing only this
+    /// branch's deadlines (`prev_deadline_len..`). In `mode == 1`, saves in `wave_pairs`
+    /// only; in `mode == 0`, calls `hook.put_pair` and flushes any `pending_ended_pairs`.
+    fn rt_branch_capture_end(
+        branch_id: u32,
+        pc: u32,
+        path_ptr: *const u32,
+        path_len: u32,
+        local_path_len: u32,
+        deadline_depth: u32,
+        mode: i32
+    ) {
+        // SAFETY: the caller's promise.
+        let path_slice = unsafe { slice(path_ptr, path_len) };
+        let local_start = path_slice.len().saturating_sub(local_path_len as usize);
+        let local_path = &path_slice[local_start..];
+        let mut to_put: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        with(|runtime| {
+            if mode == 1 {
+                let frame_idx = runtime
+                    .branch_stack
+                    .iter()
+                    .rposition(|f| f.branch_id == branch_id);
+                let prev_dl = frame_idx.map_or(0, |idx| runtime.branch_stack[idx].prev_deadline_len);
+                let (raised_ids, raised_groups) = match frame_idx {
+                    Some(idx) => {
+                        let f = &runtime.branch_stack[idx];
+                        (
+                            f.raised_ids.iter().map(|id| id.to_string()).collect(),
+                            f.open_groups
+                                .iter()
+                                .map(|g| g.raised_ancestor_deferred)
+                                .collect(),
+                        )
+                    }
+                    None => (Vec::new(), Vec::new()),
+                };
+                capture_wave_pair_common(
+                    runtime,
+                    branch_id,
+                    path_slice,
+                    local_path_len,
+                    pc,
+                    deadline_depth,
+                    (prev_dl, raised_ids, raised_groups),
+                );
+                return;
+            }
+            let values = std::mem::take(&mut runtime.capture);
+            let mut refused = runtime.capture_refused.take();
+            let frame_idx = runtime
+                .branch_stack
+                .iter()
+                .rposition(|f| f.branch_id == branch_id);
+            let prev_dl = frame_idx.map_or(0, |idx| runtime.branch_stack[idx].prev_deadline_len);
+            let branch_deadlines = &runtime.deadlines[prev_dl.min(runtime.deadlines.len())..];
+            if refused.is_none() && branch_deadlines.len() != deadline_depth as usize {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    refused = Some("deadline count mismatch".to_string());
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    refused = Some(format!(
+                        "{} deadlines where the program has {deadline_depth}",
+                        branch_deadlines.len()
+                    ));
+                }
+            }
+            let (ancestors, raised_ids, raised_groups, bp_key, pending_ended) = match frame_idx {
+                Some(idx) => {
+                    let f = &mut runtime.branch_stack[idx];
+                    let pending = std::mem::take(&mut f.pending_ended_pairs);
+                    let rg: Vec<bool> = f
+                        .open_groups
+                        .iter()
+                        .map(|g| g.raised_ancestor_deferred)
+                        .collect();
+                    (
+                        f.ancestor_ids.clone(),
+                        f.raised_ids.clone(),
+                        rg,
+                        f.bp_key.clone(),
+                        pending,
+                    )
+                }
+                None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            };
+            let encoded = match refused {
+                Some(why) => Err(why),
+                None => encode_with_vec_ancestors(&values, &ancestors),
+            };
+            match encoded {
+                Ok(encoded_values) => {
+                    let mut out = String::with_capacity(256);
+                    push_pair_header(&mut out, runtime.build.as_deref(), branch_id, pc, local_path);
+                    out.push_str(",\"deadlines\":");
+                    push_i64_array(&mut out, branch_deadlines);
+                    out.push_str(",\"values\":");
+                    out.push_str(&serde_json::to_string(&encoded_values).unwrap_or_default());
+                    push_raised_field(&mut out, &raised_ids);
+                    if raised_groups.iter().any(|&b| b) {
+                        out.push_str(",\"raisedGroups\":[");
+                        for (i, &b) in raised_groups.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            out.push_str(if b { "true" } else { "false" });
+                        }
+                        out.push(']');
+                    }
+                    out.push('}');
+                    let bytes = out.into_bytes();
+                    if branch_id == 0 {
+                        let snap = bytes.clone();
+                        let at = Box::new([snap.as_ptr() as u32, snap.len() as u32]);
+                        runtime.snapshot = Some((snap, at));
+                    }
+                    if !bp_key.is_empty() {
+                        to_put.push((bp_key, bytes));
+                    }
+                    to_put.extend(pending_ended);
+                }
+                Err(why) => {
+                    if branch_id == 0 {
+                        let mut out = String::with_capacity(128);
+                        push_pair_header(
+                            &mut out,
+                            runtime.build.as_deref(),
+                            branch_id,
+                            pc,
+                            local_path,
+                        );
+                        out.push_str(",\"refused\":");
+                        push_json_str(&mut out, &why);
+                        out.push('}');
+                        let bytes = out.into_bytes();
+                        let at = Box::new([bytes.as_ptr() as u32, bytes.len() as u32]);
+                        runtime.snapshot = Some((bytes, at));
+                    }
+                }
+            }
+        });
+        if !to_put.is_empty() {
+            plug::with_hook(|hook| {
+                if let Some(hook) = hook {
+                    for (key, pair) in to_put {
+                        hook.put_pair(&key, &pair);
+                    }
+                }
+            });
+        }
+    }
+}
+
+export! {
+    /// Complete a branch normally (or with a deferred error for `future` children).
+    /// In `mode == 1`, records `Ended` in `wave_pairs`; in `mode == 0`, buffers `Ended` on the
+    /// parent's `pending_ended_pairs` so non-suspending parallel runs write zero child pairs.
+    fn rt_branch_end(
+        branch_id: u32,
+        path_ptr: *const u32,
+        path_len: u32,
+        val_handle: Handle,
+        mode: i32
+    ) {
+        // SAFETY: caller's promise.
+        let path_slice = unsafe { slice(path_ptr, path_len) };
+        with(|runtime| {
+            let Some(frame) = runtime.branch_stack.pop() else {
+                if branch_id == 0 && mode == 0 {
+                    clear_root_durable_state(runtime);
+                }
+                return;
+            };
+            runtime.deadlines.truncate(frame.prev_deadline_len);
+            if mode == 1 {
+                if branch_id > 0 {
+                    if let Some(val) = runtime.handles.get(val_handle).cloned() {
+                        let key = (branch_id, path_slice.to_vec());
+                        let ep = runtime.current_fork_epoch;
+                        let ended = WavePair::Ended {
+                            value: val,
+                            raised_ids: frame
+                                .raised_ids
+                                .iter()
+                                .map(|id| id.to_string())
+                                .collect(),
+                        };
+                        let entry = runtime
+                            .wave_pairs
+                            .entry(key)
+                            .or_insert_with(|| (ep, WaveSlot::default()));
+                        entry.0 = ep;
+                        entry.1.pair = Some(ended);
+                    }
+                    propagate_raised_to_parent(&mut runtime.branch_stack, frame.raised_ids);
+                }
+                return;
+            }
+            if branch_id > 0 {
+                let bp_key = if !frame.bp_key.is_empty() {
+                    frame.bp_key
+                } else {
+                    branch_pair_key(branch_id, path_slice).unwrap_or_default()
+                };
+                if !bp_key.is_empty()
+                    && let Some(val) = runtime.handles.get(val_handle).cloned()
+                    && let Ok(encoded_val) =
+                        encode_with_vec_ancestors(&[val], &frame.ancestor_ids)
+                {
+                    let mut out = String::with_capacity(128);
+                    out.push_str("{\"build\":");
+                    push_opt_json_str(&mut out, runtime.build.as_deref());
+                    out.push_str(",\"ended\":");
+                    out.push_str(&serde_json::to_string(&encoded_val).unwrap_or_default());
+                    push_raised_field(&mut out, &frame.raised_ids);
+                    out.push('}');
+                    let bytes = out.into_bytes();
+                    if let Some(parent) = runtime.branch_stack.last_mut() {
+                        parent.pending_ended_pairs.push((bp_key, bytes));
+                    }
+                }
+                propagate_raised_to_parent(&mut runtime.branch_stack, frame.raised_ids);
+            }
+            if branch_id == 0 {
+                clear_root_durable_state(runtime);
+            }
+        });
+    }
+}
+
+export! {
+    /// Leave the active branch on suspension or uncaught error unwind, restoring deadlines.
+    fn rt_branch_leave(mode: i32) {
+        with(|runtime| {
+            runtime.branch_restore = None;
+            let Some(frame) = runtime.branch_stack.pop() else {
+                return;
+            };
+            runtime.deadlines.truncate(frame.prev_deadline_len);
+            if mode == 0 && matches!(runtime.raised, Some(Raised::Error(_))) {
+                propagate_raised_to_parent(&mut runtime.branch_stack, frame.raised_ids);
+            }
+            if frame.branch_id == 0 && mode == 0 {
+                clear_root_durable_state(runtime);
+            }
+        });
+    }
+}
+
+export! {
+    /// Whether the runtime should emit a periodic branch-pair checkpoint (`1` iff in ordered
+    /// execution and [`Hook::checkpoint`] returns `true`).
+    fn rt_checkpoint() -> i32 {
+        if with(|runtime| !runtime.ahead.is_empty()) {
+            return 0;
+        }
+        i32::from(plug::with_hook(|hook| hook.is_some_and(Hook::checkpoint)))
+    }
+}
+
+export! {
+    /// Clear wave-ahead state and any un-flushed ended child pairs for the current fork scope
+    /// when a parallel or overlapping mapping form completes, suspends, or unwinds on error.
+    fn rt_ahead_clear(mode: i32, suspend: i32) {
+        with(|runtime| clear_fork_scope(runtime, mode, suspend, true));
+    }
+}
+
+export! {
+    /// Allocate a manual handle buffer of `byte_len` bytes, separate from scope-owned
+    /// `buffers` so [`rt_buffer_free`] owns its lifetime.
+    fn rt_buffer_alloc(byte_len: u32) -> *mut u32 {
+        // SAFETY: delegates to `rt_alloc`.
+        unsafe { rt_alloc(byte_len).cast::<u32>() }
+    }
+}
+
+export! {
+    /// Release `handles_written` handles at `ptr[0..handles_written]` and free the buffer of
+    /// `byte_len` bytes from [`rt_buffer_alloc`].
+    fn rt_buffer_free(ptr: *mut u32, byte_len: u32, handles_written: u32) {
+        if !ptr.is_null() && handles_written > 0 {
+            // SAFETY: caller guarantees `ptr` is readable for `handles_written` handles.
+            let handles = unsafe { slice(ptr.cast_const(), handles_written) };
+            with(|runtime| {
+                for &h in handles {
+                    runtime.handles.release(h);
+                }
+            });
+        }
+        // SAFETY: `ptr` came from `rt_buffer_alloc(byte_len)`.
+        unsafe { rt_free(ptr.cast::<u8>(), byte_len) };
     }
 }
 
@@ -1582,8 +3200,8 @@ export! {
             let kept = if !runtime.entered.is_empty() {
                 let key = (group, path_slice.to_vec());
                 match ahead {
-                    true => runtime.entered.get(&key).cloned(),
-                    false => runtime.entered.remove(&key),
+                    true => runtime.entered.get(&key).map(|(_, e)| e.clone()),
+                    false => runtime.entered.remove(&key).map(|(_, e)| e),
                 }
             } else {
                 None
@@ -1603,12 +3221,26 @@ export! {
             });
             if ahead {
                 let key = (group, path_slice.to_vec());
-                with(|runtime| runtime.entered.insert(key, entered.clone()));
+                with(|runtime| {
+                    let ep = runtime.current_fork_epoch;
+                    runtime.entered.insert(key, (ep, entered.clone()));
+                });
             }
             entered
         });
         let skipped = match entered {
-            GroupEnter::Run => return 0,
+            GroupEnter::Run => {
+                with(|runtime| {
+                    if let Some(frame) = runtime.branch_stack.last_mut() {
+                        frame.open_groups.push(GroupFrame {
+                            group,
+                            created_in_group: Vec::new(),
+                            raised_ancestor_deferred: false,
+                        });
+                    }
+                });
+                return 0;
+            }
             GroupEnter::Skipped => Ok(RValue::Nil),
             GroupEnter::Abort(bytes) => {
                 with(|runtime| {
@@ -1617,45 +3249,35 @@ export! {
                 });
                 return 1;
             }
-            GroupEnter::Skip(GroupOutcome::Value(bytes)) => {
-                match serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|e| e.to_string())
-                    .and_then(|stored| value::decode_exact_owned(stored).map_err(|e| e.0))
-                {
-                    Ok(value) => Ok(value),
-                    Err(reason) => {
-                        let payload = record_format_abort(&format!(
-                            "a group's recorded value does not read: {reason}"
-                        ));
-                        with(|runtime| {
-                            if ahead {
-                                runtime.entered.insert(
-                                    (group, path_slice.to_vec()),
-                                    GroupEnter::Abort(payload.clone()),
-                                );
-                            }
-                            runtime.raised = Some(Raised::Aborted(payload));
-                            runtime.skipped = None;
-                        });
-                        return 1;
+            GroupEnter::Skip(outcome) => {
+                let (what, is_error, bytes) = match outcome {
+                    GroupOutcome::Value(bytes) => ("value", false, bytes),
+                    GroupOutcome::Error(bytes) => ("error", true, bytes),
+                };
+                match read_outcome(&bytes) {
+                    Ok(val) => {
+                        if is_error {
+                            Err(val)
+                        } else {
+                            Ok(val)
+                        }
                     }
-                }
-            }
-            GroupEnter::Skip(GroupOutcome::Error(bytes)) => {
-                match serde_json::from_slice::<Value>(&bytes)
-                    .map_err(|e| e.to_string())
-                    .and_then(|stored| value::decode_exact_owned(stored).map_err(|e| e.0))
-                {
-                    Ok(error) => Err(error),
                     Err(reason) => {
+                        #[cfg(target_arch = "wasm32")]
+                        let payload = {
+                            let _ = (what, reason);
+                            record_format_abort("a group's recorded record does not read")
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
                         let payload = record_format_abort(&format!(
-                            "a group's recorded error does not read: {reason}"
+                            "a group's recorded {what} does not read: {reason}"
                         ));
                         with(|runtime| {
                             if ahead {
+                                let ep = runtime.current_fork_epoch;
                                 runtime.entered.insert(
                                     (group, path_slice.to_vec()),
-                                    GroupEnter::Abort(payload.clone()),
+                                    (ep, GroupEnter::Abort(payload.clone())),
                                 );
                             }
                             runtime.raised = Some(Raised::Aborted(payload));
@@ -1701,6 +3323,14 @@ export! {
     fn rt_group_exit(group: u32, path: *const u32, path_len: u32, value: Handle) {
         // Ahead of its turn a group has no outcome yet: it ends when its turn comes.
         let outcome = with(|runtime| {
+            let popped = runtime
+                .branch_stack
+                .last_mut()
+                .and_then(|f| f.open_groups.pop());
+            let raised_ancestor_deferred = popped.is_some_and(|g| {
+                debug_assert_eq!(g.group, group);
+                g.raised_ancestor_deferred
+            });
             if !runtime.ahead.is_empty() {
                 return None;
             }
@@ -1708,6 +3338,9 @@ export! {
             // is not recorded: the group runs again on replay, as one that suspended does,
             // rather than read back a value in place of the failure.
             if value != NO_HANDLE {
+                if raised_ancestor_deferred {
+                    return None;
+                }
                 return runtime
                     .handles
                     .get(value)
@@ -1719,6 +3352,9 @@ export! {
                 && let Some(reason) = runtime.error.take()
             {
                 runtime.raised = Some(Raised::Error(refusal_error(&reason)));
+            }
+            if raised_ancestor_deferred {
+                return None;
             }
             match &runtime.raised {
                 Some(Raised::Error(error)) => value::encode_exact_to_string(error)
@@ -1797,7 +3433,7 @@ export! {
     fn rt_json_encode(handle: Handle) -> Handle {
         with(|runtime| {
             let Some(v) = runtime.handles.get(handle) else {
-                runtime.error = Some(format!("handle {handle} is not live"));
+                runtime.error = Some(handle_not_live(handle));
                 return NO_HANDLE;
             };
             match value::encode_to_string(v) {
@@ -1817,7 +3453,7 @@ export! {
     fn rt_exact_encode(handle: Handle) -> Handle {
         with(|runtime| {
             let Some(v) = runtime.handles.get(handle) else {
-                runtime.error = Some(format!("handle {handle} is not live"));
+                runtime.error = Some(handle_not_live(handle));
                 return NO_HANDLE;
             };
             match value::encode_exact_to_string(v) {
@@ -1933,6 +3569,30 @@ fn fast_eq(
         }
     }
     apply(fallback, args)
+}
+
+#[inline(never)]
+fn raise_deferred(runtime: &mut Runtime, deferred: &Rc<Deferred>) {
+    let ahead =
+        !runtime.ahead.is_empty() || runtime.branch_stack.last().is_some_and(|f| f.mode != 0);
+    let is_ancestor = deferred.id_rc().is_some_and(|id| {
+        runtime
+            .branch_stack
+            .last()
+            .is_some_and(|f| has_id_rc(&f.ancestor_ids, id))
+    });
+    let err = if ahead && is_ancestor {
+        deferred.error().clone()
+    } else {
+        deferred.raise()
+    };
+    if !ahead && let Some(id) = deferred.id_rc() {
+        if is_ancestor && let Some(frame) = runtime.branch_stack.last_mut() {
+            push_unique_rc(&mut frame.raised_ids, Rc::clone(id));
+        }
+        mark_group_frames_raised(&mut runtime.branch_stack, id);
+    }
+    runtime.raised = Some(Raised::Error(err));
 }
 
 macro_rules! export_operator {
@@ -2253,12 +3913,12 @@ macro_rules! export_operator {
             let h = handles[0];
             with(|runtime| match runtime.handles.get(h).cloned() {
                 Some(RValue::DeferredError(deferred)) => {
-                    runtime.raised = Some(Raised::Error(deferred.raise()));
+                    raise_deferred(runtime, &deferred);
                     NO_HANDLE
                 }
                 Some(v) => runtime.handles.put(v),
                 None => {
-                    runtime.error = Some(format!("handle {h} is not live"));
+                    runtime.error = Some(handle_not_live(h));
                     NO_HANDLE
                 }
             })
@@ -2278,14 +3938,14 @@ macro_rules! export_operator {
                 .to_string()));
             }
             let h = handles[0];
-            with(|runtime| match runtime.handles.get(h) {
+            with(|runtime| match runtime.handles.get(h).cloned() {
                 Some(RValue::DeferredError(deferred)) if !deferred.was_raised() => {
-                    runtime.raised = Some(Raised::Error(deferred.raise()));
+                    raise_deferred(runtime, &deferred);
                     NO_HANDLE
                 }
                 Some(_) => NIL,
                 None => {
-                    runtime.error = Some(format!("handle {h} is not live"));
+                    runtime.error = Some(handle_not_live(h));
                     NO_HANDLE
                 }
             })
@@ -2308,7 +3968,7 @@ macro_rules! export_operator {
                         NO_HANDLE
                     }
                     None => {
-                        runtime.error = Some(format!("handle {} is not live", handles[0]));
+                        runtime.error = Some(handle_not_live(handles[0]));
                         NO_HANDLE
                     }
                 });
@@ -2439,11 +4099,37 @@ pub const RUNTIME_EXPORTS: &[&str] = &[
     "rt_ticket_next",
     "rt_ticket_settle",
     "rt_catch",
+    "rt_wave_defer_error",
     "rt_defer_error",
     "rt_failure_status",
     "rt_failure_text",
     "rt_suspension_hold",
     "rt_suspension_release",
+    "rt_suspending",
+    "rt_build",
+    "rt_snapshot_taken",
+    "rt_branch_enter",
+    "rt_branch_ended_value",
+    "rt_branch_restore_slot",
+    "rt_branch_restore_items",
+    "rt_branch_restore_pass",
+    "rt_branch_restore_deadlines",
+    "rt_branch_restore_done",
+    "rt_branch_capture_slot",
+    "rt_branch_capture_items",
+    "rt_branch_capture_end",
+    "rt_branch_end",
+    "rt_branch_leave",
+    "rt_wave_enter",
+    "rt_wave_capture_end",
+    "rt_wave_end",
+    "rt_wave_leave",
+    "rt_wave_ahead_clear",
+    "rt_ahead_fork_enter",
+    "rt_checkpoint",
+    "rt_ahead_clear",
+    "rt_buffer_alloc",
+    "rt_buffer_free",
     "rt_scope_alloc",
     "rt_scope_depth",
     "rt_scope_unwind",
@@ -3222,5 +4908,569 @@ mod tests {
         for (op, export) in Op::ALL.iter().zip(OPERATOR_EXPORTS) {
             assert_eq!(*export, format!("rt_op_{}", op.function_name()));
         }
+    }
+
+    #[test]
+    fn wave_reverse_index_and_early_exit_limit_long_single_branch_runs() {
+        let reset = || {
+            with(|runtime| {
+                runtime.tickets.clear();
+                runtime.started_by_ticket.clear();
+                runtime.ahead.clear();
+                runtime.wave_single_counts.clear();
+                runtime.waited.clear();
+                runtime.taken = 0;
+                runtime.raised = None;
+                runtime.error = None;
+                runtime.call = None;
+            });
+        };
+        reset();
+
+        unsafe {
+            // Wave 1 probe: 1 pending hit -> allowed (consecutive single = 1 < 2).
+            rt_ahead_begin(1);
+            assert_eq!(rt_effect_begin(0, [0u32].as_ptr(), 1, NIL, NO_HANDLE), 0);
+            assert_eq!(rt_ahead_end(), 1);
+            // Wave 1 start -> started_by_ticket tracks ticket 10.
+            rt_ahead_begin(0);
+            assert_eq!(rt_effect_begin(0, [0u32].as_ptr(), 1, NIL, NO_HANDLE), 2);
+            rt_effect_started(10);
+            assert!(with(|r| r.started_by_ticket.contains_key(&10)));
+            assert_eq!(rt_ahead_end(), 1);
+            assert_eq!(rt_ticket_next(), 10);
+            assert_eq!(rt_ticket_next(), -1);
+            let out = rt_alloc(1);
+            *out = b'1';
+            rt_ticket_settle(10, 0, out, 1);
+            assert!(!with(|r| r.started_by_ticket.contains_key(&10)));
+            // Ordered consume removes settled ticket.
+            assert_eq!(rt_effect_begin(0, [0u32].as_ptr(), 1, NIL, NO_HANDLE), 0);
+            assert_eq!(json(rt_effect_end()), "1");
+
+            // Wave 2 probe: 1 pending hit -> consecutive single reaches 2 -> stops waves (returns 0).
+            rt_ahead_begin(1);
+            assert_eq!(rt_effect_begin(0, [1u32].as_ptr(), 1, NIL, NO_HANDLE), 0);
+            assert_eq!(rt_ahead_end(), 0);
+            // Ordered consume removes Pending ticket.
+            assert_eq!(rt_effect_begin(0, [1u32].as_ptr(), 1, NIL, NO_HANDLE), 1);
+            let out2 = rt_alloc(1);
+            *out2 = b'2';
+            rt_effect_settle(0, out2, 1);
+            assert_eq!(json(rt_effect_end()), "2");
+
+            // Nested probe propagates pending_hits to outer probe.
+            rt_ahead_begin(1);
+            rt_ahead_begin(1);
+            assert_eq!(rt_effect_begin(0, [2u32].as_ptr(), 1, NIL, NO_HANDLE), 0);
+            assert_eq!(rt_effect_begin(0, [3u32].as_ptr(), 1, NIL, NO_HANDLE), 0);
+            // Inner returns 0 and propagates 2 pending hits to outer.
+            assert_eq!(rt_ahead_end(), 0);
+            // Outer sees pending_hits = 2, resets single count, returns 1.
+            assert_eq!(rt_ahead_end(), 1);
+            assert_eq!(
+                with(|r| r.wave_single_counts.first().copied().unwrap_or(0)),
+                0
+            );
+
+            // Bounded wave window: >= MAX_WAVE_TICKETS stops waves immediately.
+            with(|r| {
+                r.tickets.clear();
+                for i in 0..MAX_WAVE_TICKETS {
+                    r.tickets
+                        .insert((9, vec![i as u32]), (0, Ticketed::Deferred));
+                }
+            });
+            rt_ahead_begin(1);
+            assert_eq!(rt_effect_begin(0, [4u32].as_ptr(), 1, NIL, NO_HANDLE), 0);
+            assert_eq!(rt_ahead_end(), 0);
+
+            // Removing Started ticket in ordered mode cleans up started_by_ticket.
+            with(|r| r.tickets.clear());
+            rt_ahead_begin(0);
+            assert_eq!(rt_effect_begin(0, [5u32].as_ptr(), 1, NIL, NO_HANDLE), 2);
+            rt_effect_started(99);
+            assert!(with(|r| r.started_by_ticket.contains_key(&99)));
+            assert_eq!(rt_ahead_end(), 1);
+            assert_eq!(rt_effect_begin(0, [5u32].as_ptr(), 1, NIL, NO_HANDLE), 1);
+            assert!(!with(|r| r.started_by_ticket.contains_key(&99)));
+        }
+        reset();
+    }
+
+    #[derive(Default)]
+    struct PairHookState {
+        pairs: HashMap<Vec<u8>, Vec<u8>>,
+        put_order: Vec<Vec<u8>>,
+        group_exits: Vec<(u32, Vec<u32>)>,
+        checkpoint_on: bool,
+    }
+
+    struct PairHook(Rc<RefCell<PairHookState>>);
+
+    impl Hook for PairHook {
+        fn before_effect(&mut self, _: Place<'_>, _: Option<i64>, _: &[u8]) -> Before {
+            Before::Run
+        }
+        fn after_effect(&mut self, _: Place<'_>, settled: Settled<'_>) -> After {
+            match settled {
+                Settled::Outcome(o) => After::Continue(o.clone()),
+                Settled::NotYet { .. } => After::Suspend,
+            }
+        }
+        fn group_enter(&mut self, _: Place<'_>) -> GroupEnter {
+            GroupEnter::Run
+        }
+        fn group_exit(&mut self, group: Place<'_>, _: &GroupOutcome) {
+            self.0
+                .borrow_mut()
+                .group_exits
+                .push((group.id, group.path.to_vec()));
+        }
+        fn checkpoint(&mut self) -> bool {
+            self.0.borrow().checkpoint_on
+        }
+        fn put_pair(&mut self, key: &[u8], pair: &[u8]) {
+            let mut st = self.0.borrow_mut();
+            st.put_order.push(key.to_vec());
+            st.pairs.insert(key.to_vec(), pair.to_vec());
+        }
+        fn get_pair(&mut self, key: &[u8], _branch_path: &[u32]) -> Option<Vec<u8>> {
+            self.0.borrow().pairs.get(key).cloned()
+        }
+    }
+
+    fn install_pair_tables() -> Rc<RefCell<PairHookState>> {
+        use crate::tables::{BranchMeta, Entry, Group, IdFrom, StateMeta, Tables};
+        let mut root_states = std::collections::BTreeMap::new();
+        root_states.insert(
+            4,
+            StateMeta {
+                open_groups: Vec::new(),
+                deadline_depth: 1,
+            },
+        );
+        root_states.insert(
+            5,
+            StateMeta {
+                open_groups: vec![3],
+                deadline_depth: 1,
+            },
+        );
+        let mut child_states = std::collections::BTreeMap::new();
+        child_states.insert(
+            2,
+            StateMeta {
+                open_groups: Vec::new(),
+                deadline_depth: 1,
+            },
+        );
+        child_states.insert(
+            5,
+            StateMeta {
+                open_groups: vec![1],
+                deadline_depth: 0,
+            },
+        );
+        tables::set(Tables {
+            sites: Vec::new(),
+            groups: vec![
+                Group {
+                    step_id: "f".to_string(),
+                    kind: "Future".to_string(),
+                    effect: None,
+                    name: None,
+                    path: vec![Entry::Branch],
+                    parent: None,
+                    id_from: IdFrom::Name,
+                    result_used: true,
+                    caught: false,
+                    seq_rank: 0,
+                    pass_modes: Vec::new(),
+                },
+                Group {
+                    step_id: "step".to_string(),
+                    kind: "Call".to_string(),
+                    effect: None,
+                    name: None,
+                    path: vec![Entry::Branch],
+                    parent: Some(0),
+                    id_from: IdFrom::Name,
+                    result_used: true,
+                    caught: false,
+                    seq_rank: 0,
+                    pass_modes: Vec::new(),
+                },
+                Group {
+                    step_id: "g2".to_string(),
+                    kind: "Future".to_string(),
+                    effect: None,
+                    name: None,
+                    path: vec![Entry::Branch],
+                    parent: None,
+                    id_from: IdFrom::Name,
+                    result_used: true,
+                    caught: false,
+                    seq_rank: 1,
+                    pass_modes: Vec::new(),
+                },
+                Group {
+                    step_id: "wrap".to_string(),
+                    kind: "Call".to_string(),
+                    effect: None,
+                    name: None,
+                    path: Vec::new(),
+                    parent: None,
+                    id_from: IdFrom::Name,
+                    result_used: true,
+                    caught: false,
+                    seq_rank: 2,
+                    pass_modes: Vec::new(),
+                },
+            ],
+            fails: Vec::new(),
+            branches: vec![
+                BranchMeta {
+                    group: None,
+                    is_each_item: false,
+                    num_states: 10,
+                    states: root_states,
+                },
+                BranchMeta {
+                    group: Some(0),
+                    is_each_item: false,
+                    num_states: 10,
+                    states: child_states,
+                },
+                BranchMeta {
+                    group: Some(2),
+                    is_each_item: false,
+                    num_states: 10,
+                    states: std::collections::BTreeMap::new(),
+                },
+            ],
+            carried: None,
+        });
+        let st = Rc::new(RefCell::new(PairHookState::default()));
+        plug::install(Box::new(PairHook(Rc::clone(&st))));
+        let build = "b-pair";
+        unsafe { rt_build(build.as_ptr(), build.len() as u32) };
+        with(|r| {
+            r.branch_stack.clear();
+            r.wave_pairs.clear();
+            r.entered.clear();
+            r.tickets.clear();
+            r.started_by_ticket.clear();
+            r.fork_epochs.clear();
+            r.current_fork_epoch = 0;
+            r.next_fork_epoch = 0;
+            r.deferred_by_id.clear();
+            r.wave_deferred_by_id.clear();
+            r.deadlines.clear();
+            r.snapshot = None;
+            r.raised = None;
+            r.error = None;
+        });
+        st
+    }
+
+    #[test]
+    fn branch_pair_wave_isolation_deadline_slicing_and_pending_ended_flush() {
+        let st = install_pair_tables();
+        unsafe {
+            // Root branch enters in ordered mode with 1 outer deadline (1500).
+            assert_eq!(rt_branch_enter(0, std::ptr::null(), 0, 0), -1);
+            assert_eq!(rt_deadline_enter(rt_long(1_000), rt_long(500)), 1);
+
+            // Wave mode (mode == 1) on child branch 1: captures into `wave_pairs` only.
+            let c1_path = [0_u32];
+            assert_eq!(rt_branch_enter(1, c1_path.as_ptr(), 1, 1), -1);
+            assert_eq!(rt_deadline_enter(rt_long(1_000), rt_long(200)), 1);
+            // Global deadlines are [1500, 1200], but child 1 slices only its own [1200].
+            let local_path = [0_u32, 7];
+            rt_branch_capture_slot(str_handle("wave-slot"));
+            rt_branch_capture_end(1, 2, local_path.as_ptr(), 2, 1, 1, 1);
+            rt_branch_leave(1);
+            // Parent deadline [1500] is restored and hook received zero puts so far.
+            assert_eq!(with(|r| r.deadlines.clone()), vec![1_500]);
+            assert!(st.borrow().put_order.is_empty());
+            assert!(with(|r| r.snapshot.is_none()));
+            assert!(with(|r| r.wave_pairs.contains_key(&(1, c1_path.to_vec()))));
+
+            // Ordered mode (mode == 0) ignores `wave_pairs`, starts at -1, and buffers ended
+            // pair on parent's `pending_ended_pairs` without calling `hook.put_pair`.
+            assert_eq!(rt_branch_enter(1, c1_path.as_ptr(), 1, 0), -1);
+            let done_val = str_handle("child1-done");
+            rt_branch_end(1, c1_path.as_ptr(), 1, done_val, 0);
+            assert!(st.borrow().put_order.is_empty());
+
+            // When parallel form finishes without suspending, `rt_ahead_clear` drops buffered
+            // ended pairs -> zero durable writes!
+            rt_ahead_clear(0, 0);
+            assert!(with(|r| r
+                .branch_stack
+                .last()
+                .unwrap()
+                .pending_ended_pairs
+                .is_empty()));
+            assert!(st.borrow().put_order.is_empty());
+
+            // Now child 1 ends again in mode == 0, while sibling child 2 suspends -> parent
+            // capture writes `_c` FIRST and flushes `f_c` SECOND.
+            assert_eq!(rt_branch_enter(1, c1_path.as_ptr(), 1, 0), -1);
+            rt_branch_end(1, c1_path.as_ptr(), 1, str_handle("c1-ended"), 0);
+
+            rt_branch_capture_slot(str_handle("root-live"));
+            let item = str_handle("each-item");
+            rt_branch_capture_items(&item, 1);
+            rt_branch_capture_end(0, 4, std::ptr::null(), 0, 0, 1, 0);
+            rt_branch_leave(0);
+
+            assert_eq!(st.borrow().put_order, vec![b"_c".to_vec(), b"f_c".to_vec()]);
+            assert!(with(|r| r.snapshot.is_some()));
+
+            // Resume run 2: root restores to pc=4 with 1 deadline (1500), child 1 restores -2!
+            assert_eq!(rt_branch_enter(0, std::ptr::null(), 0, 0), 4);
+            assert_eq!(read(rt_branch_restore_slot()), "root-live");
+            let mut items_out = [0 as Handle; 2];
+            assert_eq!(rt_branch_restore_items(items_out.as_mut_ptr(), 2), 1);
+            assert_eq!(read(items_out[0]), "each-item");
+            assert_eq!(rt_branch_restore_deadlines(1), 1);
+            assert_eq!(rt_branch_restore_done(), 1);
+            assert_eq!(with(|r| r.deadlines.clone()), vec![1_500]);
+
+            // Child 1 enters and immediately gets `-2` with `"c1-ended"`, popping its frame.
+            assert_eq!(rt_branch_enter(1, c1_path.as_ptr(), 1, 0), -2);
+            assert_eq!(read(rt_branch_ended_value()), "c1-ended");
+            assert_eq!(with(|r| r.branch_stack.len()), 1);
+
+            rt_branch_end(0, std::ptr::null(), 0, NIL, 0);
+        }
+        plug::uninstall();
+    }
+
+    #[test]
+    fn deferred_id_raised_propagation_and_group_exit_guard() {
+        let st = install_pair_tables();
+        unsafe {
+            // Root branch creates deferred error `f_c` outside `wrap` (group 3).
+            assert_eq!(rt_branch_enter(0, std::ptr::null(), 0, 0), -1);
+            let c1_path = [0_u32];
+            assert_eq!(rt_branch_enter(1, c1_path.as_ptr(), 1, 0), -1);
+            assert_eq!(call(op::fail, &[str_handle("boom")]), NO_HANDLE);
+            let deferred = rt_defer_error();
+            assert_ne!(deferred, NO_HANDLE);
+            rt_branch_end(1, c1_path.as_ptr(), 1, deferred, 0);
+
+            // Enter group 3 (`wrap`), spawn child 2 (`g2`) which derefs ancestor `deferred`.
+            assert_eq!(rt_group_enter(3, std::ptr::null(), 0), 0);
+            let c2_path = [1_u32];
+            assert_eq!(rt_branch_enter(2, c2_path.as_ptr(), 1, 0), -1);
+            assert_eq!(call(op::deref, &[deferred]), NO_HANDLE);
+            let caught = rt_catch();
+            assert_eq!(json(caught), "\"boom\"");
+            rt_branch_end(2, c2_path.as_ptr(), 1, caught, 0);
+            // Flush ended child 2 pair by capturing root at pc=4 (with 0 deadlines -> temporarily push 1 or clear).
+            assert_eq!(rt_deadline_enter(rt_long(0), rt_long(10)), 1);
+            rt_branch_capture_end(0, 4, std::ptr::null(), 0, 0, 1, 0);
+            rt_deadline_leave();
+            // `g2_c` carries `"raised": ["f_c"]` and `wrap` saw an ancestor deferred raised,
+            // so `rt_group_exit` omits `hook.group_exit`!
+            let g2_json: Value =
+                serde_json::from_slice(&st.borrow().pairs[b"g2_c".as_slice()]).unwrap();
+            assert_eq!(g2_json["raised"], serde_json::json!(["f_c"]));
+            rt_group_exit(3, std::ptr::null(), 0, rt_long(42));
+            assert!(
+                st.borrow().group_exits.is_empty(),
+                "outer deferred raised inside group must omit hook.group_exit"
+            );
+
+            // By contrast, a deferred created INSIDE group 3 does NOT suppress `hook.group_exit`.
+            st.borrow_mut().pairs.clear();
+            assert_eq!(rt_group_enter(3, std::ptr::null(), 0), 0);
+            assert_eq!(rt_branch_enter(1, c1_path.as_ptr(), 1, 0), -1);
+            assert_eq!(call(op::fail, &[str_handle("inner")]), NO_HANDLE);
+            let inner_def = rt_defer_error();
+            rt_branch_end(1, c1_path.as_ptr(), 1, inner_def, 0);
+            assert_eq!(call(op::raise_unread, &[inner_def]), NO_HANDLE);
+            let inner_caught = rt_catch();
+            assert_eq!(json(inner_caught), "\"inner\"");
+            rt_group_exit(3, std::ptr::null(), 0, inner_caught);
+            assert_eq!(st.borrow().group_exits, vec![(3, vec![])]);
+
+            rt_branch_end(0, std::ptr::null(), 0, NIL, 0);
+        }
+        plug::uninstall();
+    }
+
+    #[test]
+    fn buffer_alloc_free_and_checkpoint_respect_ahead_and_handles() {
+        let st = install_pair_tables();
+        unsafe {
+            let live_before = with(|r| r.handles.live());
+            rt_scope_enter();
+            let buf = rt_buffer_alloc(16);
+            assert!(!buf.is_null());
+            *buf = rt_long(10);
+            *buf.add(1) = rt_long(20);
+            assert_eq!(with(|r| r.handles.live()), live_before + 2);
+            // Leaving scope does not free manual `rt_buffer_alloc`.
+            assert_eq!(rt_scope_leave([*buf, *buf.add(1)].as_ptr(), 2), 1);
+            rt_buffer_free(buf, 16, 2);
+            assert_eq!(with(|r| r.handles.live()), live_before);
+
+            assert_eq!(rt_checkpoint(), 0);
+            st.borrow_mut().checkpoint_on = true;
+            assert_eq!(rt_checkpoint(), 1);
+            rt_ahead_begin(0);
+            assert_eq!(rt_checkpoint(), 0);
+            rt_ahead_end();
+            assert_eq!(rt_checkpoint(), 1);
+        }
+        plug::uninstall();
+    }
+
+    #[test]
+    fn nested_fork_epochs_do_not_leak_or_clobber_enclosing_siblings() {
+        let st = install_pair_tables();
+        unsafe {
+            // 1. Durable mode (`rt_ahead_clear`): outer fork starts sibling B (`c2_path`) in
+            //    epoch 1 while sibling A (`c1_path`) runs an inner loop of forks in epoch 2+.
+            assert_eq!(rt_branch_enter(0, std::ptr::null(), 0, 0), -1);
+            rt_ahead_fork_enter();
+            rt_ahead_begin(0);
+            let b_path = [1_u32];
+            assert_eq!(rt_effect_begin(0, b_path.as_ptr(), 1, NIL, NO_HANDLE), 2);
+            rt_effect_started(77);
+            assert_eq!(rt_branch_enter(2, b_path.as_ptr(), 1, 1), -1);
+            rt_branch_end(2, b_path.as_ptr(), 1, str_handle("b-done"), 1);
+            rt_ahead_end();
+            let out = rt_alloc(1);
+            *out = b'9';
+            rt_ticket_settle(77, 0, out, 1);
+
+            // Simulate 50 nested inner forks inside sibling A during both `mode == 1` and
+            // `mode == 0`: none leak into `wave_pairs`, `entered`, `checked_store_pairs`,
+            // `wave_deferred_by_id`, or `tickets`, and sibling B's epoch-1 entries survive.
+            for i in 0_u32..50 {
+                let inner_path = [0_u32, i];
+                let mode = if i % 2 == 0 { 1 } else { 0 };
+                rt_ahead_fork_enter();
+                rt_ahead_begin(1);
+                assert_eq!(rt_group_enter(2, inner_path.as_ptr(), 2), 0);
+                // Re-insert as if hook had skipped so `entered` holds a cached entry.
+                with(|r| {
+                    let k = (2, inner_path.to_vec());
+                    let ep = r.current_fork_epoch;
+                    r.entered.insert(k, (ep, GroupEnter::Skipped));
+                });
+                assert_eq!(rt_branch_enter(1, inner_path.as_ptr(), 2, 1), -1);
+                rt_branch_end(1, inner_path.as_ptr(), 2, str_handle("a-inner"), 1);
+                rt_ahead_end();
+                rt_ahead_clear(mode, 0);
+            }
+            // Sibling B's outer epoch-1 entries are still intact; inner ones gone.
+            assert_eq!(with(|r| r.tickets.len()), 1);
+            assert_eq!(with(|r| r.wave_pairs.len()), 1);
+            assert!(with(|r| r.wave_pairs[&(2, b_path.to_vec())]
+                .1
+                .store_checked
+                .is_some()));
+            assert!(with(|r| r.entered.is_empty()));
+            assert!(with(|r| r.wave_deferred_by_id.is_empty()));
+            assert_eq!(with(|r| r.fork_epochs.len()), 1);
+
+            // Ordered pass (`mode == 0`) consumes B's settled ticket and clears outer fork.
+            assert_eq!(rt_effect_begin(0, b_path.as_ptr(), 1, NIL, NO_HANDLE), 0);
+            assert_eq!(json(rt_effect_end()), "9");
+            assert_eq!(rt_branch_enter(2, b_path.as_ptr(), 1, 0), -1);
+            rt_branch_end(2, b_path.as_ptr(), 1, str_handle("b-done"), 0);
+            rt_ahead_clear(0, 0);
+            assert!(with(|r| r.tickets.is_empty()));
+            assert!(with(|r| r.wave_pairs.is_empty()));
+            assert!(with(|r| r.fork_epochs.is_empty()));
+            assert_eq!(with(|r| r.current_fork_epoch), 0);
+            rt_branch_end(0, std::ptr::null(), 0, NIL, 0);
+        }
+        plug::uninstall();
+
+        // 2. Plain mode (`rt_wave_ahead_clear`): inner fork does not clobber outer sibling B.
+        unsafe {
+            assert_eq!(rt_wave_enter(0, std::ptr::null(), 0, 0), -1);
+            rt_ahead_fork_enter();
+            rt_ahead_begin(0);
+            let b_path = [1_u32];
+            assert_eq!(rt_effect_begin(0, b_path.as_ptr(), 1, NIL, NO_HANDLE), 2);
+            rt_effect_started(88);
+            assert_eq!(rt_wave_enter(2, b_path.as_ptr(), 1, 1), -1);
+            rt_wave_end(2, b_path.as_ptr(), 1, str_handle("b-plain"), 1);
+            rt_ahead_end();
+            let out = rt_alloc(1);
+            *out = b'5';
+            rt_ticket_settle(88, 0, out, 1);
+
+            for i in 0_u32..20 {
+                let inner_path = [0_u32, i];
+                rt_ahead_fork_enter();
+                assert_eq!(rt_wave_enter(1, inner_path.as_ptr(), 2, 1), -1);
+                rt_wave_end(1, inner_path.as_ptr(), 2, str_handle("a-plain"), 1);
+                rt_wave_ahead_clear(0, 0);
+            }
+            assert_eq!(with(|r| r.tickets.len()), 1);
+            assert_eq!(with(|r| r.wave_pairs.len()), 1);
+
+            assert_eq!(rt_effect_begin(0, b_path.as_ptr(), 1, NIL, NO_HANDLE), 0);
+            assert_eq!(json(rt_effect_end()), "5");
+            rt_wave_ahead_clear(0, 0);
+            assert!(with(|r| r.tickets.is_empty()));
+            assert!(with(|r| r.wave_pairs.is_empty()));
+            assert!(with(|r| r.fork_epochs.is_empty()));
+            assert_eq!(with(|r| r.current_fork_epoch), 0);
+            rt_wave_end(0, std::ptr::null(), 0, NIL, 0);
+        }
+        let _ = st;
+    }
+
+    #[test]
+    fn raised_groups_persists_same_branch_deferred_across_pause_and_resume() {
+        let st = install_pair_tables();
+        unsafe {
+            // Root branch (pc=4 has `open_groups: [0]`, `deadline_depth: 1`) creates a
+            // deferred error `f_c`, then enters group `0` (`f`) and raises that same-branch
+            // deferred inside group `0`.
+            assert_eq!(rt_branch_enter(0, std::ptr::null(), 0, 0), -1);
+            let c1_path = [0_u32];
+            assert_eq!(rt_branch_enter(1, c1_path.as_ptr(), 1, 0), -1);
+            assert_eq!(call(op::fail, &[str_handle("boom")]), NO_HANDLE);
+            let deferred = rt_defer_error();
+            rt_branch_end(1, c1_path.as_ptr(), 1, deferred, 0);
+
+            assert_eq!(rt_group_enter(3, std::ptr::null(), 0), 0);
+            assert_eq!(rt_deadline_enter(rt_long(0), rt_long(10)), 1);
+            assert_eq!(call(op::deref, &[deferred]), NO_HANDLE);
+            let caught = rt_catch();
+            assert_eq!(json(caught), "\"boom\"");
+            // Suspend inside group 3 (`pc=5` has `open_groups: [3]`, `deadline_depth: 1`)
+            // before `rt_group_exit`.
+            rt_branch_capture_end(0, 5, std::ptr::null(), 0, 0, 1, 0);
+            rt_branch_leave(0);
+
+            let root_json: Value =
+                serde_json::from_slice(&st.borrow().pairs[b"_c".as_slice()]).unwrap();
+            assert_eq!(root_json["raisedGroups"], serde_json::json!([true]));
+
+            // Resume: restore root at pc=5 -> `open_groups[0].raised_ancestor_deferred == true`
+            // so `rt_group_exit` MUST suppress recording group `3`.
+            assert_eq!(rt_branch_enter(0, std::ptr::null(), 0, 0), 5);
+            assert_eq!(rt_branch_restore_deadlines(1), 1);
+            assert_eq!(rt_branch_restore_done(), 1);
+            rt_group_exit(3, std::ptr::null(), 0, rt_long(7));
+            assert!(
+                st.borrow().group_exits.is_empty(),
+                "restored raised_ancestor_deferred must suppress hook.group_exit"
+            );
+            rt_branch_end(0, std::ptr::null(), 0, NIL, 0);
+        }
+        plug::uninstall();
     }
 }

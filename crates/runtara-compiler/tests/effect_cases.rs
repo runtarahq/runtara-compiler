@@ -6,7 +6,9 @@
 //! calls and result each time:
 //!
 //! - with no plug, where the host's imports wait;
-//! - with the durable plug, run again after each suspension until it ends;
+//! - with the durable plug, run again after each suspension until it ends: resumed from the
+//!   capture the plug keeps where it suspended, and again with a store that keeps none, so
+//!   that each resume replays from the start;
 //! - with the durable plug once more over the store that run left, where it must end the
 //!   same way without calling any effect.
 //!
@@ -20,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use common::{durable_runtime_bytes, runtime_bytes};
-use runtara_compiler::workflow::compile_with;
+use runtara_compiler::workflow::{compile_keeping, compile_with};
 use runtara_test_host::forms::TestForms;
 use runtara_test_host::{Answer, Call, Ended, Host, declarations_that_start, run};
 use serde_json::{Value, json};
@@ -247,6 +249,36 @@ fn check(case: &Case, ended: &Ended, host: &Host, any_order: bool) -> Result<(),
     Ok(())
 }
 
+/// Where a run suspended at a site with a live map, a capture took a value for each of the
+/// map's entries, in the snapshot encoding, and refused nothing; at one with none, or where
+/// the run did not suspend, it took nothing.
+fn check_capture(
+    ended: &Ended,
+    host: &Host,
+    description: &runtara_compiler::workflow::Description,
+) -> Result<(), String> {
+    let taken = match (ended, &host.snapshot) {
+        (Ended::Suspended(_), Some(taken)) => taken,
+        (_, None) => return Ok(()),
+        (_, Some(taken)) => return Err(format!("took {taken} where it did not suspend")),
+    };
+    if let Some(why) = taken.get("refused") {
+        return Err(format!("the capture was refused: {why}"));
+    }
+    let branch = taken["branch"].as_u64().ok_or("no branch")? as usize;
+    let pc = taken["pc"].as_u64().ok_or("no pc")? as u32;
+    let Some(live) = description.branches.get(branch).and_then(|b| b.get(&pc)) else {
+        return Err(format!(
+            "took {taken} at branch {branch} pc {pc}, which has no live map"
+        ));
+    };
+    let values = runtara_lisp_rt::snapshot::decode(&taken["values"]).map_err(|e| e.0)?;
+    if values.len() != live.len() {
+        return Err(format!("took {} values for {live:?}", values.len()));
+    }
+    Ok(())
+}
+
 #[test]
 fn every_effect_case_gives_its_result_with_no_plug_and_with_the_durable_plug() {
     let engine = Engine::default();
@@ -316,38 +348,64 @@ fn every_effect_case_gives_its_result_with_no_plug_and_with_the_durable_plug() {
                 fail(&mode("no plug"), "the store was used".to_string());
             }
 
-            // With the durable plug, resumed until it ends.
-            let durable = compile_with(&source, &declared, &forms, durable_runtime_bytes())
-                .expect("compiles");
+            // With the durable plug, resumed until it ends. The module keeps what a capture
+            // took where it suspends, so that each can be checked.
+            let durable = compile_keeping(
+                &source,
+                &declared,
+                &forms,
+                durable_runtime_bytes(),
+                &["rt_snapshot_taken"],
+            )
+            .expect("compiles");
             let module =
                 Module::new(&engine, &durable.module).expect("wasmtime compiles the module");
-            let mut host = host_for(case, false);
-            let expected_runs = case.runs.unwrap_or(not_yet + 1);
-            let mut runs = 0;
-            let ended = loop {
-                let (ended, after) = run(&engine, &module, &durable.description, host, &input);
-                host = after;
-                runs += 1;
-                match ended {
-                    Ended::Suspended(_) if runs <= not_yet => {}
-                    other => break other,
+            // Resumed from each capture the plug keeps, and again with a store that keeps
+            // none, so that each resume replays from the start.
+            let mut finished = None;
+            for keep in [true, false] {
+                let mode = |name: &str| match keep {
+                    true => mode(name),
+                    false => mode(&format!("{name}, no capture kept")),
+                };
+                let mut host = host_for(case, false);
+                let expected_runs = case.runs.unwrap_or(not_yet + 1);
+                let mut runs = 0;
+                let ended = loop {
+                    let (ended, after) = run(&engine, &module, &durable.description, host, &input);
+                    host = after;
+                    runs += 1;
+                    if !keep {
+                        host.store.retain(|k, _| !k.ends_with(b"_c"));
+                    }
+                    if let Err(why) = check_capture(&ended, &host, &durable.description) {
+                        fail(&mode("durable plug, captured"), why);
+                    }
+                    match ended {
+                        Ended::Suspended(_) if runs <= not_yet => {}
+                        other => break other,
+                    }
+                };
+                if let Err(why) = check(case, &ended, &host, start) {
+                    fail(&mode("durable plug"), why);
                 }
-            };
-            if let Err(why) = check(case, &ended, &host, start) {
-                fail(&mode("durable plug"), why);
+                if host.not_yet != not_yet || runs != expected_runs {
+                    fail(
+                        &mode("durable plug"),
+                        format!(
+                            "suspended {} times in {runs} runs; the script has {not_yet}",
+                            host.not_yet
+                        ),
+                    );
+                }
+                if !start && keep {
+                    suspensions += not_yet;
+                }
+                if keep {
+                    finished = Some((ended, host));
+                }
             }
-            if host.not_yet != not_yet || runs != expected_runs {
-                fail(
-                    &mode("durable plug"),
-                    format!(
-                        "suspended {} times in {runs} runs; the script has {not_yet}",
-                        host.not_yet
-                    ),
-                );
-            }
-            if !start {
-                suspensions += not_yet;
-            }
+            let (ended, host) = finished.expect("resumed with captures kept");
 
             // Once more over the same store: nothing is called and nothing is recorded.
             let (calls, puts) = (host.calls.len(), host.puts);
@@ -373,8 +431,8 @@ fn every_effect_case_gives_its_result_with_no_plug_and_with_the_durable_plug() {
         }
     }
     println!(
-        "{} effect cases, each with no plug, with the durable plug, and replayed; {} suspensions \
-         resumed",
+        "{} effect cases, each with no plug, with the durable plug restored and replayed, and \
+         replayed whole; {} suspensions resumed",
         cases.len(),
         suspensions
     );

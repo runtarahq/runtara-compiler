@@ -10,6 +10,11 @@
 //! - An error is recorded as a value is, so a call that failed is not made again.
 //! - A group's outcome is recorded when its body ends, and its body is skipped after.
 //! - "Not yet" records nothing and suspends the program.
+//! - What the program held where it suspended, its capture, is kept under the run's key
+//!   `_c`, replacing the one before. A run resumes from it where it can: it goes straight to
+//!   where the capture was taken, and replays only what was recorded after. It cannot where
+//!   a step around that place has ended since, whose records the store may have dropped;
+//!   the run then replays from its start.
 //! - Every record's payload is the runtime's exact encoding of the value or the error, an
 //!   effect's as a group's.
 //! - Every record is wrapped in a versioned v2 envelope carrying its provenance (`meta`),
@@ -37,12 +42,17 @@ use runtara_lisp_rt::tables;
 /// runtime's exact encoding; version 1 held an effect's as its import's JSON, and is refused.
 ///
 /// Layout:
-/// `[version: u8 = 0x02] [kind: u8 = b'v'|b'e'|b's'] [meta_len: u16 LE] [meta: UTF-8] [payload]`
+/// `[version: u8 = 0x02] [kind: u8 = b'v'|b'e'|b's'|b'c'] [meta_len: u16 LE] [meta: UTF-8]
+/// [payload]`
 pub const RECORD_VERSION: u8 = 2;
 
 const KIND_VALUE: u8 = b'v';
 const KIND_ERROR: u8 = b'e';
 const KIND_SKIPPED: u8 = b's';
+const KIND_CAPTURE: u8 = b'c';
+
+/// The provenance of a capture record.
+const CAPTURE_META: &str = "capture";
 
 /// The kind of outcome stored in a durable record envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +60,8 @@ pub enum RecordKind {
     Value,
     Error,
     Skipped,
+    /// What the program held where it suspended: kept under the run's key, `_c`.
+    Capture,
 }
 
 /// Decoded view over a durable record envelope of the current `RECORD_VERSION`.
@@ -133,6 +145,11 @@ pub fn encode_skipped(meta: &str) -> Vec<u8> {
     encode_record(KIND_SKIPPED, meta, &[])
 }
 
+/// Encode a capture record: what the runtime took where the program suspended.
+pub fn encode_capture(payload: &[u8]) -> Vec<u8> {
+    encode_record(KIND_CAPTURE, CAPTURE_META, payload)
+}
+
 /// Decode a durable record envelope of the current version. Fails closed on empty, legacy/unversioned,
 /// unknown-version, truncated, or invalid records.
 pub fn decode_record(bytes: &[u8]) -> Result<RecordView<'_>, RecordError> {
@@ -149,6 +166,7 @@ pub fn decode_record(bytes: &[u8]) -> Result<RecordView<'_>, RecordError> {
         KIND_VALUE => RecordKind::Value,
         KIND_ERROR => RecordKind::Error,
         KIND_SKIPPED => RecordKind::Skipped,
+        KIND_CAPTURE => RecordKind::Capture,
         other => return Err(RecordError::UnknownKind(other)),
     };
     let meta_len = u16::from_le_bytes([rest[1], rest[2]]) as usize;
@@ -220,6 +238,19 @@ fn provenance_abort(key: &[u8], expected: &str, found: &str) -> Vec<u8> {
 pub trait Store {
     fn get(&mut self, key: &[u8]) -> Option<Vec<u8>>;
     fn put(&mut self, key: &[u8], value: &[u8]);
+
+    /// Optional prefix scan for stores supporting range reads. Returning `None` falls back
+    /// to key-by-key `get` calls.
+    fn get_prefix(&mut self, _prefix: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        None
+    }
+
+    /// Optional batch write. Defaults to sequential single-key `put` calls.
+    fn put_batch(&mut self, entries: &[(&[u8], &[u8])]) {
+        for (k, v) in entries {
+            self.put(k, v);
+        }
+    }
 }
 
 /// The durable plug over a store.
@@ -229,6 +260,10 @@ pub struct Durable<S> {
     /// record them again. Tracked as a set so overlapping `waves_ahead` calls do not overwrite
     /// earlier entries.
     replayed: HashSet<(u32, Vec<u32>)>,
+    /// Optional periodic checkpoint interval (every `N` completed ordered effect calls).
+    checkpoint_every: Option<u64>,
+    /// Completed ordered effect calls since the last checkpoint signal.
+    calls_since_checkpoint: u64,
 }
 
 /// The key a group's outcome is recorded under, in the running program: its step's frame
@@ -256,6 +291,11 @@ pub fn site_key(site: Place<'_>) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("site {}: {e}", site.id))
         .to_string()
         .into_bytes()
+}
+
+/// A record of the wrong kind where an outcome is kept: the store is not this plug's.
+fn misplaced(key: &[u8]) -> Vec<u8> {
+    format_abort(key, &RecordError::UnknownKind(KIND_CAPTURE))
 }
 
 fn site_meta(site_id: u32) -> String {
@@ -295,6 +335,19 @@ impl<S: Store> Durable<S> {
         Self {
             store,
             replayed: HashSet::new(),
+            checkpoint_every: None,
+            calls_since_checkpoint: 0,
+        }
+    }
+
+    /// Construct a durable plug that signals [`Hook::checkpoint`] after every `every`
+    /// completed ordered effect calls (`every == 0` disables periodic checkpoints).
+    pub fn with_checkpoint_every(store: S, every: u64) -> Self {
+        Self {
+            store,
+            replayed: HashSet::new(),
+            checkpoint_every: (every > 0).then_some(every),
+            calls_since_checkpoint: 0,
         }
     }
 
@@ -330,6 +383,7 @@ impl<S: Store> Hook for Durable<S> {
                 Before::Use(Outcome::Error(view.payload.to_vec()))
             }
             RecordKind::Skipped => Before::Skipped,
+            RecordKind::Capture => Before::Abort(misplaced(&key)),
         }
     }
 
@@ -369,6 +423,7 @@ impl<S: Store> Hook for Durable<S> {
             RecordKind::Value => GroupEnter::Skip(GroupOutcome::Value(view.payload.to_vec())),
             RecordKind::Error => GroupEnter::Skip(GroupOutcome::Error(view.payload.to_vec())),
             RecordKind::Skipped => GroupEnter::Skipped,
+            RecordKind::Capture => GroupEnter::Abort(misplaced(&key)),
         }
     }
 
@@ -379,6 +434,77 @@ impl<S: Store> Hook for Durable<S> {
             GroupOutcome::Error(bytes) => encode_error(&meta, bytes),
         };
         self.store.put(&group_key(group), &record);
+    }
+
+    fn checkpoint(&mut self) -> bool {
+        let Some(every) = self.checkpoint_every else {
+            return false;
+        };
+        self.calls_since_checkpoint += 1;
+        if self.calls_since_checkpoint >= every {
+            self.calls_since_checkpoint = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn put_pair(&mut self, key: &[u8], pair: &[u8]) {
+        self.store.put(key, &encode_capture(pair));
+    }
+
+    fn get_pair(&mut self, key: &[u8], branch_path: &[u32]) -> Option<Vec<u8>> {
+        let stored = self.store.get(key)?;
+        let view = decode_record(&stored).ok()?;
+        if view.kind != RecordKind::Capture {
+            return None;
+        }
+        let taken: serde_json::Value = serde_json::from_slice(view.payload).ok()?;
+        if taken.get("ended").is_some() {
+            return Some(view.payload.to_vec());
+        }
+        let branch = u32::try_from(taken.get("branch")?.as_u64()?).ok()?;
+        let pc = u32::try_from(taken.get("pc")?.as_u64()?).ok()?;
+        let local_path: Vec<u32> = taken
+            .get("path")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect::<Option<Vec<_>>>()?;
+
+        let smeta_check = tables::with(|t| {
+            let bmeta = t.branch(branch)?;
+            let smeta = bmeta.states.get(&pc)?;
+            let mut groups_to_check: Vec<u32> = smeta.open_groups.clone();
+            let mut next_ancestor = match (bmeta.is_each_item, bmeta.group) {
+                (true, Some(g)) => Some(g),
+                (false, Some(g)) => t.groups.get(g as usize).and_then(|gr| gr.parent),
+                (_, None) => None,
+            };
+            while let Some(gid) = next_ancestor {
+                if !groups_to_check.contains(&gid) {
+                    groups_to_check.push(gid);
+                }
+                next_ancestor = t.groups.get(gid as usize).and_then(|gr| gr.parent);
+            }
+            Some(groups_to_check)
+        })?;
+
+        let mut full_path = Vec::with_capacity(branch_path.len() + local_path.len());
+        full_path.extend_from_slice(branch_path);
+        full_path.extend_from_slice(&local_path);
+
+        for gid in smeta_check {
+            let gkey = tables::with(|t| {
+                let gmeta = t.groups.get(gid as usize)?;
+                let prefix = full_path.get(..gmeta.path.len())?;
+                tables::with_keys(|kt| keys::group_key(gid, prefix, kt, None)).ok()
+            })?;
+            if self.store.get(gkey.to_string().as_bytes()).is_some() {
+                return None;
+            }
+        }
+        Some(view.payload.to_vec())
     }
 }
 
@@ -426,6 +552,8 @@ mod tests {
             id_from: tables::IdFrom::Name,
             result_used: true,
             caught: false,
+            seq_rank: 0,
+            pass_modes: Vec::new(),
         };
         let site = |group, ordinal, path: Vec<Entry>| tables::Site {
             effect: "store/get-order".to_string(),
@@ -433,6 +561,7 @@ mod tests {
             ordinal,
             path,
             required: Vec::new(),
+            seq_rank: 0,
         };
         // `charge` is the step of a parallel body inside a pass of `each-order`.
         tables::set(Tables {
@@ -449,6 +578,7 @@ mod tests {
                 group("notify", None, vec![]),
             ],
             fails: Vec::new(),
+            branches: Vec::new(),
             carried: None,
         });
         Durable::new(Memory::default())
@@ -610,5 +740,15 @@ mod tests {
         };
         let text = String::from_utf8(payload).unwrap();
         assert!(text.contains("RECORD_PROVENANCE_MISMATCH"), "{text}");
+    }
+
+    #[test]
+    fn store_optional_prefix_and_batch_defaults_work() {
+        let mut mem = Memory::default();
+        assert!(mem.get_prefix(b"a").is_none());
+        mem.put_batch(&[(b"k1", b"v1"), (b"k2", b"v2")]);
+        assert_eq!(mem.puts, 2);
+        assert_eq!(mem.get(b"k1"), Some(b"v1".to_vec()));
+        assert_eq!(mem.get(b"k2"), Some(b"v2".to_vec()));
     }
 }

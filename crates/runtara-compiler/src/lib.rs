@@ -6,9 +6,12 @@
 //! own; [`link`] makes one wasm core module of a prebuilt runtime module and emitted
 //! functions.
 
-mod emit;
+mod emit_pure;
+mod emit_sm;
 pub mod link;
 mod liveness;
 mod opt;
 pub mod pure;
+mod settle;
+pub mod sm;
 pub mod workflow;

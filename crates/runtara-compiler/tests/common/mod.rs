@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+pub mod drive;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;

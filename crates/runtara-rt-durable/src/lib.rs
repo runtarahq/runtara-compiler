@@ -25,11 +25,27 @@
 /// module.
 pub use runtara_lisp_rt::abi;
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_checkpoint_every(carried: Option<&str>) -> Option<u64> {
+    let carried = carried?;
+    for token in carried.split([',', ';', ' ', '\n', '\t']) {
+        if let Some(raw) = token.trim().strip_prefix("checkpoint_every=")
+            && let Ok(every) = raw.parse::<u64>()
+        {
+            return Some(every);
+        }
+    }
+    None
+}
+
 #[cfg(target_arch = "wasm32")]
 mod module {
     use runtara_lisp_rt::abi::rt_free;
-    use runtara_lisp_rt::plug;
+    use runtara_lisp_rt::hook::{After, Before, GroupEnter, GroupOutcome, Hook, Place, Settled};
+    use runtara_lisp_rt::{plug, tables};
     use runtara_plug_durable::{Durable, Store};
+
+    use super::parse_checkpoint_every;
 
     #[link(wasm_import_module = "durable")]
     unsafe extern "C" {
@@ -74,9 +90,80 @@ mod module {
         }
     }
 
+    /// Durable plug initialized lazily after `rt_tables` has populated `tables::carried()`.
+    struct ConfiguredDurable {
+        inner: Option<Durable<Imported>>,
+    }
+
+    impl ConfiguredDurable {
+        fn durable(&mut self) -> &mut Durable<Imported> {
+            self.inner.get_or_insert_with(|| {
+                match parse_checkpoint_every(tables::carried().as_deref()) {
+                    Some(every) => Durable::with_checkpoint_every(Imported, every),
+                    None => Durable::new(Imported),
+                }
+            })
+        }
+    }
+
+    impl Hook for ConfiguredDurable {
+        fn before_effect(&mut self, site: Place<'_>, expiry: Option<i64>, args: &[u8]) -> Before {
+            self.durable().before_effect(site, expiry, args)
+        }
+
+        fn after_effect(&mut self, site: Place<'_>, settled: Settled<'_>) -> After {
+            self.durable().after_effect(site, settled)
+        }
+
+        fn group_enter(&mut self, group: Place<'_>) -> GroupEnter {
+            self.durable().group_enter(group)
+        }
+
+        fn group_exit(&mut self, group: Place<'_>, outcome: &GroupOutcome) {
+            self.durable().group_exit(group, outcome);
+        }
+
+        fn fail(&mut self, fail: Place<'_>, error: &[u8]) {
+            self.durable().fail(fail, error);
+        }
+
+        fn checkpoint(&mut self) -> bool {
+            self.durable().checkpoint()
+        }
+
+        fn put_pair(&mut self, key: &[u8], pair: &[u8]) {
+            self.durable().put_pair(key, pair);
+        }
+
+        fn get_pair(&mut self, key: &[u8], branch_path: &[u32]) -> Option<Vec<u8>> {
+            self.durable().get_pair(key, branch_path)
+        }
+    }
+
     /// Install the durable plug. A program calls this before anything else.
     #[unsafe(no_mangle)]
     pub extern "C" fn rt_plug_install() {
-        plug::install(Box::new(Durable::new(Imported)));
+        plug::install(Box::new(ConfiguredDurable { inner: None }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_checkpoint_every;
+
+    #[test]
+    fn parses_checkpoint_every_from_carried() {
+        assert_eq!(parse_checkpoint_every(None), None);
+        assert_eq!(parse_checkpoint_every(Some("")), None);
+        assert_eq!(parse_checkpoint_every(Some("other=1")), None);
+        assert_eq!(
+            parse_checkpoint_every(Some("checkpoint_every=1000")),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_checkpoint_every(Some("foo=bar, checkpoint_every=250")),
+            Some(250)
+        );
+        assert_eq!(parse_checkpoint_every(Some("checkpoint_every=abc")), None);
     }
 }

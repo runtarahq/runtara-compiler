@@ -70,15 +70,53 @@ pub struct Host {
     /// How many times the plug read and wrote the store.
     pub gets: usize,
     pub puts: usize,
+    /// The key of every put, in order.
+    pub put_keys: Vec<Vec<u8>>,
     /// The calls that were started and not yet taken, by ticket: the effect, its arguments
     /// and its expiry.
     pub started: BTreeMap<u32, (String, Value, i64)>,
     /// What the program asked of the host, in order: `call`, `start` and `take` with the
     /// effect's name, and `wait` with how many tickets.
     pub events: Vec<String>,
+    /// What the last run took where it suspended, as JSON: read from the runtime module's
+    /// `rt_snapshot_taken` where the module exports it (a compile that keeps it), and `None`
+    /// where it does not or nothing was taken.
+    pub snapshot: Option<Value>,
+    /// A host that crashes: when it has answered this many calls with a value or an error,
+    /// the next call traps, as a process that dies in the middle of a run, and nothing the
+    /// call would have done is done. It crashes once; `None` after.
+    pub crash_at: Option<usize>,
+    /// A host that crashes on store persistence: once `puts` reaches this count (after
+    /// persisting that `put` to [`Host::store`], or before the first `put` if `Some(0)`
+    /// when `puts == 0`), the `put` call traps as a process that dies during persistence.
+    /// It crashes once; `None` after.
+    pub crash_at_put: Option<usize>,
+    /// Whether the last run ended in a crash ([`Host::crash_at`] or [`Host::crash_at_put`]).
+    pub crashed: bool,
 }
 
 impl Host {
+    /// Configure [`Host::crash_at_put`] in builder style: traps once `puts` reaches `at`.
+    pub fn with_crash_at_put(mut self, at: usize) -> Self {
+        self.crash_at_put = Some(at);
+        self
+    }
+
+    /// Configure [`Host::crash_at_put`]: traps once `puts` reaches `at`.
+    pub fn crash_after_puts(&mut self, at: usize) {
+        self.crash_at_put = Some(at);
+    }
+
+    /// Total number of `put` operations persisted to [`Host::store`].
+    pub fn puts(&self) -> usize {
+        self.puts
+    }
+
+    /// Keys written to [`Host::store`] by `put`, in order.
+    pub fn put_keys(&self) -> &[Vec<u8>] {
+        &self.put_keys
+    }
+
     pub fn script(&mut self, effect: &str, answer: Answer) {
         self.script
             .entry(effect.to_string())
@@ -301,13 +339,19 @@ pub fn run(
                               args_len: i32,
                               expiry: i64,
                               out: i32|
-                              -> i32 {
+                              -> wasmtime::Result<i32> {
+                            let host = caller.data_mut();
+                            if host.crash_at == Some(host.calls.len()) {
+                                host.crash_at = None;
+                                host.crashed = true;
+                                return Err(wasmtime::Error::msg("the host crashed"));
+                            }
                             let arguments: Value =
                                 serde_json::from_slice(&read(&mut caller, args, args_len))
                                     .expect("an effect's arguments are JSON");
                             caller.data_mut().events.push(format!("call {effect}"));
                             let answer = caller.data_mut().answer(&effect, &arguments, expiry);
-                            answered(&mut caller, answer, out)
+                            Ok(answered(&mut caller, answer, out))
                         },
                     )
                     .unwrap();
@@ -399,12 +443,25 @@ pub fn run(
                          key: i32,
                          key_len: i32,
                          value: i32,
-                         value_len: i32| {
+                         value_len: i32|
+                         -> wasmtime::Result<()> {
                             let key = read(&mut caller, key, key_len);
                             let value = read(&mut caller, value, value_len);
                             let host = caller.data_mut();
+                            if host.crash_at_put == Some(0) && host.puts == 0 {
+                                host.crash_at_put = None;
+                                host.crashed = true;
+                                return Err(wasmtime::Error::msg("the host crashed"));
+                            }
                             host.puts += 1;
+                            host.put_keys.push(key.clone());
                             host.store.insert(key, value);
+                            if host.crash_at_put == Some(host.puts) {
+                                host.crash_at_put = None;
+                                host.crashed = true;
+                                return Err(wasmtime::Error::msg("the host crashed"));
+                            }
+                            Ok(())
                         },
                     )
                     .unwrap();
@@ -427,9 +484,15 @@ pub fn run(
     let function = instance
         .get_typed_func::<(i32, i32), i32>(&mut store, "run")
         .unwrap();
-    let record = function
-        .call(&mut store, (at, input.len() as i32))
-        .unwrap_or_else(|e| panic!("`run` trapped: {e}")) as usize;
+    store.data_mut().crashed = false;
+    let record = match function.call(&mut store, (at, input.len() as i32)) {
+        Ok(record) => record as usize,
+        Err(_) if store.data().crashed => {
+            let ended = Ended::Aborted(json!({"code": "HOST_CRASHED"}));
+            return (ended, store.into_data());
+        }
+        Err(e) => panic!("`run` trapped: {e}"),
+    };
     let word = |store: &Store<Host>, at: usize| {
         let mut bytes = [0; 4];
         memory.read(store, at, &mut bytes).unwrap();
@@ -444,6 +507,18 @@ pub fn run(
     memory.read(&store, ptr, &mut text).unwrap();
     let value: Value = serde_json::from_slice(&text)
         .unwrap_or_else(|e| panic!("the run's text is not JSON ({e}): {text:?}"));
+    let taken = instance
+        .get_typed_func::<(), i32>(&mut store, "rt_snapshot_taken")
+        .ok()
+        .map(|taken| taken.call(&mut store, ()).unwrap() as usize)
+        .filter(|at| *at != 0)
+        .map(|at| {
+            let (ptr, len) = (word(&store, at), word(&store, at + 4));
+            let mut bytes = vec![0; len];
+            memory.read(&store, ptr, &mut bytes).unwrap();
+            serde_json::from_slice(&bytes).expect("what was taken is JSON")
+        });
+    store.data_mut().snapshot = taken;
     let ended = match status {
         1 => Ended::Value(value),
         0 => Ended::Error(value),
@@ -452,4 +527,20 @@ pub fn run(
         other => panic!("`run` gave the status {other}"),
     };
     (ended, store.into_data())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_crash_at_put_builders_and_accessors() {
+        let mut host = Host::default().with_crash_at_put(2);
+        assert_eq!(host.crash_at_put, Some(2));
+        assert_eq!(host.puts(), 0);
+        assert!(host.put_keys().is_empty());
+
+        host.crash_after_puts(5);
+        assert_eq!(host.crash_at_put, Some(5));
+    }
 }
