@@ -55,6 +55,8 @@ fn arb_valid_tables() -> impl Strategy<Value = Tables> {
                     id_from: if named { IdFrom::Name } else { IdFrom::Derived },
                     result_used,
                     caught,
+                    seq_rank: 0,
+                    pass_modes: Vec::new(),
                 });
             }
 
@@ -75,6 +77,7 @@ fn arb_valid_tables() -> impl Strategy<Value = Tables> {
                         } else {
                             Vec::new()
                         },
+                        seq_rank: 0,
                     });
                 }
             }
@@ -83,6 +86,7 @@ fn arb_valid_tables() -> impl Strategy<Value = Tables> {
                 sites,
                 groups,
                 fails: Vec::new(),
+                branches: Vec::new(),
                 carried,
             }
         })
@@ -126,6 +130,8 @@ proptest! {
             id_from: IdFrom::Name,
             result_used: true,
             caught: false,
+            seq_rank: 0,
+            pass_modes: Vec::new(),
         };
         let bad = match kind {
             // Two root groups with identical step_id.
@@ -148,6 +154,7 @@ proptest! {
                         ordinal: 0,
                         path: vec![],
                         required: vec![],
+                        seq_rank: 0,
                     },
                     Site {
                         effect: "store/get".to_string(),
@@ -155,9 +162,11 @@ proptest! {
                         ordinal: 0,
                         path: vec![],
                         required: vec![],
+                        seq_rank: 0,
                     },
                 ],
                 fails: Vec::new(),
+                branches: Vec::new(),
                 carried: None,
             },
         };

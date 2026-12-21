@@ -177,19 +177,15 @@ fn run_durable_to_end(
     mut host: Host,
     input: &Value,
 ) -> Result<(Ended, Host), String> {
-    // A record is put once. The capture, under `_c`, is put again at each suspension.
-    let records = |host: &Host| host.store.keys().filter(|k| k.as_slice() != b"_c").count();
+    // A record is put once. Pair captures (`*_c`) may be put again at each suspension.
+    let records = |host: &Host| host.store.keys().filter(|k| !k.ends_with(b"_c")).count();
     let mut prev_keys = records(&host);
     for step in 1..=20 {
         host.put_keys.clear();
         let (ended, next) = run(engine, module, desc, host, input);
         host = next;
         let new_keys = records(&host).saturating_sub(prev_keys);
-        let puts = host
-            .put_keys
-            .iter()
-            .filter(|k| k.as_slice() != b"_c")
-            .count();
+        let puts = host.put_keys.iter().filter(|k| !k.ends_with(b"_c")).count();
         if puts != new_keys {
             return Err(format!(
                 "duplicate store put on run {step}: puts={puts}, new_keys={new_keys}"

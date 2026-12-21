@@ -10,30 +10,40 @@ update the documentation in the same change.
 - `crates/repo-checks` holds no product code. Its tests check the
   conventions below that can be checked mechanically.
 - `crates/runtara-lisp-rt` is the runtime: values, one function per
-  operator (`ops.rs`), JSON, handle scopes, the hook trait, and the
-  functions a wasm runtime module exports (`abi.rs`), the plug slot, the
-  site, group and fail tables, the required-input check, and the encoding
+  operator (`ops.rs`), JSON, handle scopes, the hook trait (`hook.rs`:
+  `before_effect`, `after_effect`, `group_enter`, `group_exit`, `fail`,
+  `checkpoint`, `put_pair`, `get_pair`), and the functions a wasm runtime
+  module exports (`abi.rs`), the plug slot, the site, group, fail and
+  branch tables (`tables.rs`: `Tables::to_json()` for the public schema
+  and `Tables::to_runtime_json()` with `seqRank`, `passModes`, and
+  `branches` for the runtime), the required-input check, and the encoding
   of the values a snapshot holds (`snapshot.rs`): the exact encoding, with
-  a deferred error carried once and shared where it was held, and NaN and
-  the infinities refused rather than written as `null`. It reads no
-  clock, no random source and no environment, and must stay so: the plain
-  runtime module has no imports, and a plug's are its own crate's.
+  a deferred error (`Deferred.id`) carried once, ancestor references
+  encoded as `{"~d": "<id>"}`, per-branch `"raised"` union via
+  `apply_raised`, and NaN and the infinities refused rather than written as
+  `null`. It reads no clock, no random source and no environment, and must
+  stay so: the plain runtime module has no imports, and a plug's are its
+  own crate's.
 - `crates/runtara-rt-plain` is that runtime as a wasm module with no plug.
   Its tests build it for `wasm32-unknown-unknown` and run it in wasmtime, so
   `cargo test` needs that target installed (`rust-toolchain.toml` names it).
 - `runtara-durable-keys` (`https://github.com/runtarahq/runtara-durable-keys`)
   is the one implementation of durability keys: the grammar, the record kinds,
-  keys built from a place and the tables, parsing and the prefix ranges, and
-  the step ID rule (`[a-z0-9-]`, 1 to 64 characters) with its normalization.
-  It has no dependencies: this workspace, Runtara's store and server all use
-  it as it is. No other code joins or splits a key. The workspace and the
-  examples pin it by revision, on its branch `run-key` (the run's key,
-  `_c`).
-- `crates/runtara-plug-durable` is the durable plug, a `Hook` over a store.
-  It keeps each capture under the run's key `_c`, and restores from it
-  where no step around its site has ended since.
+  keys built from a place and the tables (including `pair_key` for uniform
+  kind-`c` branch pairs `_c`, `x_c`, `each~i_c`), program-derived partial
+  order (`compare`, `OrderTables`, `PassMode`), parsing and the prefix
+  ranges, and the step ID rule (`[a-z0-9-]`, 1 to 64 characters) with its
+  normalization. It has no dependencies: this workspace, Runtara's store
+  and server all use it as it is. No other code joins or splits a key.
+- `crates/runtara-plug-durable` is the durable plug, a `Hook` over a store
+  (`Store::get`, `Store::put`, and optional `Store::get_prefix` and
+  `Store::put_batch`). It keeps each branch pair under kind `c` (`_c`,
+  `x_c`, `each~i_c`) via `put_pair`/`get_pair`, checks static
+  `open_groups` and ancestor group staleness, and optionally triggers
+  periodic checkpoints via `Hook::checkpoint` (`with_checkpoint_every`).
   `crates/runtara-rt-durable` is the runtime with that plug as a wasm
-  module; its store is two imports.
+  module; its store is two imports (and supports `"checkpoint_every=<N>"`
+  via `tables::carried()`).
 - `crates/runtara-lisp-forms` holds the general kernel (`GExpr`), which is
   all the compiler compiles, and the lowering of a workflow into it
   (`lower.rs`). `forms.rs` is the way in for an embedder's forms: calls that
@@ -63,41 +73,58 @@ update the documentation in the same change.
 - `crates/runtara-compiler` is the compiler. `workflow.rs` compiles a
   workflow and describes the module; `settle.rs` binds every effect that is
   an argument, and the arguments before it, in a `let`, so that nothing is
-  held on the stack of handles while an effect runs or suspends; `emit.rs`
-  emits the general kernel as wasm. The description gives each site its live
-  map (`Live`): what the program holds there, `None` inside a parallel form
-  or a `:keys` default. Under a plug, a site with a map takes those values
-  where the program suspends, and offers them to the plug (`Hook::captured`),
-  and keeps them for `rt_snapshot_taken`. A run under a plug asks it for a
-  capture to resume from (`Hook::restore`), and its code goes straight down
-  to the capture's site, taking what the capture holds in place of what made
-  it (`docs/restore-plan.md`); with none, or one it cannot use, it replays
-  from the start. A capture names the
-  build it is good for (`Description::build`: the emitted code and
-  constants, tables and live maps, where `fingerprint` is the inputs; a
-  source laid out otherwise has the same build), and is refused where the
-  runtime holds what it does not take: a parallel form's state, or other
-  deadlines than the compiler saw. Where a parallel form that no other is
-  around suspends, the capture is around the form (`Description::forms`),
-  with the value of each body that ended and, for each that waits, what
-  it held from its start where it suspended (`Description::frames`); a
-  restore goes down into each waiting body. Run ahead in waves, a body
-  keeps where it stops the same way, and the next wave goes down to it.
-  `tests/capture.rs` checks what is taken; `tests/restore.rs` checks a
-  restored run against a replay, with a fuzz, and `tests/recovery.rs` runs
-  the workflows in `tests/recovery/` through a crash at each of their calls.
-  `pure.rs` compiles pure expressions (`PureExprIr`) on their own;
-  `link.rs` makes one module of a runtime module and emitted functions, and
-  joins the two where one gives what the other would import (an effect the
-  runtime module answers, a runtime module's own entry) and where the
-  runtime module is to call an import it was not built with (a function an
-  effect's call is handed, by its place in the function table). An effect's
-  declaration says which (`EffectImports`); no effect is named for it.
-  `docs/linking.md` has the
+  held on the stack of handles while an effect runs or suspends; `sm.rs`
+  lowers each branch (`run`, each `Parallel` body, each overlapping `Each`
+  body) in a single pass into a verified, stackless, coarse-grained
+  state-machine IR (`CompiledBranch`, `Block`, `PureOp`, `Term`), computes
+  slot and buffer liveness, lowers effectful `:keys` defaults into
+  explicit blocks, and validates all invariants via `verify_program`;
+  `emit_pure.rs` emits pure sub-expressions, patterns, literals, collection
+  forms, pure loops, `try`, and `fail`; `emit_sm.rs` emits each
+  `CompiledBranch` once as a single `br_table` Wasm function shared by wave
+  lookahead (`mode = 1`) and ordered execution (`mode = 0`). The
+  description gives each site its live map (`Description::live`), and
+  gives each branch a map from capturable `pc` to its live values
+  (`Description::branches`). Under a plug, at a suspension (or when
+  `Hook::checkpoint` triggers in ordered execution), each open branch takes
+  its live slots, active sequential `Each` buffers, local path, and
+  deadlines (`rt_branch_capture_end`), writes its durable pair under kind
+  `c` (`_c`, `x_c`, `each~i_c`) via `Hook::put_pair` (with ended child
+  pairs buffered on the parent and flushed when a sibling suspends), and
+  keeps the root `_c` capture for `rt_snapshot_taken`. On resume, each
+  branch asks `Hook::get_pair` (`rt_branch_enter`), verifies
+  `Description::build` (the emitted code and constants,
+  `Tables::to_runtime_json()`, `live`, and `branches`, where `fingerprint`
+  is the inputs; a source laid out otherwise has the same build) and
+  static `open_groups` staleness, restores its live state, and jumps
+  directly to `pc` via `br_table` (`docs/restore-plan.md`); an ended
+  child branch returns its value without re-running, and a missing,
+  refused, wrong-build, or stale pair starts that branch at `pc = 0` to
+  replay its records. Cross-branch `DeferredError`s share one `Deferred.id`
+  via ancestor `{"~d": "<id>"}` references and per-branch `"raised"` union.
+  Wave lookahead (`mode = 1`) runs the same `CompiledBranch` Wasm functions
+  using in-memory `wave_pairs`, O(1) `started_by_ticket` lookups, and
+  bounded early wave exit (`MAX_WAVE_TICKETS`,
+  `CONSECUTIVE_SINGLE_BRANCH_LIMIT`). `tests/capture.rs` checks what is
+  taken; `tests/restore.rs` checks a restored run against a replay across
+  nesting depths and cross-branch deferred errors, with a fuzz;
+  `tests/recovery.rs` runs the workflows in `tests/recovery/` through a
+  crash at each call and at each pair `put`; `tests/sm_verify_props.rs`
+  and `tests/s1_order_props.rs` check state-machine verification and S1
+  key ordering; and `proofs/event-horizon/` holds the Lean 4 specification
+  and proofs. `pure.rs` compiles pure expressions (`PureExprIr`) on their
+  own (sharing `emit_pure.rs`); `link.rs` makes one module of a runtime
+  module and emitted functions, and joins the two where one gives what the
+  other would import (an effect the runtime module answers, a runtime
+  module's own entry) and where the runtime module is to call an import it
+  was not built with (a function an effect's call is handed, by its place
+  in the function table). An effect's declaration says which
+  (`EffectImports`); no effect is named for it. `docs/linking.md` has the
   linking method and its measurements; the examples `linking_measure` and
   `pure_measure` (`cargo run --release -p runtara-compiler --example ...`)
   repeat the measurements. `docs/replay.md` has what a resume costs under
-  the durable plug as a run's history grows; `replay_measure` repeats it.
+  the durable plug as a run's history grows (`replay_measure`) and what
+  wave lookahead costs (`waves_measure`).
 - `crates/runtara-compiler/tests/language_cases.rs` runs every row of
   `cases.tsv` and of `cases_with_input.tsv` through compiled wasm. That is
   the one place a pure expression is evaluated: there is no interpreter, and

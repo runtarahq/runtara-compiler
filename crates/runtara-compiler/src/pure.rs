@@ -37,7 +37,7 @@ use runtara_lisp::pure_expr::PureExprIr;
 use runtara_lisp_forms::GExpr;
 use wasm_encoder::{BlockType, Function, Instruction as I};
 
-use crate::emit::{Emit, I32, Module, store};
+use crate::emit_pure::{I32, PureEmit, store};
 use crate::link::{LinkError, Linked, Program, Runtime, Signature, link};
 
 /// Why expressions did not compile.
@@ -80,7 +80,6 @@ pub fn compile(
     let mut program = Program::new(runtime);
     emit_alloc(&mut program);
     let record = program.scratch(12);
-    let mut module = Module::new(&mut program, None, false);
     let mut names = vec!["alloc", "memory"];
     for (name, expr) in expressions {
         if names.contains(name) {
@@ -88,7 +87,7 @@ pub fn compile(
         }
         names.push(name);
         let optimized = crate::opt::optimize(&GExpr::from(*expr));
-        emit_expression(&mut program, &mut module, name, &optimized, record);
+        emit_expression(&mut program, name, &optimized, record);
     }
     Ok(link(runtime, &program, true)?)
 }
@@ -106,14 +105,8 @@ pub(crate) fn emit_alloc(program: &mut Program) {
 
 /// The expression's own function, and the exported one that decodes the input, calls it and
 /// writes the result's record.
-fn emit_expression(
-    program: &mut Program,
-    module: &mut Module<'_>,
-    name: &str,
-    expr: &GExpr,
-    record: u32,
-) {
-    let body = emit_body(program, module, expr);
+fn emit_expression(program: &mut Program, name: &str, expr: &GExpr, record: u32) {
+    let body = emit_body(program, expr);
     let (body, stack, path) = body;
     let decode = program.runtime("rt_json_decode");
     let encode = program.runtime("rt_json_encode");
@@ -177,19 +170,15 @@ fn emit_expression(
 /// The function of an expression, taking the input's handle, the address of the stack of
 /// handles and the address of the path; and that stack and that path, which the caller
 /// passes.
-pub(crate) fn emit_body(
-    program: &mut Program,
-    module: &mut Module<'_>,
-    expr: &GExpr,
-) -> (u32, u32, u32) {
-    let mut emit = Emit::new(program, module, crate::liveness::analyze(expr));
+pub(crate) fn emit_body(program: &mut Program, expr: &GExpr) -> (u32, u32, u32) {
+    let mut emit = PureEmit::for_function(program);
     emit.expr_root(expr);
-    let (function, deepest, deepest_path) = emit.finish();
+    let (function, deepest) = emit.finish_function();
     let body = program.declare(Signature::new(&[I32, I32, I32], &[I32]));
     program.define(body, function, None);
     (
         body,
         program.scratch(deepest.max(1) * 4),
-        program.scratch(deepest_path.max(1) * 4),
+        program.scratch(4),
     )
 }

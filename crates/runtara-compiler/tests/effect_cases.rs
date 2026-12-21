@@ -265,41 +265,14 @@ fn check_capture(
     if let Some(why) = taken.get("refused") {
         return Err(format!("the capture was refused: {why}"));
     }
-    let site = taken["site"].as_u64().ok_or("no site")? as usize;
-    // Around a parallel form, what is live around it; at a site, what is live there.
-    let live = match taken["form"].as_bool() {
-        Some(true) => description.forms.get(&(site as u32)),
-        _ => description.live.get(site).and_then(Option::as_ref),
-    };
-    let Some(live) = live else {
+    let branch = taken["branch"].as_u64().ok_or("no branch")? as usize;
+    let pc = taken["pc"].as_u64().ok_or("no pc")? as u32;
+    let Some(live) = description.branches.get(branch).and_then(|b| b.get(&pc)) else {
         return Err(format!(
-            "took {taken} at site {site}, which has no live map"
+            "took {taken} at branch {branch} pc {pc}, which has no live map"
         ));
     };
-    let mut values = runtara_lisp_rt::snapshot::decode(&taken["values"]).map_err(|e| e.0)?;
-    // Around a form, a vector after the others for each body that waits: what it held where
-    // it suspended, as that site's frame says, or nothing where it runs again.
-    let waiting = taken["waiting"].as_array().cloned().unwrap_or_default();
-    if values.len() < waiting.len() {
-        return Err(format!(
-            "took {} values for {} bodies",
-            values.len(),
-            waiting.len()
-        ));
-    }
-    let held = values.split_off(values.len() - waiting.len());
-    for (body, held) in waiting.iter().zip(held) {
-        let runtara_lisp_rt::value::RValue::Vector(held) = held else {
-            return Err(format!("{body} held no vector"));
-        };
-        let frame = match body["site"].as_u64() {
-            Some(site) => description.frames.get(&(site as u32)).map(Vec::len),
-            None => Some(0),
-        };
-        if frame != Some(held.len()) {
-            return Err(format!("{body} held {} values for {frame:?}", held.len()));
-        }
-    }
+    let values = runtara_lisp_rt::snapshot::decode(&taken["values"]).map_err(|e| e.0)?;
     if values.len() != live.len() {
         return Err(format!("took {} values for {live:?}", values.len()));
     }
@@ -403,7 +376,7 @@ fn every_effect_case_gives_its_result_with_no_plug_and_with_the_durable_plug() {
                     host = after;
                     runs += 1;
                     if !keep {
-                        host.store.remove(b"_c".as_slice());
+                        host.store.retain(|k, _| !k.ends_with(b"_c"));
                     }
                     if let Err(why) = check_capture(&ended, &host, &durable.description) {
                         fail(&mode("durable plug, captured"), why);

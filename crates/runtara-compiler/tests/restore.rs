@@ -464,18 +464,22 @@ fn long_items(n: usize) -> String {
     )
 }
 
-/// Drive the program `program(n)` makes, `bodies` bodies of `n` calls that each suspend
+/// Drive the program `program(n)` makes, with `calls_for(n)` calls that each suspend
 /// once, every way: it ends as the replay does. And restored, a resume goes down into each
 /// body that waits: at twice the length, a resume reads as much as before, where replayed,
 /// it runs every body from its start and reads more.
-fn long_bodies(program: impl Fn(usize) -> String, bodies: usize, waves: bool) {
+fn long_bodies_calls(
+    program: impl Fn(usize) -> String,
+    calls_for: impl Fn(usize) -> usize,
+    waves: bool,
+) {
     let reads = |n: usize| {
         let source = program(n);
         let ready = match waves {
             true => ready_in_waves(&source),
             false => ready(&source),
         };
-        let calls = bodies * n;
+        let calls = calls_for(n);
         let script = suspending("store/get-order", (0..calls).map(|_| json!({"total": 1})));
         let replayed = drive(&ready, &json!({}), &script, Keeps::None, Crash::Never);
         assert_eq!(replayed.ended, Ended::Value(json!(calls)));
@@ -524,6 +528,54 @@ fn long_bodies(program: impl Fn(usize) -> String, bodies: usize, waves: bool) {
     );
 }
 
+fn long_bodies(program: impl Fn(usize) -> String, bodies: usize, waves: bool) {
+    long_bodies_calls(program, |n| bodies * n, waves);
+}
+
+/// 2-level nested (`NESTED`): an outer `future` runs a `loop` of `n` passes, each
+/// spawning two inner `future`s beside a sibling outer `future`.
+fn nested_two_levels(n: usize) -> String {
+    format!(
+        "(defn run [data]
+  (let [order (future (store/get-order {{:id 0}}))
+        total (future ^{{:id \"outer-loop\"}}
+                      (loop [i 0 acc 0]
+                        (if (< i {n})
+                          (let [left  (future (store/get-order {{:id (+ (* i 2) 1)}}))
+                                right (future (store/get-order {{:id (+ (* i 2) 2)}}))]
+                            (recur (inc i) (+ acc (:total @left) (:total @right))))
+                          acc)))]
+    (+ (:total @order) @total)))"
+    )
+}
+
+/// 3-level nested: an outer `future` contains both a `future` and a chunked `pmap`,
+/// each running a `loop` of `n` passes with an inner `future` per pass.
+fn nested_three_levels(n: usize) -> String {
+    format!(
+        "(defn run [data]
+  (let [outer (future
+                (let [mid (future ^{{:id \"mid-loop\"}}
+                                  (loop [i 0 acc 0]
+                                    (if (< i {n})
+                                      (let [mid-leaf (future (store/get-order {{:id (+ i 1)}}))]
+                                        (recur (inc i) (+ acc (:total @mid-leaf))))
+                                      acc)))
+                      fan ^{{:id \"mid-fan\" :parallelism 2}}
+                          (pmap (fn [k]
+                                  ^{{:id \"fan-loop\"}}
+                                  (loop [j 0 acc 0]
+                                    (if (< j {n})
+                                      (let [fan-leaf (future (store/get-order {{:id (+ (* (+ k 1) 1000) j)}}))]
+                                        (recur (inc j) (+ acc (:total @fan-leaf))))
+                                      acc)))
+                                [0 1])]
+                  (+ @mid (reduce + 0 fan))))
+        side  (future (store/get-order {{:id 9999}}))]
+    (+ @outer (:total @side))))"
+    )
+}
+
 #[test]
 fn long_branches_resume_inside_the_branch_that_waits() {
     long_bodies(long_branches, 2, false);
@@ -542,6 +594,280 @@ fn long_items_that_overlap_resume_inside_the_item_that_waits() {
 #[test]
 fn long_items_that_overlap_resume_inside_the_item_that_waits_in_waves() {
     long_bodies(long_items, 3, true);
+}
+
+#[test]
+fn nested_two_levels_resume_inside_the_branch_that_waits() {
+    long_bodies_calls(nested_two_levels, |n| 2 * n + 1, false);
+}
+
+#[test]
+fn nested_two_levels_resume_inside_the_branch_that_waits_in_waves() {
+    long_bodies_calls(nested_two_levels, |n| 2 * n + 1, true);
+}
+
+#[test]
+fn nested_three_levels_resume_inside_the_branch_that_waits() {
+    long_bodies_calls(nested_three_levels, |n| 3 * n + 1, false);
+}
+
+#[test]
+fn nested_three_levels_resume_inside_the_branch_that_waits_in_waves() {
+    long_bodies_calls(nested_three_levels, |n| 3 * n + 1, true);
+}
+
+fn check_cross_branch_deferred(program: &str, script: &[(&str, Answer)]) {
+    let sorted = |driven: &Driven| {
+        let mut calls: Vec<String> = driven
+            .calls
+            .iter()
+            .map(|c| format!("{} {}", c.effect, c.arguments))
+            .collect();
+        calls.sort();
+        calls
+    };
+    for waves in [false, true] {
+        let compiled = match waves {
+            true => ready_in_waves(program),
+            false => ready(program),
+        };
+        let replayed = drive(&compiled, &json!({}), script, Keeps::None, Crash::Never);
+        assert!(
+            !matches!(replayed.ended, Ended::Aborted(_)),
+            "waves={waves}: {:?}",
+            replayed.ended
+        );
+        for (way, keeps, crash) in [
+            ("every capture kept", Keeps::Every, Crash::Never),
+            ("one capture in three kept", Keeps::OneIn(3), Crash::Never),
+            (
+                "every capture kept, crashing every run",
+                Keeps::Every,
+                Crash::EveryRun(1),
+            ),
+            (
+                "one in two kept, crashing every run",
+                Keeps::OneIn(2),
+                Crash::EveryRun(1),
+            ),
+        ] {
+            let driven = drive(&compiled, &json!({}), script, keeps, crash);
+            assert_eq!(driven.ended, replayed.ended, "waves={waves} {way}");
+            assert_eq!(sorted(&driven), sorted(&replayed), "waves={waves} {way}");
+        }
+    }
+}
+
+#[test]
+fn cross_branch_deferred_error_and_raise_unread_match_replay() {
+    let signal_script = suspending(
+        "runtara.core/wait-for-signal",
+        [
+            json!({"k": 7, "read": false}),
+            json!({"k": 7, "read": false}),
+        ],
+    );
+
+    // 1-level caught cross-branch (both direct failure and suspend-then-fail on `f`).
+    for f_script in [
+        vec![("store/get-order", Answer::Error(json!({"code": "GONE"})))],
+        vec![
+            ("store/get-order", Answer::NotYet(json!("later"))),
+            ("store/get-order", Answer::Error(json!({"code": "GONE"}))),
+        ],
+    ] {
+        let mut script = f_script;
+        script.extend(signal_script.clone());
+        let caught_1 = "(defn run [data]
+          (let [f (future (store/get-order {:id 0}))]
+            (let [b1 (future (let [_ (wf/wait-for-signal)] (try (fn [] @f) (fn [e] (:code e)))))
+                  b2 (future (let [m (wf/wait-for-signal)] (:k m)))]
+              [@b1 @b2])))";
+        let compiled = ready(caught_1);
+        let replayed = drive(&compiled, &json!({}), &script, Keeps::None, Crash::Never);
+        assert_eq!(replayed.ended, Ended::Value(json!(["GONE", 7])));
+        check_cross_branch_deferred(caught_1, &script);
+
+        // 1-level unread cross-branch: `b1` takes the false branch so `raise-unread` fires.
+        let unread_1 = "(defn run [data]
+          (let [f (future (store/get-order {:id 0}))]
+            (let [b1 (future (let [m1 (wf/wait-for-signal)] (if (:read m1) @f \"skipped\")))
+                  b2 (future (let [m2 (wf/wait-for-signal)] (:k m2)))]
+              [@b1 @b2])))";
+        let compiled = ready(unread_1);
+        let replayed = drive(&compiled, &json!({}), &script, Keeps::None, Crash::Never);
+        assert!(
+            matches!(&replayed.ended, Ended::Error(err) if err["code"] == "GONE"),
+            "{:?}",
+            replayed.ended
+        );
+        check_cross_branch_deferred(unread_1, &script);
+    }
+
+    // 2-level nested variants: `f` raised (or skipped) inside a doubly nested branch.
+    let signal_script_2 = suspending(
+        "runtara.core/wait-for-signal",
+        [
+            json!({"k": 2, "read": false}),
+            json!({"k": 2, "read": false}),
+            json!({"k": 2, "read": false}),
+        ],
+    );
+    let mut script_2 = vec![
+        ("store/get-order", Answer::NotYet(json!("later"))),
+        ("store/get-order", Answer::Error(json!({"code": "GONE"}))),
+    ];
+    script_2.extend(signal_script_2);
+
+    let caught_2 = "(defn run [data]
+      (let [f (future (store/get-order {:id 0}))]
+        (let [outer (future
+                      (let [inner (future
+                                    (let [_ (wf/wait-for-signal)]
+                                      (try (fn [] @f) (fn [e] (:code e)))))
+                            sib   (future
+                                    (let [m2 (wf/wait-for-signal)]
+                                      (:k m2)))]
+                        [@inner @sib]))
+              peer  (future (let [m3 (wf/wait-for-signal)] (:k m3)))]
+          [@outer @peer])))";
+    let replayed = drive(
+        &ready(caught_2),
+        &json!({}),
+        &script_2,
+        Keeps::None,
+        Crash::Never,
+    );
+    assert_eq!(replayed.ended, Ended::Value(json!([["GONE", 2], 2])));
+    check_cross_branch_deferred(caught_2, &script_2);
+
+    let unread_2 = "(defn run [data]
+      (let [f (future (store/get-order {:id 0}))]
+        (let [outer (future
+                      (let [inner (future
+                                    (let [m1 (wf/wait-for-signal)]
+                                      (if (:read m1) @f \"skipped\")))
+                            sib   (future
+                                    (let [m2 (wf/wait-for-signal)]
+                                      (:k m2)))]
+                        [@inner @sib]))
+              peer  (future (let [m3 (wf/wait-for-signal)] (:k m3)))]
+          [@outer @peer])))";
+    let replayed = drive(
+        &ready(unread_2),
+        &json!({}),
+        &script_2,
+        Keeps::None,
+        Crash::Never,
+    );
+    assert!(
+        matches!(&replayed.ended, Ended::Error(err) if err["code"] == "GONE"),
+        "{:?}",
+        replayed.ended
+    );
+    check_cross_branch_deferred(unread_2, &script_2);
+}
+
+#[test]
+fn same_branch_deferred_error_step_wrap_resumes_and_matches_replay() {
+    let programs = [
+        // Bare `try` on the same branch as `(let [f (future ...)] ...)`.
+        "(defn run [data]
+          (let [f (future (store/get-order {:id 0}))]
+            (let [res (try
+                        (fn [] (do @f ^{:id \"body-sig\"} (wf/wait-for-signal) 42))
+                        (fn [e] (let [_ ^{:id \"handler-sig\"} (wf/wait-for-signal)] (:code e))))]
+              res)))",
+        // Step-wrapped `try` (`^{:id "step-wrap"}`) on the same branch as `f` via `loop`.
+        "(defn run [data]
+          (let [f (future (store/get-order {:id 0}))]
+            (let [res ^{:id \"step-wrap\"}
+                      (loop [i 0 out nil]
+                        (if (< i 1)
+                          (recur (inc i)
+                                 (try
+                                   (fn [] (do @f ^{:id \"body-sig\"} (wf/wait-for-signal) 42))
+                                   (fn [e] (let [_ ^{:id \"handler-sig\"} (wf/wait-for-signal)] (:code e)))))
+                          out))]
+              res)))",
+        // Step-wrapped `try` (`^{:id "step-wrap"}`) on a child `future` reading `f`.
+        "(defn run [data]
+          (let [f (future (store/get-order {:id 0}))]
+            (let [res ^{:id \"step-wrap\"}
+                      (future
+                        (try
+                          (fn [] (do @f ^{:id \"body-sig\"} (wf/wait-for-signal) 42))
+                          (fn [e] (let [_ ^{:id \"handler-sig\"} (wf/wait-for-signal)] (:code e)))))]
+              @res)))",
+    ];
+    type Scenario<'a> = (&'a str, Vec<(&'a str, Answer)>, Value);
+    let scenarios: Vec<Scenario<'_>> = vec![
+        (
+            "f suspends then succeeds; try body suspends",
+            vec![
+                ("store/get-order", Answer::NotYet(json!("later"))),
+                ("store/get-order", Answer::Value(json!({"total": 10}))),
+                ("runtara.core/wait-for-signal", Answer::NotYet(json!("sig"))),
+                ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ],
+            json!(42),
+        ),
+        (
+            "f suspends then fails; try catches and handler suspends",
+            vec![
+                ("store/get-order", Answer::NotYet(json!("later"))),
+                ("store/get-order", Answer::Error(json!({"code": "GONE"}))),
+                ("runtara.core/wait-for-signal", Answer::NotYet(json!("sig"))),
+                ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ],
+            json!("GONE"),
+        ),
+        (
+            "f fails immediately; try catches and handler suspends",
+            vec![
+                ("store/get-order", Answer::Error(json!({"code": "GONE"}))),
+                ("runtara.core/wait-for-signal", Answer::NotYet(json!("sig"))),
+                ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ],
+            json!("GONE"),
+        ),
+    ];
+
+    for program in programs {
+        for (label, script, expected) in &scenarios {
+            for waves in [false, true] {
+                let compiled = if waves {
+                    ready_in_waves(program)
+                } else {
+                    ready(program)
+                };
+                let replayed = drive(&compiled, &json!({}), script, Keeps::None, Crash::Never);
+                assert_eq!(
+                    replayed.ended,
+                    Ended::Value(expected.clone()),
+                    "{label} waves={waves}"
+                );
+                for (way, keeps, crash) in [
+                    ("Keeps::Every", Keeps::Every, Crash::Never),
+                    ("Keeps::OneIn(2)", Keeps::OneIn(2), Crash::Never),
+                    (
+                        "Keeps::Every + Crash::EveryRun(1)",
+                        Keeps::Every,
+                        Crash::EveryRun(1),
+                    ),
+                    (
+                        "Keeps::OneIn(2) + Crash::EveryRun(1)",
+                        Keeps::OneIn(2),
+                        Crash::EveryRun(1),
+                    ),
+                ] {
+                    let driven = drive(&compiled, &json!({}), script, keeps, crash);
+                    assert_eq!(driven.ended, replayed.ended, "{label} waves={waves} {way}");
+                    assert_eq!(driven.calls, replayed.calls, "{label} waves={waves} {way}");
+                }
+            }
+        }
+    }
 }
 
 /// A program whose capture, taken inside step `sum`, the store keeps after the step has
@@ -801,89 +1127,368 @@ proptest! {
     }
 }
 
-/// The name of a step whose body is `body`, where it is one: where the body calls an effect.
-fn step(body: &str) -> &'static str {
-    if body.contains("ID") { "^{:id ID}" } else { "" }
+#[derive(Debug, Clone)]
+enum FuzzExpr {
+    Int(i64),
+    Signal,
+    Echo(i64),
+    Order(i64),
+    Add(Box<FuzzExpr>, Box<FuzzExpr>),
+    Let(Box<FuzzExpr>, Box<FuzzExpr>, Box<FuzzExpr>),
+    Loop(i64, Box<FuzzExpr>),
+    Mapv(Box<FuzzExpr>),
+    Try(Box<FuzzExpr>, Box<FuzzExpr>),
+    If(Box<FuzzExpr>, Box<FuzzExpr>, Box<FuzzExpr>),
+    FailBig(Box<FuzzExpr>),
+    FuturePair(Box<FuzzBranch>, Box<FuzzBranch>),
+    Pmap(Option<u32>, Box<FuzzBranch>),
+    NestedFutureLoop(i64, Box<FuzzBranch>, Box<FuzzBranch>, Box<FuzzBranch>),
+    CrossBranchTry(Box<FuzzBranch>, Box<FuzzBranch>, Box<FuzzBranch>),
+}
+
+impl FuzzExpr {
+    fn is_effectful(&self) -> bool {
+        match self {
+            Self::Int(_) => false,
+            Self::Signal
+            | Self::Echo(_)
+            | Self::Order(_)
+            | Self::FuturePair(_, _)
+            | Self::NestedFutureLoop(_, _, _, _)
+            | Self::CrossBranchTry(_, _, _) => true,
+            Self::Pmap(_, body) => body.is_effectful(),
+            Self::Loop(_, body) | Self::Mapv(body) => body.is_effectful(),
+            Self::Add(a, b) | Self::Try(a, b) => a.is_effectful() || b.is_effectful(),
+            Self::Let(a, b, c) | Self::If(a, b, c) => {
+                a.is_effectful() || b.is_effectful() || c.is_effectful()
+            }
+            Self::FailBig(inner) => inner.is_effectful(),
+        }
+    }
+
+    fn render(&self, step_seq: &mut usize, fut_seq: &mut usize) -> String {
+        let mut next_step = || {
+            *step_seq += 1;
+            format!("\"s{}\"", *step_seq)
+        };
+        match self {
+            Self::Int(n) => n.to_string(),
+            Self::Signal => format!("(:k ^{{:id {}}} (wf/wait-for-signal))", next_step()),
+            Self::Echo(n) => format!("(:n (:echo ^{{:id {}}} (echo/e {{:n {n}}})))", next_step()),
+            Self::Order(n) => format!(
+                "(:total ^{{:id {}}} (store/get-order {{:id {n}}}))",
+                next_step()
+            ),
+            Self::Add(a, b) => {
+                let ra = a.render(step_seq, fut_seq);
+                let rb = b.render(step_seq, fut_seq);
+                format!("(+ {ra} {rb})")
+            }
+            Self::Let(a, b, c) => {
+                let ra = a.render(step_seq, fut_seq);
+                let rb = b.render(step_seq, fut_seq);
+                let rc = c.render(step_seq, fut_seq);
+                format!("(let [a {ra} b {rb}] (+ a b {rc}))")
+            }
+            Self::Loop(m, body) => {
+                let meta = if body.is_effectful() {
+                    format!("^{{:id {}}} ", next_step())
+                } else {
+                    String::new()
+                };
+                let rb = body.render(step_seq, fut_seq);
+                format!(
+                    "{meta}(loop [i 0 acc 0] (if (< i {m}) (recur (inc i) (+ acc i {rb})) acc))"
+                )
+            }
+            Self::Mapv(body) => {
+                let meta = if body.is_effectful() {
+                    format!("^{{:id {}}} ", next_step())
+                } else {
+                    String::new()
+                };
+                let rb = body.render(step_seq, fut_seq);
+                format!("(reduce + 0 {meta}(mapv (fn [x] (+ x {rb})) [1 2]))")
+            }
+            Self::Try(a, b) => {
+                let ra = a.render(step_seq, fut_seq);
+                let rb = b.render(step_seq, fut_seq);
+                format!("(try (fn [] {ra}) (fn [e] {rb}))")
+            }
+            Self::If(c, a, b) => {
+                let rc = c.render(step_seq, fut_seq);
+                let ra = a.render(step_seq, fut_seq);
+                let rb = b.render(step_seq, fut_seq);
+                format!("(if (odd? {rc}) {ra} {rb})")
+            }
+            Self::FailBig(inner) => {
+                let ri = inner.render(step_seq, fut_seq);
+                format!("(let [v {ri}] (if (> v 12) (fail {{:code \"BIG\"}}) v))")
+            }
+            Self::FuturePair(a, b) => render_future_pair(a, b, step_seq, fut_seq),
+            Self::Pmap(limit, b) => render_pmap(*limit, b, step_seq, fut_seq),
+            Self::NestedFutureLoop(m, a, b, c) => {
+                render_nested_future_loop(*m, a, b, c, step_seq, fut_seq)
+            }
+            Self::CrossBranchTry(f_val, b1, b2) => {
+                render_cross_branch_try(f_val, b1, b2, step_seq, fut_seq)
+            }
+        }
+    }
+}
+
+/// The body of a parallel branch: its one effect, `mail/send`, answers the same whichever
+/// branch calls it first, so that the branches' order cannot change what the program gives.
+#[derive(Debug, Clone)]
+enum FuzzBranch {
+    Int(i64),
+    Mail(i64),
+    Let(Box<FuzzBranch>, Box<FuzzBranch>),
+    Loop(i64, Box<FuzzBranch>),
+    Try(Box<FuzzBranch>, Box<FuzzBranch>),
+    Pmap(Option<u32>, Box<FuzzBranch>),
+    FuturePair(Box<FuzzBranch>, Box<FuzzBranch>),
+    NestedFutureLoop(i64, Box<FuzzBranch>, Box<FuzzBranch>, Box<FuzzBranch>),
+    CrossBranchTry(Box<FuzzBranch>, Box<FuzzBranch>, Box<FuzzBranch>),
+}
+
+impl FuzzBranch {
+    fn is_effectful(&self) -> bool {
+        match self {
+            Self::Int(_) => false,
+            Self::Mail(_)
+            | Self::FuturePair(_, _)
+            | Self::NestedFutureLoop(_, _, _, _)
+            | Self::CrossBranchTry(_, _, _) => true,
+            Self::Pmap(_, body) | Self::Loop(_, body) => body.is_effectful(),
+            Self::Let(a, b) | Self::Try(a, b) => a.is_effectful() || b.is_effectful(),
+        }
+    }
+
+    fn is_step_expr(&self) -> bool {
+        match self {
+            Self::Loop(_, body) => body.is_effectful(),
+            Self::Try(body, _) => body.is_step_expr(),
+            _ => false,
+        }
+    }
+
+    fn contains_parallel(&self) -> bool {
+        match self {
+            Self::Int(_) | Self::Mail(_) => false,
+            Self::FuturePair(_, _)
+            | Self::NestedFutureLoop(_, _, _, _)
+            | Self::CrossBranchTry(_, _, _) => true,
+            Self::Let(a, b) | Self::Try(a, b) => a.contains_parallel() || b.contains_parallel(),
+            Self::Loop(_, body) | Self::Pmap(_, body) => body.contains_parallel(),
+        }
+    }
+
+    fn render(&self, step_seq: &mut usize, fut_seq: &mut usize) -> String {
+        let mut next_step = || {
+            *step_seq += 1;
+            format!("\"s{}\"", *step_seq)
+        };
+        match self {
+            Self::Int(n) => n.to_string(),
+            Self::Mail(n) => format!("(:id ^{{:id {}}} (mail/send {{:n {n}}}))", next_step()),
+            Self::Let(a, b) => {
+                let ra = a.render(step_seq, fut_seq);
+                let rb = b.render(step_seq, fut_seq);
+                format!("(let [a {ra}] (+ a {rb}))")
+            }
+            Self::Loop(m, body) => {
+                let meta = if body.is_effectful() {
+                    format!("^{{:id {}}} ", next_step())
+                } else {
+                    String::new()
+                };
+                let rb = body.render(step_seq, fut_seq);
+                format!(
+                    "{meta}(loop [i 0 acc 0] (if (< i {m}) (recur (inc i) (+ acc i {rb})) acc))"
+                )
+            }
+            Self::Try(a, b) => {
+                let ra = a.render(step_seq, fut_seq);
+                let rb = b.render(step_seq, fut_seq);
+                // If `a` is an ungrouped step (`Loop`) and the handler `b` spawns a `future`
+                // directly under `(future (try ...))`, `lower.rs` would otherwise elide the
+                // branch's own group, yielding two `Entry::Branch` entries in a row without an
+                // intervening group. Binding `t` ensures the enclosing `future` keeps a group.
+                let body = if a.is_step_expr() && b.contains_parallel() {
+                    format!("(let [t {ra}] t)")
+                } else {
+                    ra
+                };
+                format!("(try (fn [] {body}) (fn [e] {rb}))")
+            }
+            Self::Pmap(limit, b) => render_pmap(*limit, b, step_seq, fut_seq),
+            Self::FuturePair(a, b) => render_future_pair(a, b, step_seq, fut_seq),
+            Self::NestedFutureLoop(m, a, b, c) => {
+                render_nested_future_loop(*m, a, b, c, step_seq, fut_seq)
+            }
+            Self::CrossBranchTry(f_val, b1, b2) => {
+                render_cross_branch_try(f_val, b1, b2, step_seq, fut_seq)
+            }
+        }
+    }
+}
+
+fn next_fut(fut_seq: &mut usize) -> String {
+    *fut_seq += 1;
+    format!("f{}", *fut_seq)
+}
+
+fn render_future_pair(
+    a: &FuzzBranch,
+    b: &FuzzBranch,
+    step_seq: &mut usize,
+    fut_seq: &mut usize,
+) -> String {
+    let f1 = next_fut(fut_seq);
+    let f2 = next_fut(fut_seq);
+    let ra = a.render(step_seq, fut_seq);
+    let rb = b.render(step_seq, fut_seq);
+    format!("(let [{f1} (future {ra}) {f2} (future {rb})] (+ @{f1} @{f2}))")
+}
+
+fn render_pmap(
+    limit: Option<u32>,
+    b: &FuzzBranch,
+    step_seq: &mut usize,
+    fut_seq: &mut usize,
+) -> String {
+    let meta = if b.is_effectful() {
+        *step_seq += 1;
+        let id = format!("\"s{}\"", *step_seq);
+        match limit {
+            Some(lim) => format!("^{{:id {id} :parallelism {lim}}} "),
+            None => format!("^{{:id {id}}} "),
+        }
+    } else {
+        String::new()
+    };
+    let rb = b.render(step_seq, fut_seq);
+    match limit {
+        Some(_) if b.is_effectful() => {
+            format!("(reduce + 0 {meta}(pmap (fn [x] (+ x {rb})) [1 2 3 4]))")
+        }
+        _ => format!("(reduce + 0 {meta}(pmap (fn [x] (+ x {rb})) [1 2]))"),
+    }
+}
+
+fn render_nested_future_loop(
+    m: i64,
+    a: &FuzzBranch,
+    b: &FuzzBranch,
+    c: &FuzzBranch,
+    step_seq: &mut usize,
+    fut_seq: &mut usize,
+) -> String {
+    *step_seq += 1;
+    let lp_id = format!("\"s{}\"", *step_seq);
+    let f1 = next_fut(fut_seq);
+    let f2 = next_fut(fut_seq);
+    let g1 = next_fut(fut_seq);
+    let g2 = next_fut(fut_seq);
+    let ra = a.render(step_seq, fut_seq);
+    let rb = b.render(step_seq, fut_seq);
+    let rc = c.render(step_seq, fut_seq);
+    format!(
+        "(let [{f1} (future ^{{:id {lp_id}}} (loop [i 0 acc 0] (if (< i {m}) (let [{g1} (future {ra}) {g2} (future {rb})] (recur (inc i) (+ acc @{g1} @{g2}))) acc))) {f2} (future {rc})] (+ @{f1} @{f2}))"
+    )
+}
+
+fn render_cross_branch_try(
+    f_val: &FuzzBranch,
+    b1: &FuzzBranch,
+    b2: &FuzzBranch,
+    step_seq: &mut usize,
+    fut_seq: &mut usize,
+) -> String {
+    let f = next_fut(fut_seq);
+    let s1 = next_fut(fut_seq);
+    let s2 = next_fut(fut_seq);
+    let rf = f_val.render(step_seq, fut_seq);
+    let r1 = b1.render(step_seq, fut_seq);
+    let r2 = b2.render(step_seq, fut_seq);
+    format!(
+        "(let [{f} (future (let [v {rf}] (if (>= v 0) (fail {{:code \"BIG\"}}) v)))] (let [{s1} (future (let [x {r1}] (try (fn [] (+ x @{f})) (fn [e] 1)))) {s2} (future {r2})] (+ @{s1} @{s2})))"
+    )
 }
 
 /// A program the fuzz below writes: effects that suspend and effects that do not, inside
 /// lets, loops, mapping forms, handlers, branches and failures, nested.
 fn program() -> impl Strategy<Value = String> {
     let leaf = prop_oneof![
-        (0i64..9).prop_map(|n| n.to_string()),
-        Just("(:k ^{:id ID} (wf/wait-for-signal))".to_string()),
-        (0i64..9).prop_map(|n| format!("(:n (:echo ^{{:id ID}} (echo/e {{:n {n}}})))")),
-        (0i64..9).prop_map(|n| format!("(:total ^{{:id ID}} (store/get-order {{:id {n}}}))")),
+        (0i64..9).prop_map(FuzzExpr::Int),
+        Just(FuzzExpr::Signal),
+        (0i64..9).prop_map(FuzzExpr::Echo),
+        (0i64..9).prop_map(FuzzExpr::Order),
     ];
     leaf.prop_recursive(4, 24, 3, |inner| {
         prop_oneof![
-            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("(+ {a} {b})")),
-            (inner.clone(), inner.clone(), inner.clone())
-                .prop_map(|(a, b, c)| format!("(let [a {a} b {b}] (+ a b {c}))")),
-            // A loop or a mapping form that calls an effect is a step, and is named.
-            (0i64..3, inner.clone()).prop_map(|(m, e)| format!(
-                "{} (loop [i 0 acc 0] (if (< i {m}) (recur (inc i) (+ acc i {e})) acc))",
-                step(&e)
-            )),
-            inner
-                .clone()
-                .prop_map(|e| format!("(reduce + 0 {} (mapv (fn [x] (+ x {e})) [1 2]))", step(&e))),
             (inner.clone(), inner.clone())
-                .prop_map(|(a, b)| format!("(try (fn [] {a}) (fn [e] {b}))")),
-            (inner.clone(), inner.clone(), inner.clone())
-                .prop_map(|(c, a, b)| format!("(if (odd? {c}) {a} {b})")),
-            inner
-                .clone()
-                .prop_map(|e| format!("(let [v {e}] (if (> v 12) (fail {{:code \"BIG\"}}) v))")),
-            // Parallel forms, with branches whose effect answers alike in any order.
-            (branch(), branch()).prop_map(|(a, b)| format!(
-                "(let [FUT (future {a}) FUT (future {b})] (+ @FUT @FUT))"
+                .prop_map(|(a, b)| FuzzExpr::Add(Box::new(a), Box::new(b))),
+            (inner.clone(), inner.clone(), inner.clone()).prop_map(|(a, b, c)| FuzzExpr::Let(
+                Box::new(a),
+                Box::new(b),
+                Box::new(c)
             )),
-            branch()
-                .prop_map(|b| format!("(reduce + 0 {} (pmap (fn [x] (+ x {b})) [1 2]))", step(&b))),
+            (0i64..3, inner.clone()).prop_map(|(m, e)| FuzzExpr::Loop(m, Box::new(e))),
+            inner.clone().prop_map(|e| FuzzExpr::Mapv(Box::new(e))),
+            (inner.clone(), inner.clone())
+                .prop_map(|(a, b)| FuzzExpr::Try(Box::new(a), Box::new(b))),
+            (inner.clone(), inner.clone(), inner.clone()).prop_map(|(c, a, b)| FuzzExpr::If(
+                Box::new(c),
+                Box::new(a),
+                Box::new(b)
+            )),
+            inner.prop_map(|e| FuzzExpr::FailBig(Box::new(e))),
+            (branch(), branch()).prop_map(|(a, b)| FuzzExpr::FuturePair(Box::new(a), Box::new(b))),
+            branch().prop_map(|b| FuzzExpr::Pmap(None, Box::new(b))),
+            branch().prop_map(|b| FuzzExpr::Pmap(Some(2), Box::new(b))),
+            (1i64..3, branch(), branch(), branch()).prop_map(|(m, a, b, c)| {
+                FuzzExpr::NestedFutureLoop(m, Box::new(a), Box::new(b), Box::new(c))
+            }),
+            (branch(), branch(), branch()).prop_map(|(f_val, b1, b2)| {
+                FuzzExpr::CrossBranchTry(Box::new(f_val), Box::new(b1), Box::new(b2))
+            }),
         ]
     })
-    .prop_map(|body| {
-        // Every step a name of its own: each `ID` a text, and the four `FUT` of a pair of
-        // futures, which holds no other, its two bindings in turn.
-        let mut named = String::new();
-        for (n, part) in body.split("ID").enumerate() {
-            if n > 0 {
-                named.push_str(&format!("\"s{n}\""));
-            }
-            named.push_str(part);
-        }
-        let mut futures = String::new();
-        for (n, part) in named.split("FUT").enumerate() {
-            if n > 0 {
-                let pair = (n - 1) / 4;
-                let which = (n - 1) % 2;
-                futures.push_str(&format!("f{pair}x{which}"));
-            }
-            futures.push_str(part);
-        }
-        futures
+    .prop_map(|expr| {
+        let mut step_seq = 0;
+        let mut fut_seq = 0;
+        expr.render(&mut step_seq, &mut fut_seq)
     })
 }
 
-/// The body of a parallel branch: its one effect, `mail/send`, answers the same whichever
-/// branch calls it first, so that the branches' order cannot change what the program gives.
-fn branch() -> impl Strategy<Value = String> {
+fn branch() -> impl Strategy<Value = FuzzBranch> {
     let leaf = prop_oneof![
-        (0i64..9).prop_map(|n| n.to_string()),
-        (0i64..9).prop_map(|n| format!("(:id ^{{:id ID}} (mail/send {{:n {n}}}))")),
+        (0i64..9).prop_map(FuzzBranch::Int),
+        (0i64..9).prop_map(FuzzBranch::Mail),
     ];
     leaf.prop_recursive(2, 8, 2, |inner| {
         prop_oneof![
-            (inner.clone(), inner.clone()).prop_map(|(a, b)| format!("(let [a {a}] (+ a {b}))")),
-            (0i64..3, inner.clone()).prop_map(|(m, e)| format!(
-                "{} (loop [i 0 acc 0] (if (< i {m}) (recur (inc i) (+ acc i {e})) acc))",
-                step(&e)
-            )),
             (inner.clone(), inner.clone())
-                .prop_map(|(a, b)| format!("(try (fn [] {a}) (fn [e] {b}))")),
+                .prop_map(|(a, b)| FuzzBranch::Let(Box::new(a), Box::new(b))),
+            (0i64..3, inner.clone()).prop_map(|(m, e)| FuzzBranch::Loop(m, Box::new(e))),
+            (inner.clone(), inner.clone())
+                .prop_map(|(a, b)| FuzzBranch::Try(Box::new(a), Box::new(b))),
             inner
-                .prop_map(|e| format!("(reduce + 0 {} (pmap (fn [y] (+ y {e})) [1 2]))", step(&e))),
+                .clone()
+                .prop_map(|e| FuzzBranch::Pmap(None, Box::new(e))),
+            inner
+                .clone()
+                .prop_map(|e| FuzzBranch::Pmap(Some(2), Box::new(e))),
+            (inner.clone(), inner.clone())
+                .prop_map(|(a, b)| FuzzBranch::FuturePair(Box::new(a), Box::new(b))),
+            (1i64..3, inner.clone(), inner.clone(), inner.clone()).prop_map(|(m, a, b, c)| {
+                FuzzBranch::NestedFutureLoop(m, Box::new(a), Box::new(b), Box::new(c))
+            }),
+            (inner.clone(), inner.clone(), inner).prop_map(|(f_val, b1, b2)| {
+                FuzzBranch::CrossBranchTry(Box::new(f_val), Box::new(b1), Box::new(b2))
+            }),
         ]
     })
 }
@@ -931,7 +1536,7 @@ fn script() -> impl Strategy<Value = Vec<(&'static str, Answer)>> {
     (
         prop::collection::vec(signal, 40),
         prop::collection::vec(order, 40),
-        prop::collection::vec(mail, 60),
+        prop::collection::vec(mail, 120),
     )
         .prop_map(|(signals, orders, mails)| {
             signals

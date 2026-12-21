@@ -2,27 +2,34 @@
 
 A suspended workflow resumes in a new instance. Replayed, it runs the
 program from the start, and the durable plug answers each step and effect
-it has a record of from the store, so nothing is called twice. A step that ended is skipped in
-one `get`, whatever it did. A loop whose step has not ended is not: every
-pass it has made runs again, and each step in a pass costs a `get`. A loop
-that suspends on every pass (an agent taking one message at a time, a poll)
-then pays for its whole history on every resume, and for the square of it
-over the run.
+it has a record of from the store, so nothing is called twice. A step that
+ended is skipped in one `get`, whatever it did. A loop whose step has not
+ended is not: every pass it has made runs again, and each step in a pass
+costs a `get`. A loop that suspends on every pass (an agent taking one
+message at a time, a poll) then pays for its whole history on every
+resume, and for the square of it over the run.
 
-The baseline below is that replay. Resumed from a capture, the program
-starts where it suspended instead (`docs/restore-plan.md`): the second half
-measures that, with replay as the fallback.
+Resumed under Option 2 Event Horizon (`docs/restore-plan.md`,
+`docs/event-horizon.md`), each open branch restores directly from its own
+pair (`_c`, `x_c`, `each~i_c`) at any nesting depth via O(1) `br_table`
+dispatch, and replays only what was recorded after its pair (bounded
+further by periodic `Hook::checkpoint` captures if enabled). Replay from
+`pc = 0` remains the fallback whenever a branch's pair is missing, wrong
+build, malformed, or stale.
 
 ## Measuring
 
 ```sh
 cargo run --release -p runtara-compiler --example replay_measure
+REPLAY_ONLY=1 cargo run --release -p runtara-compiler --example replay_measure
+cargo run --release -p runtara-compiler --example waves_measure
 ```
 
-For each N, one run records N passes of a loop and suspends at the next;
-the resume over that store is then timed. Two loops: one effect a pass (a
-wait), and three (a log line, a lookup, a wait). The store is an in-memory
-map: against a real store, add the `get`s times its latency.
+For each `N`, one run records `N` passes of a loop and suspends at the
+next; the resume over that store is then timed. With `REPLAY_ONLY=1`,
+all `*_c` pair keys are stripped from the store before resuming so every
+branch replays from `pc = 0`. The store is an in-memory map: against a
+real store, add the `get`s times its round-trip latency.
 
 ## Baseline (2026-12-18)
 
@@ -64,82 +71,149 @@ A run that suspends on every pass, all its resumes added up:
 - Against a store with a 0.2 ms round trip, the `get`s alone make a resume
   at 40,000 passes of one effect take about 8 s.
 
-## Resuming from a capture (2026-12-18)
+## Option 2 Event Horizon (2026-12-21)
 
-The same machine and measurement, with the durable plug keeping every
-capture under `_c` and each resume starting from it (`docs/restore-plan.md`).
-Medians.
+Apple Silicon, macOS, wasmtime with Cranelift, release build. Every
+branch restores via `br_table` from its kind-`c` pair (`_c`, `x_c`,
+`each~i_c`); `REPLAY_ONLY=1` strips all `*_c` pairs for comparison.
+
+### Linked Wasm sizes
+
+| Workload | Plain | Durable |
+|---|---:|---:|
+| one effect a pass | 710,523 B (710.5 KB) | 781,135 B (781.1 KB) |
+| three effects a pass | 711,946 B (711.9 KB) | 783,857 B (783.9 KB) |
+| two branches a pass, in waves | 729,323 B (729.3 KB) | 792,270 B (792.3 KB) |
+| one long branch, in waves | 730,003 B (730.0 KB) | 792,984 B (793.0 KB) |
+| nested (`future` -> `loop` -> inner `future`s) | 731,912 B (731.9 KB) | 795,014 B (795.0 KB) |
+| `waves_measure` (2 branches, `waves=true`) | 731,661 B (731.7 KB) | 795,129 B (795.1 KB) |
+
+### Sequential loops
 
 One effect a pass:
 
-| N | Resume | `get`s | `put`s |
-|---:|---:|---:|---:|
-| 0 | 0.10 ms | 8 | 3 |
-| 1,000 | 0.11 ms | 8 | 3 |
-| 10,000 | 0.19 ms | 8 | 3 |
-| 25,000 | 0.25 ms | 8 | 3 |
-| 40,000 | 0.27 ms | 8 | 3 |
+| N | Restored | `get`s | `put`s | Memory | Replayed (`REPLAY_ONLY`) | `get`s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0.03 ms | 6 | 3 | 1.50 MB | 0.03 ms | 6 |
+| 1,000 | 0.03 ms | 6 | 3 | 1.50 MB | 2.56 ms | 1,006 |
+| 10,000 | 0.03 ms | 6 | 3 | 1.50 MB | 25.92 ms | 10,006 |
+| 25,000 | 0.04 ms | 6 | 3 | 1.50 MB | 65.32 ms | 25,006 |
+| 40,000 | 0.05 ms | 6 | 3 | 1.50 MB | 102.61 ms | 40,006 |
 
 Three effects a pass:
 
-| N | Resume | `get`s | `put`s |
-|---:|---:|---:|---:|
-| 0 | 0.13 ms | 12 | 7 |
-| 1,000 | 0.14 ms | 12 | 7 |
-| 10,000 | 0.24 ms | 12 | 7 |
-| 25,000 | 0.35 ms | 12 | 7 |
-| 40,000 | 0.34 ms | 12 | 7 |
+| N | Restored | `get`s | `put`s | Memory | Replayed (`REPLAY_ONLY`) | `get`s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0.06 ms | 10 | 7 | 1.50 MB | 0.06 ms | 12 |
+| 1,000 | 0.06 ms | 10 | 7 | 1.50 MB | 6.31 ms | 3,012 |
+| 10,000 | 0.08 ms | 10 | 7 | 1.50 MB | 63.06 ms | 30,012 |
+| 25,000 | 0.10 ms | 10 | 7 | 1.50 MB | 162.08 ms | 75,012 |
+| 40,000 | 0.09 ms | 10 | 7 | 1.50 MB | 255.59 ms | 120,012 |
 
-A run that suspends on every pass, all its resumes added up:
+### Parallel and nested branches, in waves
 
-| Passes | One effect a pass | Three effects a pass |
-|---:|---:|---:|
-| 1,000 | 0.1 s | 0.1 s |
-| 10,000 | 1.3 s | 1.8 s |
-| 40,000 | 8.5 s | 11.4 s |
+- **Two branches a pass, in waves**: a lookup and the wait as futures on
+  each pass of an outer loop.
+- **One long branch, in waves**: a future that is the loop waiting on
+  every pass, beside one that looked an order up once.
+- **Nested branches, in waves (`NESTED`)**: an outer future running a
+  loop whose passes each spawn two inner futures. Before Event Horizon,
+  resuming inside a branch inside a branch replayed the outer branch
+  from its start (`O(N)` records); with branch pairs, every depth
+  restores in constant `get`s and `1.50 MB` flat memory, and fork-scoped
+  wave cleanup (`rt_ahead_fork_enter` / `rt_ahead_clear`) keeps even a
+  full `REPLAY_ONLY` run at `1.50 MB` flat memory across 40,000 passes.
 
-Two branches a pass, a lookup and the wait, as futures whose calls are
-started ahead of their turn: the run suspends inside the parallel form on
-every pass, and a resume restores around the form, in its pass. With
-`REPLAY_ONLY` set, the same measurement keeps no capture.
+Two branches a pass, in waves:
 
-| N | Restored | `get`s | Replayed | `get`s |
-|---:|---:|---:|---:|---:|
-| 0 | 0.14 ms | 10 | 0.14 ms | 9 |
-| 1,000 | 0.15 ms | 10 | 10.1 ms | 2,009 |
-| 10,000 | 0.26 ms | 10 | 103 ms | 20,009 |
-| 40,000 | 0.32 ms | 10 | 411 ms | 80,009 |
+| N | Restored | `get`s | Memory | Replayed (`REPLAY_ONLY`) | `get`s |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0.11 ms | 13 | 1.50 MB | 0.09 ms | 13 |
+| 1,000 | 0.10 ms | 13 | 1.50 MB | 17.15 ms | 4,013 |
+| 10,000 | 0.12 ms | 13 | 1.50 MB | 173.28 ms | 40,013 |
+| 25,000 | 0.13 ms | 13 | 1.50 MB | 435.56 ms | 100,013 |
+| 40,000 | 0.12 ms | 13 | 1.50 MB | 698.02 ms | 160,013 |
 
-All its resumes added up: 10.8 s restored at 40,000 passes, 2.3 h
-replayed.
+One long branch, in waves:
 
-- A resume reads the same whatever the history: the capture, the steps
-  around its site (to know it is not stale), and the records of the pass
-  it resumes in. Against a 0.2 ms store that is under 3 ms at any N,
-  where a replay of 40,000 passes took about 8 s.
-- It writes one record more: the capture.
-- What grows with N is the store itself, which the measurement keeps in
-  memory; its own lookups are what the slight rise in time is.
-- A run's total grows linearly with its passes, not with their square:
-  40,000 passes of one effect take 8.5 s, against 46 min replayed.
+| N | Restored | `get`s | Memory | Replayed (`REPLAY_ONLY`) | `get`s | Memory |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0.08 ms | 8 | 1.50 MB | 0.06 ms | 9 | 1.50 MB |
+| 1,000 | 0.07 ms | 8 | 1.50 MB | 4.25 ms | 1,009 | 1.69 MB |
+| 10,000 | 0.07 ms | 8 | 1.50 MB | 43.01 ms | 10,009 | 2.81 MB |
+| 25,000 | 0.12 ms | 8 | 1.50 MB | 106.79 ms | 25,009 | 4.00 MB |
+| 40,000 | 0.08 ms | 8 | 1.50 MB | 173.43 ms | 40,009 | 6.38 MB |
 
-One long branch: a future that is the loop, waiting on every pass, beside
-one that looked an order up once. The run suspends inside the form on every
-pass, and a resume goes down into the branch, to the pass it waits in.
+Nested branches, in waves (`NESTED`):
 
-| N | Restored | `get`s | Replayed | `get`s |
-|---:|---:|---:|---:|---:|
-| 0 | 0.15 ms | 8 | 0.13 ms | 7 |
-| 1,000 | 0.15 ms | 8 | 5.19 ms | 1,007 |
-| 10,000 | 0.19 ms | 8 | 51.9 ms | 10,007 |
-| 40,000 | 0.26 ms | 8 | 212 ms | 40,007 |
+| N | Restored | `get`s | Memory | Replayed (`REPLAY_ONLY`) | `get`s | Memory |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 0.18 ms | 18 | 1.50 MB | 0.14 ms | 17 | 1.50 MB |
+| 1,000 | 0.17 ms | 18 | 1.50 MB | 29.60 ms | 8,017 | 1.50 MB |
+| 10,000 | 0.20 ms | 18 | 1.50 MB | 297.00 ms | 80,017 | 1.50 MB |
+| 25,000 | 0.25 ms | 18 | 1.50 MB | 748.23 ms | 200,017 | 1.50 MB |
+| 40,000 | 0.23 ms | 18 | 1.50 MB | 1,240.95 ms | 320,017 | 1.50 MB |
 
-All its resumes added up: 9.0 s restored at 40,000 passes, 70 min
-replayed. With two branches a pass, a resume now reads 11 where it read
-10: the plug checks that no step around the body that waits has ended.
+Cumulative time for a run suspending on every pass up to 40,000 passes:
 
-A resume replays from the start where no capture can be used: none kept,
-one of another build, or one inside a step that has ended; there it costs
-what the baseline above says. Inside a parallel form, a body that waits
-inside a parallel form of its own runs again from its start, and replays
-what it recorded.
+| Passes | One effect | Three effects | Two branches | One long branch | Nested branches |
+|---:|---:|---:|---:|---:|---:|
+| 1,000 (restored) | 0.0 s | 0.1 s | 0.1 s | 0.1 s | 0.2 s |
+| 10,000 (restored) | 0.3 s | 0.7 s | 1.1 s | 0.7 s | 1.8 s |
+| 40,000 (restored) | 1.5 s | 3.3 s | 4.8 s | 3.7 s | 8.8 s |
+| 40,000 (`REPLAY_ONLY`) | 2,073 s (34.5 min) | 5,135 s (1.43 h) | 13,930 s (3.87 h) | 3,441 s (57 min) | 24,248 s (6.74 h) |
+
+- Every workload restores in `1.50 MB` linear memory and constant `get`s
+  (`6`, `10`, `13`, `8`, `18`) all the way to `N = 40,000`.
+- On `NESTED` at `N = 40,000`, a restored resume takes `18` `get`s in
+  `~0.20 ms` (`0.23 ms` median) and `1.50 MB`, compared to `320,017`
+  `get`s and `1,240.95 ms` replayed (`1.50 MB` linear memory thanks to
+  fork-scoped wave cleanup).
+
+### Periodic checkpoints (100,000 calls, `checkpoint_every=1000`)
+
+`Hook::checkpoint()` lets a plug bound tail replay on long non-suspending
+runs (`Durable::with_checkpoint_every` / `"checkpoint_every=1000"`).
+Checking `rt_checkpoint` adds `< 1%` overhead (`-0.13%` within
+run-to-run variance) and keeps linear memory flat at `1.50 MB`:
+
+| Mode | Live run | Linear memory | `put`s |
+|---|---:|---:|---:|
+| Baseline (no periodic checkpoint) | 781.03 ms | 1.50 MB | 200,001 |
+| Checkpointed (`checkpoint_every=1000`) | 780.03 ms | 1.50 MB | 200,101 |
+
+Crash recovery from the 100k-call run:
+
+| Crash point | Resume mode | Resume | `get`s | `put`s | Linear memory |
+|---|---|---:|---:|---:|---:|
+| 90% (call 90,000) | to frontier | 0.08 ms | 4 | 1 | 1.50 MB |
+| 90% (call 90,000) | to completion (100k) | 76.94 ms | 20,002 | 20,011 | 1.50 MB |
+| Worst-case mid-interval (call 89,999) | to frontier | 2.50 ms | 1,003 | 1 | 1.50 MB |
+| Worst-case mid-interval (call 89,999) | to completion (100k) | 82.63 ms | 21,003 | 20,013 | 1.50 MB |
+
+### Wave lookahead (`waves_measure`)
+
+Two branches of `k` dependent calls (`svc/a`, `svc/b`) with no plug,
+plus `LONG_BRANCH` at `N = 40,000` under `Durable`. With `started_by_ticket`
+O(1) lookups and early single-branch wave exit (`MAX_WAVE_TICKETS = 512`,
+`CONSECUTIVE_SINGLE_BRANCH_LIMIT = 2`):
+
+| k | Way | Run | Per call | Waves |
+|---:|---|---:|---:|---:|
+| 100 | calls in turn | 0.75 ms | 3.77 µs | 0 |
+| 100 | calls started, in waves | 1.83 ms | 9.13 µs | 100 |
+| 500 | calls in turn | 3.47 ms | 3.47 µs | 0 |
+| 500 | calls started, in waves | 6.14 ms | 6.14 µs | 255 |
+| 1,000 | calls in turn | 6.85 ms | 3.42 µs | 0 |
+| 1,000 | calls started, in waves | 9.43 ms | 4.72 µs | 255 |
+| 5,000 | calls in turn | 34.43 ms | 3.44 µs | 0 |
+| 5,000 | calls started, in waves | 36.64 ms | 3.66 µs | 255 |
+| 10,000 | calls in turn | 69.82 ms | 3.49 µs | 0 |
+| 10,000 | calls started, in waves | 70.29 ms | 3.51 µs | 255 |
+
+`LONG_BRANCH` at `N = 40,000` (live run to suspension, `Durable`):
+
+| Mode | Time | Linear memory | Waves | Store records |
+|---|---:|---:|---:|---:|
+| `durable, waves=false` | 275.72 ms | 1.50 MB | 0 | 80,005 |
+| `durable, waves=true` | 276.65 ms | 1.50 MB | 2 | 80,005 |

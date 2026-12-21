@@ -291,12 +291,15 @@ of a future nothing reads (`W098`).
     suspension;
   - `take(ticket: i32, out: i32) -> i32`: the answer of the call started
     under `ticket`, as a call import gives it.
-- The module runs the bodies ahead of their turn, each as far as a call
-  whose outcome is not known, and starts that call. It waits for all it
-  started, takes their answers, and goes round again until nothing more
-  starts. Then it runs the bodies in order, with each call answered by what
-  was taken. A mapping form with `:parallelism n` does this `n` items at a
-  time.
+- The module runs the bodies ahead of their turn (in wave mode, `mode = 1`),
+  each as far as a call whose outcome is not known, and starts that call.
+  It waits for all it started, takes their answers, and goes round again
+  until nothing more starts, stopping early when at most one branch has
+  pending calls (`CONSECUTIVE_SINGLE_BRANCH_LIMIT`) or when the active
+  ticket window reaches `MAX_WAVE_TICKETS` (512). Then it runs the exact
+  same compiled branch functions in order (`mode = 0`), with each call
+  answered by what was taken. A mapping form with `:parallelism n` does
+  this `n` items at a time.
 - A plug's "before effect" is called when a call is started, which is
   ahead of its turn; "after effect" is called in order.
 - A body that suspends does not stop the others. The run ends suspended
@@ -384,6 +387,9 @@ the author wrote:
 | `group_enter` | Before a step's body | Run it, skip it with this recorded outcome, skip yielding `nil`, or abort the run |
 | `group_exit` | After a step's body, with its outcome | Nothing |
 | `fail` | A `fail` the author wrote raised its error, before the error unwinds | Nothing: the error is unchanged. The default does nothing |
+| `checkpoint` | After an ordered effect completes (before advancing to the next state) | `true` to capture the running branch's pair now and bound tail replay length; `false` by default |
+| `put_pair` | When a branch pauses or checkpoints, or when an ended child pair is flushed upon a sibling suspending | Nothing: persists the branch's pair bytes under its key (`_c`, `x_c`, `each~i_c`) |
+| `get_pair` | When entering a branch (`rt_branch_enter`) | `Some(pair)` if present, valid, and not stale; `None` to replay that branch from `pc = 0` |
 
 An `Abort` answer ends the run immediately with status `3`, bypassing every
 enclosing `try` handler and halting any active parallel wave without
@@ -410,25 +416,33 @@ import, running the group body, or writing a new record.
 
 The **durable plug** (`runtara_plug_durable::Durable`) records every
 effect's outcome and every step's in a store, and answers from the store
-after. Its host needs are `Store::get` and `Store::put`. The durable
-module's two imports are that store:
+after. Its host needs are `Store::get` and `Store::put` (with optional
+`Store::get_prefix` and `Store::put_batch`, which default to `None` and a
+loop of `put` calls). The durable module's two imports are that store:
 
 - `get(key: i32, key_len: i32, out: i32) -> i32`: 1 when the store has the
   key, having written the value into memory from `alloc` and its address
   and length at `out`; 0 when it has not;
 - `put(key: i32, key_len: i32, value: i32, value_len: i32)`.
 
+`Durable::with_checkpoint_every(store, every)` enables periodic
+checkpoints every `N` completed ordered effect calls (in `runtara-rt-durable`,
+passing `"checkpoint_every=<N>"` via `compile_kernel_carrying` opts into
+this).
+
 Each record is stored in a versioned binary envelope (version `2`):
-`[version: u8][kind: u8 ('v'|'e'|'s')][meta_len: u16 LE][meta: UTF-8][payload]`,
-where `meta` carries provenance (the effect name for an effect site, or
+`[version: u8][kind: u8 ('v'|'e'|'s'|'c')][meta_len: u16 LE][meta: UTF-8][payload]`,
+where `meta` carries provenance (the effect name for an effect site,
 `"{kind}:{effect}"` for a group when `effect` is present and differs from
-`kind`, else `kind`) and `payload` is the value or the error in the
+`kind`, `kind` for other groups, or `"capture"` for kind `'c'` branch
+pairs) and `payload` is the value or the error in the
 runtime's exact encoding, an effect's as a step's: JSON in which a map is
 `{"~m": [[key, value], ...]}`, a set `{"~s": [...]}`, an integer beyond 64
 bits `{"~n": "digits"}`, and a whole double beyond 2^53 `{"~f": n}`. The
 runtime reads the JSON an import answered once, as it arrives, so a plug
 is given and records the exact encoding. Kind
-`'s'` marks a skipped step whose value is `nil`. `Durable` fails closed
+`'s'` marks a skipped step whose value is `nil`, and kind `'c'` holds a
+branch pair (`_c`, `x_c`, `each~i_c`). `Durable` fails closed
 with `Abort` (`RECORD_FORMAT_INCOMPATIBLE` or
 `RECORD_PROVENANCE_MISMATCH`) if a stored record is empty, unversioned,
 corrupt, of an unknown version, or disagrees with the current step or
@@ -443,7 +457,11 @@ and `_e<ordinal>`, where `ordinal` is zero-based within that enclosing step
 (or outside every step): `each-order~3.charge_e0`, or `_e0` outside every
 step. Inserting or removing an effect in another step does not shift this
 step's ordinals. A step inside a child workflow run in place is under the
-step that runs it: `notify.send`.
+step that runs it: `notify.send`. Branch pairs (`runtara_durable_keys::pair_key`)
+use kind `'c'` everywhere: `_c` for the root branch, `x_c` for a parallel
+body step `x`, and `each~3_c` for item `3` of an overlapping mapping step
+`each`. `runtara_durable_keys::compare` defines the program-derived partial
+order over keys using `OrderTables` (`Tables::to_order_tables`).
 
 The pass of a path entry goes on the step whose form counts it
 (`tables::Group::path`). An entry no step counts is left out — including a
@@ -462,102 +480,105 @@ can drop when a step ends: its own records (`X_`), everything inside it
 
 ### Captures where a program suspends
 
-A program resumed under the durable plug starts from what it held where it
-suspended, where the plug has kept it, and otherwise runs again from its
-start while the plug answers what it recorded: the cost of a replay grows
-with the run's history, that of a restore does not (`docs/replay.md`).
-What follows is what a capture is; "The plug's part in a restore" is how
-a run resumes from one.
+A program resumed under the durable plug starts each open branch directly
+from its captured state (`pc`, branch-local path, deadlines, and live
+values) where the plug has kept its pair, and otherwise runs that branch
+from `pc = 0` while the plug answers what it recorded: the cost of a
+replay grows with the run's history, that of a restore does not
+(`docs/replay.md`). What follows is what each branch pair holds; "The
+plug's part in a restore" is how a run resumes from them.
 
 - **Nothing is pending at an effect.** Before it is emitted, a program is
   settled: an effect that is an argument of a call, an item of a
   collection, a `recur`'s value or a call's option is bound in a `let`
   around its form, with every argument before it that could fail. Each is
-  evaluated once and in the order it was. So while an effect runs, every
-  value the program holds is in a binding or in a form's own state.
-- **Each site has a live map** (`Description::live`): those values, in
-  order.
-- **Under a plug, a site with a live map takes them** where the program
-  suspends there, with the site, its path and the deadlines around it,
-  encoded as `runtara_lisp_rt::snapshot` encodes values: the exact
-  encoding, with a future's failure carried once and shared where it was
-  held, and NaN and the infinities refused. A module that keeps
-  `rt_snapshot_taken` (`compile_keeping`) lets its host read it: the address
-  of two 32-bit integers, the address and length of the JSON, or 0.
+  evaluated once and in the order it was. Even effectful `:keys` defaults
+  are lowered into explicit `BindKeyField` / `BranchIfZero` blocks. So
+  while an effect runs or a parallel form waits, every value a branch
+  holds is in its live slots or active sequential `Each` buffers.
+- **Every site and capturable state has a live map** (`Description::live`
+  and `Description::branches`): those values, in `SlotId` order (excluding
+  parent parameters), followed by one vector per active sequential `Each`
+  buffer.
+- **Under a plug, each branch captures its own pair** where the program
+  suspends (or when `Hook::checkpoint` triggers in ordered execution),
+  encoded via `runtara_lisp_rt::snapshot`: the exact encoding, with a
+  future's failure carrying a deterministic `Deferred.id` (`{"id": "...",
+  "error": ..., "raised": bool}`), ancestor deferred errors referenced by
+  `{"~d": "<id>"}` without duplicating payloads, per-branch `"raised"` IDs
+  propagated monotonically, and NaN and the infinities refused. A module
+  that keeps `rt_snapshot_taken` (`compile_keeping`) lets its host read
+  the root `_c` capture: the address of two 32-bit integers, the address
+  and length of the JSON, or 0.
 
   ```json
-  {"site": 3, "path": [2], "build": "…", "deadlines": [1500],
-   "values": {"values": [2, 13], "deferred": []}}
+  {"build": "…", "branch": 0, "pc": 4, "path": [2], "deadlines": [1500],
+   "values": {"values": [2, 13], "deferred": []}, "raised": ["f_c"]}
   ```
 
-- **Where a parallel form suspends, the capture is around the form.** A
-  site inside a parallel form has no live map: other branches hold values
-  no binding names. Where a form that no other is around suspends, the
-  program takes what is live around the form, marked `"form": true`, with
-  the form's first site as `site` and the form's own path, then the
-  values its bodies gave, as one vector, `nil` for a body that waits. Each
-  body that waits is under `"waiting"`, by its entry in the path: where
-  it suspended at an effect of its own, with that site, its path and the
-  deadlines there, and what it held from its start (one more vector after
-  the others, in the same encoding, so a future's failure held in two
-  places is still one); where it suspended inside a parallel form of its
-  own, marked `"again"`, with an empty vector. What else the runtime holds
-  of the form (tickets, bodies run ahead, groups entered ahead, other
-  bodies' wakes) is left out: a restore rebuilds it. A restore goes down
-  to the form, takes the value of each body that ended, goes down into
-  each body that waits to where it suspended, and runs one marked
-  `"again"` from its start.
-
-  ```json
-  {"site": 0, "path": [7], "form": true, "build": "…", "deadlines": [],
-   "values": {"values": [12, [3, null], [1, 2]], "deferred": []},
-   "waiting": [{"body": 1, "site": 1, "path": [7, 1, 2], "deadlines": []}]}
-  ```
-
+  (`"raised"` is omitted when empty.)
+- **Parallel and overlapping forms nest cleanly at any depth.** Each child
+  branch (`future` or overlapping `Each` item) is compiled to its own
+  `CompiledBranch` receiving immutable outer captures as parameters. When
+  a child branch pauses, it writes its own pair (`x_c` or `each~3_c`)
+  with its `branch`, `pc`, branch-local `path`, branch-local `deadlines`,
+  `values`, and `raised`; when a child branch ends, its `{"build": "…",
+  "ended": {"values": [<val>], "deferred": [...]}, "raised": [...]}` pair
+  is buffered on its parent and flushed via `Hook::put_pair` only if a
+  sibling suspends (so a parallel form that completes without suspending
+  writes zero child `*_c` records). The parent branch writes its own
+  paused pair at its `ForkPar`/`ForkEach` `pc`. On resume, the parent
+  restores to that `pc` via `br_table`, takes each ended child's value
+  directly, restores each paused child to its own `pc` via `br_table`,
+  and runs any branch with no usable pair from `pc = 0`.
+- **In-memory wave pairs.** During wave lookahead (`mode = 1`), paused and
+  ended branch pairs are kept in `wave_pairs` in memory and are never
+  written to the durable store until ordered execution (`mode = 0`)
+  suspends or checkpoints.
 - **A capture is refused** (`"refused": "why"` in place of `values` and
-  `deadlines`) where it would not be all the program holds: a value with no
-  encoding, a runtime holding what a parallel form holds at a site that is
-  not a form's, or other deadlines than the compiler saw around the site.
-- **A capture names its build** (`Description::build`), which the module
+  `deadlines` on `rt_snapshot_taken`) where it would not be all the
+  branch holds: a value with no encoding, or other deadlines than the
+  compiler saw at `pc`.
+- **Each pair names its build** (`Description::build`), which the module
   hands its runtime module when it starts under a plug. It is good for a
   module of that build and no other.
 
 #### The plug's part in a restore
 
-A plug that keeps captures implements two methods of `Hook`, which do
-nothing by default: `captured(&[u8])`, given each capture that was not
-refused where the program suspends, and `restore() -> Option<Vec<u8>>`,
-asked once at the start of a run. The durable plug:
+A plug that keeps pairs implements `put_pair(&[u8], &[u8])`,
+`get_pair(&[u8], &[u32]) -> Option<Vec<u8>>`, and `checkpoint() -> bool`
+on `Hook` (defaulting to no-ops / `false`). The durable plug:
 
-1. **Offers each capture to the store** under the run's key `_c`
-   (`runtara_durable_keys::run_key`, a record of kind `c`), after the
-   record of the effect the program suspends at. Whether it is kept is the
-   store's to decide: it may keep every one, some, or none, and a run is
-   correct whichever it does. A store applies a run's puts in order, so a
-   capture kept never names a place whose earlier records are missing.
-2. **Restores the capture kept, then replays what came after.** The
-   program goes straight down to the site the capture was taken at,
-   taking the values it held there; every effect and step it reaches from
-   there goes through the plug as on a replay, which answers what was
-   recorded after the capture. So an older capture is as good as the
-   latest: it costs a longer replay, and nothing runs twice.
-3. **Anything wrong means a replay, not an abort.** No capture, one of
-   another build, one that does not decode, one taken inside a parallel
-   form, or one inside a step that has an outcome recorded since (the
-   store may have dropped what was recorded inside it): the program runs
-   from its start over the records. Around a parallel form, a body that
-   waits inside a step that has an outcome recorded since is marked
-   `"again"`, and runs from its start. A bad capture never fails a run. A
-   program that takes other than a capture of its own build holds is a
-   fault of the compiler, and aborts.
-4. **The steps around the site are entered again**, `group_enter`
-   included, and exited when they end. A step that ended before the
-   capture, in a binding, a pass or an item the restore takes from it, is
-   neither, nor is a `fail` raised there told again; one in a condition or
-   a branch the program runs again on its way down is answered from its
-   record, as on a replay. The
-   site is reached again: its `before_effect` is called, and its import
-   unless the plug has its outcome.
+1. **Persists each branch pair to the store** under its key (`_c`, `x_c`,
+   `each~3_c`, via `runtara_durable_keys::pair_key`, record kind `c`)
+   wrapped in `encode_capture`, after the record of the effect the branch
+   suspends at. Whether a pair is kept is the store's to decide, and a
+   checkpoint interval can be configured via `Durable::with_checkpoint_every`.
+   A store applies a run's puts in order, so a pair kept never names a
+   place whose earlier records are missing.
+2. **Restores each branch independently, then replays its tail.** Each
+   branch enters at `rt_branch_enter`, checks `build`, validates `pc` and
+   `deadlines.len()` against `tables::branch(branch)`, restores its live
+   slots, sequential `Each` buffers, local path, and deadlines, unions any
+   `"raised"` deferred-error IDs, and jumps in O(1) via `br_table` to
+   `pc`. Every effect and step reached from `pc` goes through the plug as
+   on a replay, answering what was recorded after the pair.
+3. **Anything wrong means a replay of that branch, not an abort.** No
+   pair, one of another build, one that does not decode, or one that is
+   stale — where any group in the state's static `open_groups` or its
+   enclosing ancestor chain has a recorded outcome in the store (checked
+   by `Durable::get_pair` via `tables::branch` and `group_key`) — falls
+   back to `pc = 0` for that branch over its recorded outcomes. A bad pair
+   never fails a run, and never invalidates sibling or ancestor branches
+   that have valid pairs. A program that takes other than a pair of its
+   own build holds is a fault of the compiler, and aborts.
+4. **Enclosing groups remain tracked across a restore.** `open_groups` at
+   `pc` are restored onto the branch's group stack so `group_exit` still
+   runs when those groups complete (unless an ancestor `DeferredError` was
+   raised inside the group, in which case `group_exit` is omitted so a
+   replay without that child pair re-executes the failing future). Steps
+   already completed before `pc` are not re-entered, and the suspending
+   site's `before_effect` is called again as execution resumes at `pc`.
 5. **A plug holds nothing across a suspension but its store.**
 
 ### An embedder's own runtime module
@@ -777,23 +798,23 @@ general kernel (`runtara_lisp_forms::GExpr`). Both give a module and a
   with the name its pattern binds it to, if any (a name the compiler made
   begins with `#`, and the futures of a `let` are one map, `__futures_1`);
   `Handler` for the error a handler runs with; `EachItems` and
-  `EachResults` for a mapping form's items and its results so far.
-  `None` for a site inside a parallel form or a `:keys` default, where
-  other bodies, or a pattern's keys, hold values no binding names;
-- `forms` (Rust only, `Description::forms: BTreeMap<u32, Vec<Live>>`, not
-  in `to_json()`): for each parallel form a capture can be taken around,
-  by its first site, what is live around it, in the order the capture
-  takes it, then `Bodies`, the values its bodies gave;
-- `frames` (Rust only, `Description::frames: BTreeMap<u32, Vec<Live>>`,
-  not in `to_json()`): for each site where a body of such a form keeps
-  what it holds where it suspends, what is live there from the body's
-  start, in the order the capture takes it for the body;
+  `EachResults` for a mapping form's items and its results so far;
+- `branches` (Rust only, `Description::branches: Vec<BTreeMap<u32, Vec<Live>>>`,
+  not in `to_json()`): for each compiled branch (`0` is root, `1..` are
+  parallel and overlapping child branches), a sparse map from capturable
+  state `pc` to what is live there (`live_in[pc] \ params`, plus
+  `EachResults` for active sequential `Each` buffers). The runtime tables
+  embedded inside the Wasm module (`Tables::to_runtime_json()`) extend
+  the public schema (`Tables::to_json()`) with `seqRank`, `passModes`,
+  and `branches` (per-state `openGroups` and `deadlineDepth`) without
+  changing `Description::to_json()`;
 - `build` (Rust only, `Description::build: String`, not in `to_json()`):
-  the SHA-256 of the code emitted for the program, its constants, its
-  tables, its live maps, its forms and its frames. It is what a capture is good for. Where
-  `fingerprint` is what the compiler was given, `build` is what it made of
-  it: it changes whenever that code does, even with the source unchanged,
-  and not when the source changes only in its layout.
+  the SHA-256 of the code emitted for the program, its constants,
+  `tables.to_runtime_json()`, `live`, and `branches`. It is what a branch
+  pair is good for. Where `fingerprint` is what the compiler was given,
+  `build` is what it made of it: it changes whenever that code does, even
+  with the source unchanged, and not when the source changes only in its
+  layout.
 
 ## Testing against a fake host
 

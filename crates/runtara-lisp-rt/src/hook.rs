@@ -116,20 +116,21 @@ pub trait Hook {
         let _ = (fail, error);
     }
 
-    /// The program is suspending, and this was taken of it where it suspends: the values
-    /// live there, the site, the path and the deadlines around it, as JSON
-    /// ([`crate::abi::rt_capture_end`]). A plug may keep it, so that a later run resumes from
-    /// it ([`Hook::restore`]); whether and how often is its own to decide. A capture that was
-    /// refused is not offered.
-    fn captured(&mut self, capture: &[u8]) {
-        let _ = capture;
+    /// Whether the runtime should capture a periodic checkpoint at the current point.
+    /// Called in ordered execution when the plug may want to bound tail replay length.
+    fn checkpoint(&mut self) -> bool {
+        false
     }
 
-    /// At the start of a run, what a run before kept of a suspension ([`Hook::captured`]),
-    /// to resume from: the program goes straight to where it was taken and runs on from
-    /// there. `None` to run from the start, replaying what the plug recorded. The runtime
-    /// refuses one taken by another build, and the run then starts from the start.
-    fn restore(&mut self) -> Option<Vec<u8>> {
+    /// Persist a branch pair (`_c`, `x_c`, `each~i_c`) under `key`.
+    fn put_pair(&mut self, key: &[u8], pair: &[u8]) {
+        let _ = (key, pair);
+    }
+
+    /// Read a branch pair under `key` for a branch entering at `branch_path`, returning `None`
+    /// if absent, unparseable, or stale.
+    fn get_pair(&mut self, key: &[u8], branch_path: &[u32]) -> Option<Vec<u8>> {
+        let _ = (key, branch_path);
         None
     }
 }

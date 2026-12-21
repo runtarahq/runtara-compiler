@@ -62,6 +62,8 @@ pub enum Crash {
     EveryRun(usize),
     /// Once, when it has answered this many calls in all.
     Once(usize),
+    /// In every run, right after the next store `put` completes.
+    AfterPut,
 }
 
 /// How a workflow ended, driven to its end.
@@ -100,9 +102,17 @@ pub fn drive(
     loop {
         runs += 1;
         assert!(runs < 5_000, "the workflow does not end");
-        let kept = host.store.get(CAPTURE).cloned();
+        let kept: Vec<(Vec<u8>, Vec<u8>)> = host
+            .store
+            .iter()
+            .filter(|(k, _)| k.ends_with(b"_c"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         if let Crash::EveryRun(n) = crash {
             host.crash_at = Some(host.calls.len() + n);
+        }
+        if matches!(crash, Crash::AfterPut) {
+            host.crash_at_put = Some(host.puts + 1);
         }
         let (ended, after) = run(engine, module, &compiled.description, host, &input);
         host = after;
@@ -127,10 +137,10 @@ pub fn drive(
             Keeps::OneIn(n) => suspensions % n == 0,
         };
         if !keep {
-            match kept {
-                Some(kept) => host.store.insert(CAPTURE.to_vec(), kept),
-                None => host.store.remove(CAPTURE),
-            };
+            host.store.retain(|k, _| !k.ends_with(b"_c"));
+            for (k, v) in kept {
+                host.store.insert(k, v);
+            }
         }
     }
 }

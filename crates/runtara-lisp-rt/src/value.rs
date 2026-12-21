@@ -42,11 +42,22 @@ pub enum RValue {
 /// A future's failure, and whether an `@` has raised it yet.
 #[derive(Debug)]
 pub struct Deferred {
+    id: Option<Rc<str>>,
     error: RValue,
     raised: Cell<bool>,
 }
 
 impl Deferred {
+    /// Deterministic identity of this deferred error (the failing branch's key), if any.
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// Reference-counted identity of this deferred error, if any.
+    pub fn id_rc(&self) -> Option<&Rc<str>> {
+        self.id.as_ref()
+    }
+
     /// The failure, as `fail` was given it.
     pub fn error(&self) -> &RValue {
         &self.error
@@ -66,7 +77,13 @@ impl Deferred {
     /// A future's failure as a snapshot held it: whether an `@` had raised it. Every place
     /// that held it is to hold this one.
     pub(crate) fn shared(error: RValue, raised: bool) -> Rc<Self> {
+        Self::shared_with_id(None, error, raised)
+    }
+
+    /// A future's failure as a snapshot held it, with an optional deterministic identity.
+    pub(crate) fn shared_with_id(id: Option<Rc<str>>, error: RValue, raised: bool) -> Rc<Self> {
         Rc::new(Self {
+            id,
             error,
             raised: Cell::new(raised),
         })
@@ -76,10 +93,12 @@ impl Deferred {
 impl RValue {
     /// A future's failure, not yet raised.
     pub fn deferred(error: RValue) -> Self {
-        RValue::DeferredError(Rc::new(Deferred {
-            error,
-            raised: Cell::new(false),
-        }))
+        RValue::DeferredError(Deferred::shared_with_id(None, error, false))
+    }
+
+    /// A future's failure with a deterministic identity, not yet raised.
+    pub fn deferred_with_id(id: impl Into<Rc<str>>, error: RValue) -> Self {
+        RValue::DeferredError(Deferred::shared_with_id(Some(id.into()), error, false))
     }
 }
 
@@ -2272,6 +2291,8 @@ mod tests {
         let RValue::DeferredError(shared) = deferred.clone() else {
             unreachable!()
         };
+        assert_eq!(shared.id(), None);
+        assert_eq!(shared.id_rc(), None);
         assert!(!shared.was_raised());
         shared.raise();
         assert!(matches!(&deferred, RValue::DeferredError(d) if d.was_raised()));
@@ -2281,6 +2302,14 @@ mod tests {
             &deferred,
             &RValue::deferred(RValue::Str("other".into()))
         ));
+
+        let with_id = RValue::deferred_with_id("branch-1", RValue::Str("boom".into()));
+        let RValue::DeferredError(id_d) = &with_id else {
+            unreachable!()
+        };
+        assert_eq!(id_d.id(), Some("branch-1"));
+        assert_eq!(id_d.id_rc().map(|s| s.as_ref()), Some("branch-1"));
+        assert!(!id_d.was_raised());
 
         // Duplicate JSON keys (e.g. `1` and `"1"`) are refused identically.
         let mut colliding = RMap::new();

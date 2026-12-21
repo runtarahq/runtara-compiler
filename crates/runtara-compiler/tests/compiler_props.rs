@@ -240,9 +240,8 @@ proptest! {
                 host.script("store/get-order", Answer::Value(json!({"v": v})));
             }
 
-            // A record is put once. The capture, under `_c`, is put again at each
-            // suspension.
-            let records = |host: &Host| host.store.keys().filter(|k| k.as_slice() != b"_c").count();
+            // A record is put once. Pair captures (`*_c`) may be put again at each suspension.
+            let records = |host: &Host| host.store.keys().filter(|k| !k.ends_with(b"_c")).count();
             let mut prev_keys = 0usize;
             let mut runs = 0usize;
             let ended = loop {
@@ -252,7 +251,7 @@ proptest! {
                 let (e, next) = run(engine, &module, &compiled.description, host, &input);
                 host = next;
                 let new_keys = records(&host) - prev_keys;
-                let puts = host.put_keys.iter().filter(|k| k.as_slice() != b"_c").count();
+                let puts = host.put_keys.iter().filter(|k| !k.ends_with(b"_c")).count();
                 prop_assert_eq!(
                     puts,
                     new_keys,

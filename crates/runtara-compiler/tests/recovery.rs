@@ -9,8 +9,8 @@
 //!
 //! - resumed from the start each time, with a store that keeps no capture;
 //! - resumed from every capture, from one in two, and from one in three;
-//! - with each of those, crashed once at each of its calls in turn, and crashed in every
-//!   run after its first call;
+//! - with each of those, crashed once at each of its calls in turn, crashed in every
+//!   run after its first call, and crashed after every store `put`;
 //!
 //! and call the same effects in the same order each way: where it has parallel bodies,
 //! whose calls a crash can reorder, the same calls in any order. A workflow with parallel
@@ -118,7 +118,7 @@ fn ends_as(ended: &Ended, expected: &Ended) -> bool {
 #[test]
 fn every_workflow_recovers_from_every_crash_and_any_capture_kept() {
     let workflows = workflows();
-    assert!(workflows.len() >= 6, "{} workflows", workflows.len());
+    assert!(workflows.len() >= 9, "{} workflows", workflows.len());
     let mut failures = Vec::new();
     let mut ways = 0;
     let ways_to_run = workflows.iter().flat_map(|workflow| {
@@ -203,6 +203,21 @@ fn every_workflow_recovers_from_every_crash_and_any_capture_kept() {
                 ways += 1;
                 failures.extend(check(
                     format!("{keeps:?}, crashed after {after} calls each run"),
+                    &driven,
+                ));
+            }
+            // In wave mode (`waves == true`), `waves_ahead` speculatively runs `Take` on
+            // sibling branches in Wasm memory before any durable `put` occurs; crashing on an
+            // earlier branch's `put` discards later branches' unpersisted `Take` answers and
+            // re-invokes them on recovery, which exhausts the finite one-shot script.
+            if !waves {
+                let driven = drive(&ready, &workflow.data, &script, keeps, Crash::AfterPut);
+                if calls > 0 && driven.crashes == 0 {
+                    failures.push(format!("{name} [{keeps:?}]: never crashed on put"));
+                }
+                ways += 1;
+                failures.extend(check(
+                    format!("{keeps:?}, crashed after every put"),
                     &driven,
                 ));
             }

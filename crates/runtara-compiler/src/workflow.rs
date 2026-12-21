@@ -25,9 +25,9 @@
 //! | 3, aborted | The uncatchable abort payload from a plug or corrupt-record decode failure as JSON |
 //!
 //! It imports one function for each effect the workflow calls, under the name the effect's
-//! declaration gives, with the shape `crate::emit` documents; and whatever the runtime
-//! module imports for its plug. An effect the runtime module answers itself is not imported:
-//! see [`compile_keeping`] and `docs/embedding.md`.
+//! declaration gives, and whatever the runtime module imports for its plug. An effect the
+//! runtime module answers itself is not imported: see [`compile_keeping`] and
+//! `docs/embedding.md`.
 //!
 //! An instance runs a workflow once. To resume a suspended workflow, run it again in a new
 //! instance over the same store: the plug restores the capture it kept, and replays what
@@ -45,10 +45,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wasm_encoder::{BlockType, Function, Instruction as I};
 
-use crate::emit::{I32, Module, store};
-pub use crate::emit::{RUNTARA, Role};
+use crate::emit_pure::{I32, store};
+pub use crate::emit_pure::{RUNTARA, Role};
 use crate::link::{LinkError, Program, Runtime, Signature, link};
-use crate::pure::{emit_alloc, emit_body};
+use crate::pure::emit_alloc;
 
 /// Why a workflow did not compile.
 #[derive(Debug)]
@@ -147,18 +147,12 @@ pub struct Description {
     /// source, the declarations, the runtime module, and what the module carries.
     pub fingerprint: String,
     /// For each site in `sites`, what is live there, in the order a capture where the
-    /// program suspends holds it: `None` where not all of it is in bindings and forms' own
-    /// state, inside a parallel form or a `:keys` default. Kept off-Wasm.
+    /// program suspends holds it. Kept off-Wasm.
     pub live: Vec<Option<Vec<Live>>>,
-    /// For each parallel form a capture can be taken at where it suspends, by its first
-    /// site: what is live around the form, in the order the capture holds it, then the
-    /// values its bodies gave ([`Live::Bodies`]). A restore goes down to the form, takes the
-    /// value of each body that ended, and goes down into each that waits. Kept off-Wasm.
-    pub forms: BTreeMap<u32, Vec<Live>>,
-    /// For each site where a body of such a form keeps what it holds where it suspends:
-    /// what is live there from the body's start, in the order the capture holds it for the
-    /// body. Kept off-Wasm.
-    pub frames: BTreeMap<u32, Vec<Live>>,
+    /// For each compiled branch (`0` is root, `1..` are parallel/overlapping child branches),
+    /// a map from capturable `pc` to what is live there (`live_in[pc] \ params`, plus
+    /// [`Live::EachResults`] for active sequential `Each` buffers). Kept off-Wasm.
+    pub branches: Vec<BTreeMap<u32, Vec<Live>>>,
     /// What a capture taken where the program suspends is good for: the SHA-256 of the code
     /// emitted for the program, with its constants, its tables and its live maps. Unlike
     /// `fingerprint`, it is what the compiler made of the source, not what it was given:
@@ -199,6 +193,7 @@ impl Description {
             sites: self.sites.clone(),
             groups: self.steps.clone(),
             fails: Vec::new(),
+            branches: Vec::new(),
             carried: None,
         }
         .to_json();
@@ -289,8 +284,7 @@ fn build(
     program: &Program,
     tables: &runtara_lisp_rt::tables::Tables,
     live: &[Option<Vec<Live>>],
-    forms: &BTreeMap<u32, Vec<Live>>,
-    frames: &BTreeMap<u32, Vec<Live>>,
+    branches: &[BTreeMap<u32, Vec<Live>>],
 ) -> String {
     let mut hash = Sha256::new();
     let mut part = |part: &[u8]| {
@@ -299,10 +293,9 @@ fn build(
     };
     part(b"runtara-build-1");
     part(&program.defined());
-    part(tables.to_json().to_string().as_bytes());
+    part(tables.to_runtime_json().to_string().as_bytes());
     part(format!("{live:?}").as_bytes());
-    part(format!("{forms:?}").as_bytes());
-    part(format!("{frames:?}").as_bytes());
+    part(format!("{branches:?}").as_bytes());
     hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -541,10 +534,11 @@ fn compile_prepared(
     keep: &[&str],
     carried: Option<&str>,
 ) -> Result<Compiled, CompileError> {
-    // Every effect where nothing is pending: what a suspension leaves is all in bindings.
-    let settled = crate::settle::settle(optimized);
-    let optimized = &settled;
     let has_plug = rt.exports_function("rt_plug_install");
+    let mut compiled = crate::sm::lower_to_branches(optimized, Some(effects), has_plug)?;
+    crate::sm::verify_program(&compiled)
+        .map_err(|e| CompileError::Tree(format!("state-machine verifier failed: {e}")))?;
+    compiled.tables.carried = carried.map(str::to_string);
 
     let mut program = Program::new(rt);
     for name in keep {
@@ -552,56 +546,32 @@ fn compile_prepared(
     }
     emit_alloc(&mut program);
     let record = program.scratch(12);
-    let mut module = Module::new(&mut program, Some(effects), has_plug);
-    let (function, stack, path) = emit_body(&mut program, &mut module, optimized);
-    if !module.undeclared.is_empty() {
-        let mut names = std::mem::take(&mut module.undeclared);
-        names.sort();
-        names.dedup();
-        return Err(CompileError::Undeclared(names));
-    }
-    if module.no_clock {
-        return Err(CompileError::NoClock);
-    }
-    debug_assert_eq!(
-        module.held_at_suspension, 0,
-        "an effect or a parallel form was emitted with the stack of handles in use"
-    );
-    // Every durability key is made of step IDs.
-    if let Some(group) = module
-        .tables
-        .groups
-        .iter()
-        .find(|group| runtara_durable_keys::validate_step_id(&group.step_id).is_err())
-    {
-        return Err(CompileError::StepId(group.step_id.clone()));
-    }
-    // And no two places share a key: refused here as the runtime module refuses it.
-    module.tables.check_keys().map_err(CompileError::Tables)?;
-    module.tables.carried = carried.map(str::to_string);
-    let tables = if module.tables.sites.is_empty()
-        && module.tables.groups.is_empty()
-        && module.tables.carried.is_none()
+    let emitted = crate::emit_sm::emit_program(&mut program, &compiled, effects);
+
+    let tables = if !has_plug
+        && compiled.tables.sites.is_empty()
+        && compiled.tables.groups.is_empty()
+        && compiled.tables.carried.is_none()
     {
         None
     } else {
-        let tables_json = module.tables.to_json().to_string();
+        let tables_json = compiled.tables.to_runtime_json().to_string();
         let tables_at = program.constant(tables_json.as_bytes());
         Some((tables_at, tables_json.len() as u32))
     };
-    let mut live = std::mem::take(&mut module.live);
-    live.resize(module.tables.sites.len(), None);
-    let forms = std::mem::take(&mut module.forms);
-    let frames = std::mem::take(&mut module.frames);
-    let build = build(&program, &module.tables, &live, &forms, &frames);
-    // Under a plug, the module tells its runtime module what it is: a capture is good for
-    // a module of this build alone.
-    // And a program with a site a capture is taken at asks for one to resume from.
-    let plug = has_plug.then(|| RunPlug {
-        build: (program.constant(build.as_bytes()), build.len() as u32),
-        restores: live.iter().any(Option::is_some) || !forms.is_empty(),
-    });
-    emit_run(&mut program, plug, tables, function, (stack, path), record);
+
+    let live = compiled.site_live;
+    let branches = compiled.branch_live;
+    let build = build(&program, &compiled.tables, &live, &branches);
+    let plug = has_plug.then(|| (program.constant(build.as_bytes()), build.len() as u32));
+    emit_run(
+        &mut program,
+        plug,
+        tables,
+        emitted.root_fn,
+        emitted.path_scratch,
+        record,
+    );
     let linked = link(rt, &program, true)?;
 
     let mut imports: Vec<Import> = rt
@@ -614,59 +584,46 @@ fn compile_prepared(
             role: Role::Plug,
         })
         .collect();
-    imports.extend(module.imported.iter().map(|imported| Import {
-        module: imported.module.clone(),
-        name: imported.name.clone(),
-        effects: imported.effects.clone(),
+    imports.extend(emitted.imported.into_iter().map(|imported| Import {
+        module: imported.module,
+        name: imported.name,
+        effects: imported.effects,
         role: imported.role,
     }));
     Ok(Compiled {
         module: linked.bytes,
         description: Description {
-            steps: module.tables.groups,
-            step_spans: module.step_spans,
-            sites: module.tables.sites,
-            site_spans: module.site_spans,
-            synthetic_sites: module.synthetic_sites,
-            fails: module.tables.fails,
-            fail_spans: module.fail_spans,
+            steps: compiled.tables.groups,
+            step_spans: compiled.step_spans,
+            sites: compiled.tables.sites,
+            site_spans: compiled.site_spans,
+            synthetic_sites: compiled.synthetic_sites,
+            fails: compiled.tables.fails,
+            fail_spans: compiled.fail_spans,
             imports,
             has_plug,
-            carried: module.tables.carried,
+            carried: compiled.tables.carried,
             fingerprint: fingerprint(source, effects, rt.bytes, keep, carried),
             live,
-            forms,
-            frames,
+            branches,
             build,
         },
     })
 }
 
-/// What `run` does for a plug: the module's build, where its constant is, and whether the
-/// program asks for a capture to resume from.
-struct RunPlug {
-    build: (u32, u32),
-    restores: bool,
-}
-
-/// `run`: install the plug, hand over the tables, decode the input, call the body, and write
-/// the result's record.
+/// `run`: install the plug, hand over the tables, decode the input, call root branch `0`, and
+/// write the result's record.
 fn emit_run(
     program: &mut Program,
-    plug: Option<RunPlug>,
+    plug_build: Option<(u32, u32)>,
     tables: Option<(u32, u32)>,
-    body: u32,
-    (stack, path): (u32, u32),
+    root_fn: u32,
+    path_scratch: u32,
     record: u32,
 ) {
-    let install = plug.as_ref().map(|_| program.runtime("rt_plug_install"));
+    let install = plug_build.map(|_| program.runtime("rt_plug_install"));
     let set_tables = tables.map(|_| program.runtime("rt_tables"));
-    let build = plug.as_ref().map(|plug| plug.build);
-    let set_build = build.map(|_| program.runtime("rt_build"));
-    let restore = plug
-        .as_ref()
-        .filter(|plug| plug.restores)
-        .map(|_| program.runtime("rt_restore_begin"));
+    let set_build = plug_build.map(|_| program.runtime("rt_build"));
     let decode = program.runtime("rt_json_decode");
     let encode = program.runtime("rt_json_encode");
     let status = program.runtime("rt_failure_status");
@@ -681,7 +638,7 @@ fn emit_run(
     if let Some(install) = install {
         f.instruction(&I::Call(install));
     }
-    if let (Some((ptr, len)), Some(set_build)) = (build, set_build) {
+    if let (Some((ptr, len)), Some(set_build)) = (plug_build, set_build) {
         f.instruction(&I::I32Const(ptr as i32));
         f.instruction(&I::I32Const(len as i32));
         f.instruction(&I::Call(set_build));
@@ -693,11 +650,6 @@ fn emit_run(
         f.instruction(&I::I32Eqz);
         f.instruction(&I::BrIf(0));
     }
-    // After the build and the tables, which the runtime checks a capture against.
-    if let Some(restore) = restore {
-        f.instruction(&I::Call(restore));
-        f.instruction(&I::Drop);
-    }
     f.instruction(&I::LocalGet(0));
     f.instruction(&I::LocalGet(1));
     f.instruction(&I::Call(decode));
@@ -705,9 +657,10 @@ fn emit_run(
     f.instruction(&I::I32Eqz);
     f.instruction(&I::BrIf(0));
     f.instruction(&I::LocalGet(2));
-    f.instruction(&I::I32Const(stack as i32));
-    f.instruction(&I::I32Const(path as i32));
-    f.instruction(&I::Call(body));
+    f.instruction(&I::I32Const(path_scratch as i32));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Call(root_fn));
     f.instruction(&I::LocalTee(2));
     f.instruction(&I::I32Eqz);
     f.instruction(&I::BrIf(0));

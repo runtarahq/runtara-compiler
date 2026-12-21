@@ -33,17 +33,23 @@ replay. The event horizon is one rule that holds at every level.
 - **Branch.** Code that runs in order: the run itself, a body of a
   parallel form (a future), or an item of a mapping form whose items
   overlap. Every branch has a place, and so a key: the run's is the
-  empty path, a future's is its own step (`x.orders`), an item's is its
-  pass of the mapping step (`each~3`). Branches nest: a branch's code may
-  hold a form, whose bodies are branches inside it.
-- **Position.** Where a branch is: a site and a path from the branch's
-  start, or *ended*, with its value or the failure it holds. A branch
-  with no recorded position is at its start.
-- **Context.** What a branch holds at its position: the values its live
-  map gives there, counted from the branch's start, and the deadlines it
-  entered since.
+  empty path (`_c`), a future's is its own step (`x.orders_c`), an
+  item's is its pass of the mapping step (`each~3_c`). Branches nest: a
+  branch's code may hold a form, whose bodies are branches inside it.
+  Each branch is lowered to a verified, stackless, coarse-grained state
+  machine (`CompiledBranch`) and emitted as one Wasm function with a
+  `br_table` dispatch over its states.
+- **Position.** Where a branch is: a state identifier (`pc`) and a path
+  from the branch's start, or *ended*, with its value (or deferred error)
+  and the set of ancestor deferred-error IDs it raised (`raised`). A
+  branch with no recorded position starts at `pc = 0`.
+- **Context.** What a branch holds at its `pc`: the values of its
+  statically live slots (`live_in[pc] \ params`, excluding immutable
+  handles passed from its enclosing parent branch) and the deadlines it
+  entered since (`deadlines.len() == block.deadline_depth`).
 - **Pair.** A record that holds a branch's position and its context,
-  under the branch's key. The run's pair is `_c`, today's capture.
+  under the branch's key, using record kind `c` everywhere (`_c`,
+  `x_c`, `each~3_c`).
 - **Horizon.** The pairs of a run's open branches, one position for each.
   Everything a branch recorded before its position is behind the horizon;
   what it recorded after is its **tail**.
@@ -95,9 +101,13 @@ encoded again each time.
 - A parent's pair is written before its branches' pairs are used: a
   branch pair with no parent pair at its form is not read.
 - Nothing needs the pairs written together. Each is consistent with its
-  own branch's records; branches share nothing that changes (they read
-  values of their parent's, which are immutable, and meet again only
-  through the parent after `@`).
+  own branch's records; branches read immutable parent values passed as
+  function parameters (never duplicated into child pairs). The one
+  mutable shared cell across parent and child branches is a deferred
+  error's `raised` flag (for `raise-unread`): each branch pair (`paused`
+  and `ended`) carries `"raised": [...]`, the ancestor deferred-error IDs
+  that branch raised, joined monotonically (`||`) on restore without
+  rewriting the parent pair (`proofs/event-horizon/EventHorizon/Deferred.lean`).
 
 ### Order on keys
 
@@ -109,65 +119,85 @@ keys are known.
 - **Inside**: the outer's path is a prefix of the inner's, up to a
   separator. The keys crate already gives this as ranges.
 - **Before / after**: the paths split at a sequential point. An earlier
-  pass comes first, compared as a number (`~9` before `~10`, which bytes
-  do not give). In one pass, the step or site that comes first in the
-  program comes first: site ordinals, and an order of the steps directly
-  inside a group.
-- **Concurrent**: the paths split into different bodies of one parallel
-  form, or different items of a mapping form whose items overlap.
+  pass comes first under sequential `Loop`/`Each` (`~9` before `~10`,
+  compared numerically). Under bounded overlapping `Each`
+  (`:parallelism L`), passes in earlier chunks (`p1 / L < p2 / L`) come
+  before later chunks, and passes in the same chunk are concurrent.
+  Within one group, child steps, direct effect sites (such as a
+  deadline's clock read), and pass levels share one unified `seq_rank`,
+  with sibling bodies of the same `Parallel` form sharing a single rank
+  while separate sequential `Parallel` forms get increasing ranks.
+- **Concurrent**: the paths split into sibling bodies of one `Parallel`
+  form (equal `seq_rank`), or into items of an overlapping `Each` in the
+  same chunk (or any two distinct items when unlimited).
 
 Keys name steps, so their order is not in the key: it comes from the
-program. That keeps keys stable across builds, as now (reordering two
-futures changes no key), and records good for a replay after an edit. The
-keys crate gets `compare(a, b, tables)`, with the tables carrying the
-order of each group's steps; the proofs show it is a partial order, that
-*inside* agrees with the prefix ranges, and that *concurrent* is exactly a
-split at a `Branch` or an overlapping pass.
+program's tables (`PassMode` per pass level and unified `seq_rank` per
+group). That keeps keys stable across builds, as now (reordering two
+futures changes no key), and records good for a replay after an edit.
+The keys crate gets `compare(a, b, tables)` and `pair_key` (supporting
+`_c`, `step_c`, and `each~i_c`); `proofs/event-horizon/EventHorizon/Keys.lean`
+proves the strict partial order, `inside`/`pass` range agreement, chunked
+`pmap` laws, sequential `Parallel` form ordering, and `each~i_c`
+disjointness.
 
 What the order is used for:
 
-- **Staleness.** A pair is stale when a step around its position has an
-  outcome recorded: the branch went past the step and the pair was not
-  rewritten. That is a comparison, not a check written for each case.
+- **Staleness.** A pair is stale when any static `open_groups` entry at
+  its `pc` has an outcome recorded in the store (`verifyStacklessCFG_staleness_exact`).
 - **The tail.** A record of a branch that is behind its pair is never
   read on a resume; a record that is neither behind a pair nor in a tail
   of an open branch is a broken history.
 - **Pruning.** Records behind the horizon on every branch are not needed
   to resume (below).
 
-### Restore
+### Restore (O(1) `br_table` Dispatch)
 
-1. Read the run's pair. None, refused or stale: replay from the top.
-2. Go down to its position, as the sequential restore does, taking its
-   context in place of what made it.
-3. Where the position is an open form, read the pairs in the form's
-   range. For each body or item of the form:
-   - ended: take its value or its failure, do not run it;
-   - a pair that is good: go down into the body to its position, with
-     its context, and apply step 3 again inside it;
-   - no pair, refused or stale: run the body from its start.
+1. Read the run's pair (`_c`). None, refused, wrong build, or stale:
+   start the root `CompiledBranch` at `pc = 0` and replay from the top.
+2. Otherwise, validate `pc < blocks.len()` and
+   `deadlines.len() == blocks[pc].deadline_depth`, load `live_in[pc]`
+   values into Wasm locals, restore `path` and `deadlines`, and jump
+   directly via `br_table` to `pc` (O(1), zero range-check descent).
+3. Where `pc` is an open `ForkPar` or `ForkEach`, its parent slots
+   (including captured values and `EachItems`/`EachResults`) are already
+   restored in Wasm locals. For each child branch (static bodies for
+   `Parallel`, `0..count` for unlimited `Each`, or `[at..min(at+L, count))`
+   for bounded `:parallelism L`):
+   - ended (`<child>_c` holds `ended`): union its `raised` deferred-error
+     IDs into the runtime, take its value, do not run it;
+   - valid non-stale paused pair: invoke the child `CompiledBranch`
+     passing parent captures as Wasm parameters; the child jumps O(1)
+     via its own `br_table` to its saved `pc` and applies step 3 again;
+   - no pair, refused, or stale: run the child `CompiledBranch` from
+     `pc = 0`, replaying its durable records.
 4. From there the run goes on as any run: each branch replays its tail
    from its records, and calls past the tail are made.
 
-The descent is the one the sequential restore has: a target site, range
-checks on the way down, values restored by `let`, loops, mapping forms and
-handlers. What changes is that a form is a node the descent goes through,
-into each body, instead of a place it stops.
+Because `CompiledBranch` is lexically scoped with zero runtime recursion,
+`open_groups`, `deadline_depth`, `path_depth`, `err_pc`, and `live_in`
+are all static per `pc`, verified by a total compile-time `verify_branch`
+before any Wasm is emitted (`proofs/event-horizon/EventHorizon/StacklessCFG.lean`).
 
 ### Taking pairs
 
-- **At a suspension.** Each branch that stops writes its pair: its
-  position and its context, from its own live map. A branch that ends
-  writes its value. The parent, the first time its form stops, writes
-  its own pair at the form.
-- **Run ahead in waves.** A body run ahead stops at a call whose outcome
-  is not known: it writes its pair there, and the next wave, and the
-  ordered run, go down to it. The runtime's frames for waves and its
-  frames for the ordered run become the same thing: pairs.
-- **At a checkpoint.** At a call, the plug may ask for the running
-  branch's pair without stopping (`Hook::checkpoint() -> bool`). Only the
-  running branch's pair changes: the branches around it are at their
-  forms. A crash then replays only what came after.
+- **At a suspension.** Each branch that stops writes its durable pair
+  `<bp>_c` after its records (record-before-pair): `(build, pc, path,
+  deadlines, values, raised)`. A branch that ends writes
+  `(build, ended, raised)`. The parent, the first time its form stops,
+  writes its own pair at its `ForkPar`/`ForkEach` `pc`.
+- **Run ahead in waves (in-memory only until commit).** Wave lookahead
+  calls the **exact same `CompiledBranch` Wasm function** in `ahead` mode
+  (eliminating double-emission). Wave lookahead pairs stay in memory over
+  `durable ∪ tickets` (`WaveStore.wavePairs`) and are never written to
+  durable storage until their consumed tickets commit
+  (`proofs/event-horizon/EventHorizon/Waves.lean`). Waves exit early as
+  soon as `≤ 1` branch has pending calls (or at a bounded ticket cap),
+  avoiding unbounded `tickets`/`entered` memory growth (`wave_early_stop_sound`).
+- **At a checkpoint.** At an effect call, the plug may ask for the
+  running branch's pair without stopping (`Hook::checkpoint() -> bool`).
+  Only the running branch's pair changes: the branches around it stay at
+  their forms. A crash then replays only what came after.
 
 When to take a pair, beyond a suspension, is the plug's to decide: every
 `n` calls, every few seconds, or when a tail passes a size.
@@ -189,14 +219,23 @@ replay would. That is the program's state, not a defect, but worth a lint.
 
 ### Values shared between pairs
 
-One encoding today keeps a value shared where several places hold it, and
-a deferred error the same error wherever it is held, so it is raised once.
-Pairs are encoded apart, so a value held by a parent and read by a branch
-is written in both. For plain values a copy is the same value. For a
-deferred error it is not: two copies would raise twice. Either deferred
-errors get an identity of their own (the key of the body that failed is
-one), or a branch's pair refers to values of its parent's pair by index.
-A spike decides.
+Because each child `CompiledBranch` receives immutable outer values from
+its enclosing parent branch as Wasm function parameters, plain parent
+values are never duplicated into child pairs.
+
+For deferred errors (`RValue::DeferredError`), which share a mutable
+`raised: Cell<bool>` read by `raise-unread`, every deferred error gets a
+deterministic `id` (the durability key of the failing future branch):
+
+- The parent pair encodes the error payload once in its `deferred` table
+  (`{"id": "...", "error": ..., "raised": bool}`).
+- Any child pair holding a copy inside its own locals references it by ID
+  (`{"~d": "..."}`, zero payload duplication), resolved top-down into the
+  same `Rc<Deferred>`.
+- Every branch pair (`paused` and `ended`) carries `"raised": [...]`
+  (omitted when empty) listing ancestor deferred-error IDs raised within
+  that branch, joined monotonically on restore so `raise-unread` always
+  matches replay without rewriting the parent pair.
 
 ### Pruning
 
@@ -215,136 +254,46 @@ did not change) is not part of this design.
 
 ## What it replaces
 
-| Today (stages 1 and 2) | Event horizon |
+| Today (stages 1 and 2) | Event horizon + Branch state machine (Option 2) |
 |---|---|
-| One capture under `_c`, encoded whole at each suspension | One pair per open branch, each under the branch's key, written when it moves |
-| Form capture (`"form": true`, `Description::forms`) | The parent's pair at an open form |
-| `waiting`, `Live::Bodies`, `"again"` | Branch pairs; a branch that ended holds its value; no pair or a stale one means run from the start |
-| Runtime `frames`, `kept`, `resuming`, `Bodies` | Pairs read by key, in waves and in the ordered run alike |
-| Outermost form only | Any depth |
-| The plug's checks of a capture and of each waiting body | `compare` on keys |
+| One capture under `_c`, encoded whole at each suspension | One pair per open branch under kind `c` (`_c`, `x_c`, `each~i_c`), written when it moves |
+| Single-pass `emit.rs` range-check descent + placeholder patching | Coarse-grained stackless `CompiledBranch` IR + total static `verify_branch` + O(1) `br_table` dispatch |
+| Double-emission of parallel bodies (`Ids::Noting` / `Ids::Again`) | Single Wasm function per `CompiledBranch`, shared by waves (`mode = ahead`) and ordered runs |
+| Form capture (`"form": true`, `Description::forms`, `waiting`, `"again"`) | Parent pair at `ForkPar`/`ForkEach` `pc`; child branch pairs (`paused` or `ended` + `raised`) |
+| Runtime `frames`, `kept`, `resuming`, `Bodies` | In-memory `wavePairs` during waves, durable `<bp>_c` across suspensions |
+| Outermost form only | Any nesting depth |
+| The plug's ad-hoc checks of captures and waiting bodies | Static `open_groups` per `pc` + `compare` on keys |
 
-Kept as they are: the language, lowering, `settle`, live maps, the
-snapshot codec, build pinning, the descent and its range checks, the keys
-crate (extended), the test host, the fuzz, the recovery workflows and the
-measurements. `tests/restore.rs`' rule, a restored run gives what a
-replay gives, is the acceptance test, with the nested workload added.
-
-The work starts on a new branch from the sequential restore (`a0de9e1`,
-before the parallel stages), and takes tests and measurements from
-`volodymyr/snapshotable-state`.
+Kept as they are: the language, lowering, `opt`, `settle`, pure
+expression compilation (`pure.rs`), the linker (`link.rs`), the snapshot
+codec (extended with `Deferred.id` + `raised`), build pinning, the keys
+crate (extended with `pair_key` and `compare`), the test host, the fuzz,
+the recovery workflows and the measurements. `tests/restore.rs`' rule, a
+restored run gives what a replay gives, is the acceptance test, with the
+nested workload and cross-branch `DeferredError` + `raise-unread` cases
+added.
 
 ## Not in scope
 
-- A state machine. A pair holds what a state machine's snapshot would
-  hold; how the code gets back to a position (descent, or a dispatch on a
-  state number) is apart from it, and can change later without changing
-  pairs, keys or the plug.
-- Captures anywhere but at a call.
+- Captures anywhere but at a durable boundary (`Effect`, `ForkPar`, `ForkEach`).
 - Pairs that outlive a build.
-- An effect inside a `:keys` default: its sites stay refused.
+- An effect inside a `:keys` default: its sites stay refused (unless explicitly lowered to an `If` branch in `BranchIR`).
 
-## Spikes
+## Pre-implementation verification status (Spikes S1–S7)
 
-Each spike answers one question, on a branch of its own, and is thrown
-away or kept by what it measures. S1, S6 and S7 need nothing else; S2
-needs S1's tables only for staleness, and can start with prefix ranges.
+All semantic proofs live in `proofs/event-horizon/` (zero `sorry`, Lean 4
+core axioms only), and pre-implementation Rust measurements are complete:
 
-### S1: an order on keys from the program
+- **S1 (verified):** Unified `seq_rank` + `PassMode` (`Sequential` / `Concurrent` / `Chunked(limit)`) passed with 0 violations across 1,874 puts and 129,810 key pairs (all 7 recovery workflows, explicit retries/deadlines/chunked `pmap`/nested `par` cases, and 200 randomized fuzz programs), and proved in `EventHorizon/Keys.lean`.
+- **S2 (baselined & proved):** Stage-2 nested workload confirmed O(N) replay (10,009 gets at N=5,000; 80,009 at N=40,000); recursive Event Horizon + stackless `br_table` refinement proved in `EventHorizon/Theorems.lean`, `Refinement.lean`, and `StacklessCFG.lean`.
+- **S3 (verified & proved):** Live Runtara Lisp test + `EventHorizon/Deferred.lean` proved naive Event Horizon breaks `raise-unread` across branches; fixed with `Deferred.id` + `{"~d": id}` + per-branch `"raised"` union.
+- **S4 (proved & baselined):** Wave lookahead pairs stay in memory (`WaveStore.wavePairs`) and promote to durable pairs only after tickets commit (`EventHorizon/Waves.lean`); Stage-2 baseline module sizes are 733 KB plain / 796 KB durable.
+- **S5 (measured):** For 100 open `pmap` branches (1 KB shared payload), moving 1 branch writes ~186 B (1 put) vs. Stage 2's 8,390 B (45× less write traffic); optional `Store::get_prefix` / `Store::put_batch` with single-key defaults removes fan-out RTT amplification.
+- **S6 (measured):** `Hook::checkpoint()` check costs <0.03% of an effect call (~1–3 ns vs. 8.67 µs/call); checkpointing every 1,000 calls cuts 90k-pass crash recovery from 110,002 gets (347 ms in-memory / ~22 s at 0.2 ms RTT) to 1,002 gets (3.0 ms / ~0.2 s).
+- **S7 (root-caused & proved):** Zero handle/scope/plug leak (1.50 MB flat without waves). The 10.69 MB / 19.56 MB growth is 100% `waves_ahead` holding `runtime.tickets` + `runtime.entered` across all 40k waves, plus an O(N²) scan in `rt_ahead_end` / `rt_ticket_settle`. Fixed by a reverse `started_by_ticket` map + early wave exit when `≤ 1` branch has pending calls (`wave_early_stop_sound`).
 
-- **Question.** Do site ordinals and an order of each group's steps give
-  a partial order on keys that agrees with execution on every branch?
-- **How.** Add the order of steps to the tables; write `compare` in the
-  keys crate. Over the fuzz's programs, check that the records each
-  branch writes are increasing under `compare`, that records of different
-  bodies of one form are concurrent, and that *inside* agrees with
-  `inside`. Look for the cases where emission order is not run order
-  (handlers, loops, mapping forms, retries, `_d` and other kinds).
-- **Done when.** No violation over the fuzz and the recovery workflows,
-  and a written statement of the order for the Lean proof, with an
-  estimate of the proof's size.
-- **Stops the design if.** Program order cannot be read from the tables
-  without putting ordinals into keys.
+## Resolved design decisions
 
-### S2: a pair per branch, any depth
-
-- **Question.** Does a restore that goes down into each open form's
-  branch pairs, at any depth, make a resume cost the tail only?
-- **How.** Futures only, no waves, no mapping forms. Write a pair per
-  branch under `<branch>_c`; restore recursively as above. Run the nested
-  workload (a branch looping with two branches inside each pass) and a
-  three-level one.
-- **Done when.** Restored reads per resume grow less than 1.1× from 40 to
-  80 passes at every depth (as `tests/restore.rs` checks today), the
-  nested workload reads a constant number of records at pass 40,000, and
-  the effect cases, the fuzz and the recovery workflows restore to what a
-  replay gives.
-- **Stops the design if.** Going down into a body needs code the
-  sequential descent does not have, at each level.
-
-### S3: values shared between pairs
-
-- **Question.** How do pairs encoded apart keep a deferred error one
-  error, and how much do they write twice?
-- **How.** Effect cases where a future's failure is held by the parent
-  and by a branch, and is raised once. Try an identity per deferred error
-  against references into the parent's pair. Measure bytes written per
-  suspension on the workloads in `replay_measure`.
-- **Done when.** The cases raise each failure once after a restore, and
-  the choice is made.
-
-### S4: pairs in waves
-
-- **Question.** Can bodies run ahead keep pairs in place of the runtime's
-  frames, with waves still linear?
-- **How.** S2's pairs used by waves and the ordered run; drop `frames`
-  and `kept`. Run `waves_measure` and the long-branch workloads in waves.
-- **Done when.** `waves_measure` stays linear (27.6 ms today for two
-  branches of 1,000 calls), and the module is no larger than stage 2's
-  (722 KB in turn, 733 KB in waves).
-
-### S5: writing pairs apart
-
-- **Question.** What do many small writes cost against one capture, and
-  does a crash between two of them leave a run that resumes right?
-- **How.** Count puts and bytes per suspension with 1, 10 and 100 open
-  branches (a mapping form whose items overlap). Crash after each put,
-  using the recovery harness, and resume.
-- **Done when.** Every crash resumes to what a replay gives, and the
-  write cost per suspension is known; if one batch write is needed, the
-  plug's interface says so.
-
-### S6: checkpoints
-
-- **Question.** What does a check at every call cost, and what does a
-  checkpoint save after a crash?
-- **How.** `Hook::checkpoint`, asked after each call with a live map. A
-  loop of 100,000 calls that never suspends: time with checks off and on,
-  then a crash at 90% with a checkpoint every 1,000 calls.
-- **Done when.** The check costs under a few percent of a call, and the
-  resume after the crash reads at most what came after the last
-  checkpoint.
-
-### S7: memory that grows in a long branch
-
-- **Question.** What does a branch keep on each pass? A live run of the
-  long-branch workload ends at 11 MB of linear memory at pass 40,000, and
-  the nested one at 20 MB, where a loop with no branch stays at 1.5 MB.
-- **How.** Count what the runtime holds per pass in a body (handles,
-  frames, tickets, waves' state) and find what is never released.
-- **Done when.** The cause is known, and fixed or written down. It
-  matters to long live runs whatever is chosen here, and to the size of a
-  pair if what is kept is live.
-
-## Open questions
-
-- A branch's key for an item of a mapping form whose items overlap is its
-  pass (`each~3_c`). Is a pair in a step's own range right for an item
-  that is not a step of its own, and does dropping a step's records then
-  drop its items' pairs as it should?
-- Whether `c` is the pair's kind at every place (the run's `_c` being one
-  of them) or the run keeps `c` and branches get a new kind. One kind is
-  less to prove.
-- Whether the parent's pair at an open form should hold which bodies have
-  begun, or whether the form's own static shape and the items' count are
-  enough.
+- **Mapping item pair keys (`each~3_c`):** Confirmed. `inside("each")` and `pass("each", 3)` both include `each~3_c`, `own_records("each")` does not, and `each~3_c` is disjoint from all sibling pairs, effects, and outcomes (`each_item_pair_laws`). Requires a small verified `pair_key` helper in `runtara-durable-keys/src/places.rs`.
+- **Single pair kind `c`:** Confirmed for both `_c` and branch pairs (`x_c`, `each~3_c`).
+- **Parent pair begun-bodies set:** Not needed. `Parallel` bodies are static, unlimited `Each` has `count` in `EachItems`, and bounded `:parallelism L` has active chunk `[at..min(at+L, count))` from `EachResults` length `at`.

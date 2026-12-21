@@ -33,6 +33,7 @@ fn setup_tables(effect: &str, kind: &str) {
             ordinal: 0,
             path: Vec::new(),
             required: Vec::new(),
+            seq_rank: 0,
         }],
         groups: vec![Group {
             step_id: "step".to_string(),
@@ -44,8 +45,11 @@ fn setup_tables(effect: &str, kind: &str) {
             id_from: tables::IdFrom::Name,
             result_used: true,
             caught: false,
+            seq_rank: 0,
+            pass_modes: Vec::new(),
         }],
         fails: Vec::new(),
+        branches: Vec::new(),
         carried: None,
     });
 }

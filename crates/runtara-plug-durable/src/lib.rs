@@ -238,6 +238,19 @@ fn provenance_abort(key: &[u8], expected: &str, found: &str) -> Vec<u8> {
 pub trait Store {
     fn get(&mut self, key: &[u8]) -> Option<Vec<u8>>;
     fn put(&mut self, key: &[u8], value: &[u8]);
+
+    /// Optional prefix scan for stores supporting range reads. Returning `None` falls back
+    /// to key-by-key `get` calls.
+    fn get_prefix(&mut self, _prefix: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        None
+    }
+
+    /// Optional batch write. Defaults to sequential single-key `put` calls.
+    fn put_batch(&mut self, entries: &[(&[u8], &[u8])]) {
+        for (k, v) in entries {
+            self.put(k, v);
+        }
+    }
 }
 
 /// The durable plug over a store.
@@ -247,6 +260,10 @@ pub struct Durable<S> {
     /// record them again. Tracked as a set so overlapping `waves_ahead` calls do not overwrite
     /// earlier entries.
     replayed: HashSet<(u32, Vec<u32>)>,
+    /// Optional periodic checkpoint interval (every `N` completed ordered effect calls).
+    checkpoint_every: Option<u64>,
+    /// Completed ordered effect calls since the last checkpoint signal.
+    calls_since_checkpoint: u64,
 }
 
 /// The key a group's outcome is recorded under, in the running program: its step's frame
@@ -276,56 +293,9 @@ pub fn site_key(site: Place<'_>) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The key the run's capture is kept under: `_c`, a record of the run itself.
-pub fn capture_key() -> Vec<u8> {
-    let record = keys::Record::new(keys::Kind::Capture, None).expect("a capture has no number");
-    keys::run_key(record)
-        .expect("a capture is no effect's outcome")
-        .to_string()
-        .into_bytes()
-}
-
 /// A record of the wrong kind where an outcome is kept: the store is not this plug's.
 fn misplaced(key: &[u8]) -> Vec<u8> {
     format_abort(key, &RecordError::UnknownKind(KIND_CAPTURE))
-}
-
-/// Whether a capture taken at `site` on `path` can be resumed from: no step around the site
-/// has an outcome recorded at the path the capture was taken on. One that has may have had
-/// what was recorded inside it dropped, which a restore would replay.
-///
-/// A capture taken where a parallel form suspended names the form's first site and the
-/// form's path: the steps inside the form, whose paths are longer, are run again from their
-/// records, and one that has ended is not looked at.
-fn running_around<S: Store>(store: &mut S, site: u32, path: &[u32]) -> bool {
-    let mut group = tables::site(site).and_then(|site| site.group);
-    while let Some(id) = group {
-        let Some(entered) = tables::group(id) else {
-            return false;
-        };
-        let Some(at) = path.get(..entered.path.len()) else {
-            group = entered.parent;
-            continue;
-        };
-        let key = tables::with_keys(|t| keys::group_key(id, at, t, None));
-        match key {
-            Ok(key) if store.get(key.to_string().as_bytes()).is_none() => {}
-            _ => return false,
-        }
-        group = entered.parent;
-    }
-    true
-}
-
-/// The site and path a capture, or a body it holds, names.
-fn capture_place(taken: &serde_json::Value) -> Option<(u32, Vec<u32>)> {
-    let site = u32::try_from(taken["site"].as_u64()?).ok()?;
-    let path = taken["path"]
-        .as_array()?
-        .iter()
-        .map(|n| n.as_u64().and_then(|n| u32::try_from(n).ok()))
-        .collect::<Option<Vec<_>>>()?;
-    Some((site, path))
 }
 
 fn site_meta(site_id: u32) -> String {
@@ -365,6 +335,19 @@ impl<S: Store> Durable<S> {
         Self {
             store,
             replayed: HashSet::new(),
+            checkpoint_every: None,
+            calls_since_checkpoint: 0,
+        }
+    }
+
+    /// Construct a durable plug that signals [`Hook::checkpoint`] after every `every`
+    /// completed ordered effect calls (`every == 0` disables periodic checkpoints).
+    pub fn with_checkpoint_every(store: S, every: u64) -> Self {
+        Self {
+            store,
+            replayed: HashSet::new(),
+            checkpoint_every: (every > 0).then_some(every),
+            calls_since_checkpoint: 0,
         }
     }
 
@@ -453,40 +436,75 @@ impl<S: Store> Hook for Durable<S> {
         self.store.put(&group_key(group), &record);
     }
 
-    /// Kept under `_c`, replacing the one before, after the record of the effect the program
-    /// suspends at. Whether a store keeps each one is its own to decide: a run resumes from
-    /// an older one as well, and replays what was recorded after it.
-    fn captured(&mut self, capture: &[u8]) {
-        self.store.put(&capture_key(), &encode_capture(capture));
+    fn checkpoint(&mut self) -> bool {
+        let Some(every) = self.checkpoint_every else {
+            return false;
+        };
+        self.calls_since_checkpoint += 1;
+        if self.calls_since_checkpoint >= every {
+            self.calls_since_checkpoint = 0;
+            true
+        } else {
+            false
+        }
     }
 
-    /// The capture kept under `_c`, where no step around its site has ended since it was
-    /// taken; `None`, and the run replays from its start, where one has, or where there is no
-    /// capture to read. Taken around a parallel form, a body that waits where a step around
-    /// it has ended since is marked to run again from its start.
-    fn restore(&mut self) -> Option<Vec<u8>> {
-        let stored = self.store.get(&capture_key())?;
+    fn put_pair(&mut self, key: &[u8], pair: &[u8]) {
+        self.store.put(key, &encode_capture(pair));
+    }
+
+    fn get_pair(&mut self, key: &[u8], branch_path: &[u32]) -> Option<Vec<u8>> {
+        let stored = self.store.get(key)?;
         let view = decode_record(&stored).ok()?;
         if view.kind != RecordKind::Capture {
             return None;
         }
-        let mut taken: serde_json::Value = serde_json::from_slice(view.payload).ok()?;
-        let (site, path) = capture_place(&taken)?;
-        if !running_around(&mut self.store, site, &path) {
-            return None;
-        }
-        let Some(waiting) = taken.get_mut("waiting").and_then(|w| w.as_array_mut()) else {
+        let taken: serde_json::Value = serde_json::from_slice(view.payload).ok()?;
+        if taken.get("ended").is_some() {
             return Some(view.payload.to_vec());
-        };
-        for body in waiting {
-            let Some((site, path)) = capture_place(body) else {
-                continue;
+        }
+        let branch = u32::try_from(taken.get("branch")?.as_u64()?).ok()?;
+        let pc = u32::try_from(taken.get("pc")?.as_u64()?).ok()?;
+        let local_path: Vec<u32> = taken
+            .get("path")?
+            .as_array()?
+            .iter()
+            .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+            .collect::<Option<Vec<_>>>()?;
+
+        let smeta_check = tables::with(|t| {
+            let bmeta = t.branch(branch)?;
+            let smeta = bmeta.states.get(&pc)?;
+            let mut groups_to_check: Vec<u32> = smeta.open_groups.clone();
+            let mut next_ancestor = match (bmeta.is_each_item, bmeta.group) {
+                (true, Some(g)) => Some(g),
+                (false, Some(g)) => t.groups.get(g as usize).and_then(|gr| gr.parent),
+                (_, None) => None,
             };
-            if !running_around(&mut self.store, site, &path) {
-                body["again"] = serde_json::Value::Bool(true);
+            while let Some(gid) = next_ancestor {
+                if !groups_to_check.contains(&gid) {
+                    groups_to_check.push(gid);
+                }
+                next_ancestor = t.groups.get(gid as usize).and_then(|gr| gr.parent);
+            }
+            Some(groups_to_check)
+        })?;
+
+        let mut full_path = Vec::with_capacity(branch_path.len() + local_path.len());
+        full_path.extend_from_slice(branch_path);
+        full_path.extend_from_slice(&local_path);
+
+        for gid in smeta_check {
+            let gkey = tables::with(|t| {
+                let gmeta = t.groups.get(gid as usize)?;
+                let prefix = full_path.get(..gmeta.path.len())?;
+                tables::with_keys(|kt| keys::group_key(gid, prefix, kt, None)).ok()
+            })?;
+            if self.store.get(gkey.to_string().as_bytes()).is_some() {
+                return None;
             }
         }
-        Some(taken.to_string().into_bytes())
+        Some(view.payload.to_vec())
     }
 }
 
@@ -534,6 +552,8 @@ mod tests {
             id_from: tables::IdFrom::Name,
             result_used: true,
             caught: false,
+            seq_rank: 0,
+            pass_modes: Vec::new(),
         };
         let site = |group, ordinal, path: Vec<Entry>| tables::Site {
             effect: "store/get-order".to_string(),
@@ -541,6 +561,7 @@ mod tests {
             ordinal,
             path,
             required: Vec::new(),
+            seq_rank: 0,
         };
         // `charge` is the step of a parallel body inside a pass of `each-order`.
         tables::set(Tables {
@@ -557,6 +578,7 @@ mod tests {
                 group("notify", None, vec![]),
             ],
             fails: Vec::new(),
+            branches: Vec::new(),
             carried: None,
         });
         Durable::new(Memory::default())
@@ -575,33 +597,6 @@ mod tests {
         );
         assert_eq!(group_key(Place { id: 0, path: &[] }), b"each-order");
         assert_eq!(site_key(Place { id: 2, path: &[] }), b"_e2");
-    }
-
-    #[test]
-    fn a_body_that_waits_inside_a_step_that_has_ended_is_run_again() {
-        let mut plug = plug();
-        // Taken where a form in pass 4 of `each-order` suspended, with body 1 waiting at
-        // `charge`'s site.
-        let taken = serde_json::json!({
-            "site": 3, "path": [4], "form": true, "build": "b", "deadlines": [],
-            "values": {"values": [], "deferred": []},
-            "waiting": [{"body": 1, "site": 3, "path": [4, 1], "deadlines": []}],
-        });
-        plug.captured(taken.to_string().as_bytes());
-        let restored = |plug: &mut Durable<Memory>| -> serde_json::Value {
-            serde_json::from_slice(&plug.restore().expect("restored")).unwrap()
-        };
-        assert_eq!(restored(&mut plug), taken);
-        // `charge` ended in that body since: what was recorded inside it may be gone, and
-        // the body runs again from its start, while the capture still holds.
-        let charge = group_key(Place {
-            id: 1,
-            path: &[4, 1],
-        });
-        plug.store().put(&charge, b"ended");
-        let again = restored(&mut plug);
-        assert_eq!(again["waiting"][0]["again"], true);
-        assert_eq!(again["site"], 3);
     }
 
     #[test]
@@ -745,5 +740,15 @@ mod tests {
         };
         let text = String::from_utf8(payload).unwrap();
         assert!(text.contains("RECORD_PROVENANCE_MISMATCH"), "{text}");
+    }
+
+    #[test]
+    fn store_optional_prefix_and_batch_defaults_work() {
+        let mut mem = Memory::default();
+        assert!(mem.get_prefix(b"a").is_none());
+        mem.put_batch(&[(b"k1", b"v1"), (b"k2", b"v2")]);
+        assert_eq!(mem.puts, 2);
+        assert_eq!(mem.get(b"k1"), Some(b"v1".to_vec()));
+        assert_eq!(mem.get(b"k2"), Some(b"v2".to_vec()));
     }
 }

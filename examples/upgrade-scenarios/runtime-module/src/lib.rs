@@ -175,6 +175,18 @@ mod module {
                 },
             );
         }
+
+        fn checkpoint(&mut self) -> bool {
+            self.durable.checkpoint()
+        }
+
+        fn put_pair(&mut self, key: &[u8], pair: &[u8]) {
+            self.durable.put_pair(key, pair);
+        }
+
+        fn get_pair(&mut self, key: &[u8], branch_path: &[u32]) -> Option<Vec<u8>> {
+            self.durable.get_pair(key, branch_path)
+        }
     }
 
     #[unsafe(no_mangle)]

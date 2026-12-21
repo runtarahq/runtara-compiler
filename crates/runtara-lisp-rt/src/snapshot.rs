@@ -19,10 +19,9 @@
 //! A deferred error's own error may hold another; the one inside is written first, so an
 //! entry refers only to entries before it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use num_bigint::BigInt;
 use serde_json::{Map, Number, Value};
 
 use crate::value::{Deferred, RMap, RSet, RValue, ValueError};
@@ -44,58 +43,139 @@ impl std::fmt::Display for Unencodable {
 
 /// `values`, in order, as a snapshot holds them.
 pub fn encode(values: &[RValue]) -> Result<Value, Unencodable> {
-    let mut encoder = Encoder::default();
-    let values = values
-        .iter()
-        .map(|v| encoder.value(v))
-        .collect::<Result<Vec<_>, _>>()?;
+    encode_with_ancestors(values, &HashSet::new())
+}
+
+/// `values`, in order, as a snapshot holds them, referencing any deferred error whose id is in
+/// `ancestors` directly by `{"~d": "<id>"}` without duplicating it in `"deferred"`.
+pub fn encode_with_ancestors(
+    values: &[RValue],
+    ancestors: &HashSet<Rc<str>>,
+) -> Result<Value, Unencodable> {
+    let mut encoder = Encoder::new(ancestors);
+    let mut encoded = Vec::with_capacity(values.len());
+    for v in values {
+        encoded.push(encoder.value(v)?);
+    }
     let mut out = Map::new();
-    out.insert("values".into(), Value::Array(values));
+    out.insert("values".into(), Value::Array(encoded));
     out.insert("deferred".into(), Value::Array(encoder.deferred));
     Ok(Value::Object(out))
 }
 
+#[inline(never)]
+fn refuse(why: &str) -> ValueError {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = why;
+        ValueError("invalid snapshot values".to_string())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    ValueError(format!("a snapshot's values: {why}"))
+}
+
 /// The values [`encode`] wrote, with each deferred error shared where it was.
 pub fn decode(snapshot: &Value) -> Result<Vec<RValue>, ValueError> {
-    let refuse = |why: &str| ValueError(format!("a snapshot's values: {why}"));
+    let mut deferred_by_id = HashMap::new();
+    decode_with_ancestors(snapshot, &mut deferred_by_id)
+}
+
+/// The values [`encode_with_ancestors`] wrote, resolving `{"~d": "<id>"}` references against
+/// `deferred_by_id` and registering newly encountered identified deferred errors in it.
+pub fn decode_with_ancestors(
+    snapshot: &Value,
+    deferred_by_id: &mut HashMap<Rc<str>, Rc<Deferred>>,
+) -> Result<Vec<RValue>, ValueError> {
     let entries = snapshot
         .get("deferred")
         .and_then(Value::as_array)
         .ok_or_else(|| refuse("no `deferred` table"))?;
     let mut deferred: Vec<Rc<Deferred>> = Vec::with_capacity(entries.len());
     for entry in entries {
-        let [error, raised] = entry.as_array().map(Vec::as_slice).unwrap_or_default() else {
-            return Err(refuse("a deferred error is [error, raised]"));
-        };
-        let raised = raised
-            .as_bool()
-            .ok_or_else(|| refuse("a deferred error's `raised` is a boolean"))?;
-        let error = decode_value(error, &deferred)?;
-        deferred.push(Deferred::shared(error, raised));
+        if let Some(arr) = entry.as_array() {
+            let [error, raised] = arr.as_slice() else {
+                return Err(refuse("a deferred error is [error, raised]"));
+            };
+            let raised = raised
+                .as_bool()
+                .ok_or_else(|| refuse("a deferred error's `raised` is a boolean"))?;
+            let error = decode_value(error, &deferred, deferred_by_id)?;
+            deferred.push(Deferred::shared(error, raised));
+        } else if let Some(obj) = entry.as_object() {
+            let id_str = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| refuse("a deferred error's `id` is a string"))?;
+            let raised = obj
+                .get("raised")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| refuse("a deferred error's `raised` is a boolean"))?;
+            let error_val = obj
+                .get("error")
+                .ok_or_else(|| refuse("a deferred error has no `error`"))?;
+            let error = decode_value(error_val, &deferred, deferred_by_id)?;
+            let id: Rc<str> = Rc::from(id_str);
+            if let Some(existing) = deferred_by_id.get(&id) {
+                if raised {
+                    let _ = existing.raise();
+                }
+                deferred.push(Rc::clone(existing));
+            } else {
+                let d = Deferred::shared_with_id(Some(Rc::clone(&id)), error, raised);
+                deferred_by_id.insert(id, Rc::clone(&d));
+                deferred.push(d);
+            }
+        } else {
+            return Err(refuse(
+                "a deferred error is [error, raised] or {\"id\", \"error\", \"raised\"}",
+            ));
+        }
     }
-    snapshot
+    let raw_values = snapshot
         .get("values")
         .and_then(Value::as_array)
-        .ok_or_else(|| refuse("no `values`"))?
-        .iter()
-        .map(|v| decode_value(v, &deferred))
-        .collect()
+        .ok_or_else(|| refuse("no `values`"))?;
+    let mut out = Vec::with_capacity(raw_values.len());
+    for v in raw_values {
+        out.push(decode_value(v, &deferred, deferred_by_id)?);
+    }
+    Ok(out)
 }
 
-#[derive(Default)]
-struct Encoder {
-    /// Each deferred error written, by its address: its index in `deferred`.
-    seen: HashMap<*const Deferred, usize>,
+/// Apply a branch's `"raised"` set onto `deferred_by_id` (monotone `false -> true`).
+pub fn apply_raised(raised_ids: &[String], deferred_by_id: &HashMap<Rc<str>, Rc<Deferred>>) {
+    for id in raised_ids {
+        if let Some(d) = deferred_by_id.get(id.as_str()) {
+            let _ = d.raise();
+        }
+    }
+}
+
+struct Encoder<'a> {
+    ancestors: &'a HashSet<Rc<str>>,
+    /// Each deferred error written, in lockstep with `deferred` (index == position in `deferred`).
+    seen: Vec<*const Deferred>,
     deferred: Vec<Value>,
 }
 
+impl<'a> Encoder<'a> {
+    fn new(ancestors: &'a HashSet<Rc<str>>) -> Self {
+        Self {
+            ancestors,
+            seen: Vec::new(),
+            deferred: Vec::new(),
+        }
+    }
+}
+
+#[inline(never)]
 fn tagged(tag: &str, x: Value) -> Value {
     let mut obj = Map::new();
     obj.insert(tag.to_string(), x);
     Value::Object(obj)
 }
 
-impl Encoder {
+impl Encoder<'_> {
     fn value(&mut self, v: &RValue) -> Result<Value, Unencodable> {
         Ok(match v {
             RValue::Nil => Value::Null,
@@ -111,41 +191,52 @@ impl Encoder {
                 }
             }
             RValue::Str(s) => Value::String(s.to_string()),
-            RValue::Vector(items) => Value::Array(
-                items
-                    .iter()
-                    .map(|x| self.value(x))
-                    .collect::<Result<_, _>>()?,
-            ),
-            RValue::Set(set) => tagged(
-                "~s",
-                Value::Array(
-                    set.iter()
-                        .into_iter()
-                        .map(|x| self.value(x))
-                        .collect::<Result<_, _>>()?,
-                ),
-            ),
-            RValue::Map(map) => tagged(
-                "~m",
-                Value::Array(
-                    map.iter()
-                        .into_iter()
-                        .map(|(k, x)| Ok(Value::Array(vec![self.value(k)?, self.value(x)?])))
-                        .collect::<Result<_, _>>()?,
-                ),
-            ),
+            RValue::Vector(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for x in items {
+                    out.push(self.value(x)?);
+                }
+                Value::Array(out)
+            }
+            RValue::Set(set) => {
+                let mut out = Vec::with_capacity(set.len());
+                for x in set.iter() {
+                    out.push(self.value(x)?);
+                }
+                tagged("~s", Value::Array(out))
+            }
+            RValue::Map(map) => {
+                let mut out = Vec::with_capacity(map.len());
+                for (k, x) in map.iter() {
+                    out.push(Value::Array(vec![self.value(k)?, self.value(x)?]));
+                }
+                tagged("~m", Value::Array(out))
+            }
             RValue::DeferredError(d) => {
+                if let Some(id) = d.id_rc()
+                    && self.ancestors.contains(id)
+                {
+                    return Ok(tagged("~d", Value::String(id.to_string())));
+                }
                 let key = Rc::as_ptr(d);
-                let index = match self.seen.get(&key) {
-                    Some(index) => *index,
+                let index = match self.seen.iter().position(|p| *p == key) {
+                    Some(index) => index,
                     None => {
                         // Its error first: an entry refers only to entries before it.
                         let error = self.value(d.error())?;
                         let index = self.deferred.len();
-                        self.deferred
-                            .push(Value::Array(vec![error, Value::Bool(d.was_raised())]));
-                        self.seen.insert(key, index);
+                        let entry = match d.id_rc() {
+                            Some(id) => {
+                                let mut obj = Map::new();
+                                obj.insert("id".into(), Value::String(id.to_string()));
+                                obj.insert("error".into(), error);
+                                obj.insert("raised".into(), Value::Bool(d.was_raised()));
+                                Value::Object(obj)
+                            }
+                            None => Value::Array(vec![error, Value::Bool(d.was_raised())]),
+                        };
+                        self.deferred.push(entry);
+                        self.seen.push(key);
                         index
                     }
                 };
@@ -155,32 +246,50 @@ impl Encoder {
     }
 }
 
-fn decode_value(v: &Value, deferred: &[Rc<Deferred>]) -> Result<RValue, ValueError> {
-    let refuse = |why: &str| ValueError(format!("a snapshot's values: {why}"));
-    let all = |x: &Value| -> Result<Vec<RValue>, ValueError> {
-        x.as_array()
-            .ok_or_else(|| refuse("a sequence is an array"))?
-            .iter()
-            .map(|x| decode_value(x, deferred))
-            .collect()
-    };
+fn decode_list(
+    x: &Value,
+    deferred: &[Rc<Deferred>],
+    deferred_by_id: &HashMap<Rc<str>, Rc<Deferred>>,
+) -> Result<Vec<RValue>, ValueError> {
+    let arr = x
+        .as_array()
+        .ok_or_else(|| refuse("a sequence is an array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        out.push(decode_value(item, deferred, deferred_by_id)?);
+    }
+    Ok(out)
+}
+
+fn decode_value(
+    v: &Value,
+    deferred: &[Rc<Deferred>],
+    deferred_by_id: &HashMap<Rc<str>, Rc<Deferred>>,
+) -> Result<RValue, ValueError> {
     Ok(match v {
-        Value::Array(_) => RValue::Vector(all(v)?.into()),
+        Value::Array(_) => RValue::Vector(decode_list(v, deferred, deferred_by_id)?.into()),
         Value::Object(obj) if obj.len() == 1 => {
             let (tag, x) = obj.iter().next().expect("one entry");
             match tag.as_str() {
                 "~d" => {
-                    let index = x
-                        .as_u64()
-                        .and_then(|i| usize::try_from(i).ok())
-                        .ok_or_else(|| refuse("a deferred error's index is a number"))?;
-                    let d = deferred
-                        .get(index)
-                        .ok_or_else(|| refuse("a deferred error's index is past the table"))?;
-                    RValue::DeferredError(Rc::clone(d))
+                    if let Some(id) = x.as_str() {
+                        let d = deferred_by_id
+                            .get(id)
+                            .ok_or_else(|| refuse("unknown ancestor deferred error"))?;
+                        RValue::DeferredError(Rc::clone(d))
+                    } else {
+                        let index = x
+                            .as_u64()
+                            .and_then(|i| usize::try_from(i).ok())
+                            .ok_or_else(|| refuse("a deferred error's index is a number"))?;
+                        let d = deferred
+                            .get(index)
+                            .ok_or_else(|| refuse("a deferred error's index is past the table"))?;
+                        RValue::DeferredError(Rc::clone(d))
+                    }
                 }
                 "~s" => {
-                    let items = all(x)?;
+                    let items = decode_list(x, deferred, deferred_by_id)?;
                     let len = items.len();
                     RValue::Set(RSet::from_items(items, len))
                 }
@@ -192,23 +301,97 @@ fn decode_value(v: &Value, deferred: &[Rc<Deferred>]) -> Result<RValue, ValueErr
                         else {
                             return Err(refuse("a map entry is [key, value]"));
                         };
-                        pairs.push((decode_value(key, deferred)?, decode_value(value, deferred)?));
+                        pairs.push((
+                            decode_value(key, deferred, deferred_by_id)?,
+                            decode_value(value, deferred, deferred_by_id)?,
+                        ));
                     }
                     let len = pairs.len();
                     RValue::Map(RMap::from_pairs(pairs, len))
                 }
-                "~n" => {
-                    let digits = x.as_str().ok_or_else(|| refuse("a bigint is a string"))?;
-                    RValue::BigInt(
-                        digits
-                            .parse::<BigInt>()
-                            .map_err(|_| refuse("a bigint is digits"))?,
-                    )
-                }
-                // A whole double past 2^53, and every scalar: as the exact encoding has them.
+                // `~n`, `~f`, and every scalar: as the exact encoding has them.
                 _ => crate::value::decode_exact(v)?,
             }
         }
         other => crate::value::decode_exact(other)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::equiv;
+
+    #[test]
+    fn encode_and_decode_preserve_unidentified_and_identified_deferred_sharing() {
+        let anon = RValue::deferred(RValue::Str("anon".into()));
+        let ident = RValue::deferred_with_id("f1", RValue::Str("boom".into()));
+        let encoded = encode(&[anon.clone(), anon.clone(), ident.clone(), ident.clone()]).unwrap();
+        let decoded = decode(&encoded).unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert!(equiv(&decoded[0], &anon));
+        assert!(equiv(&decoded[0], &decoded[1]));
+        assert!(equiv(&decoded[2], &ident));
+        assert!(equiv(&decoded[2], &decoded[3]));
+        // Raising one copy raises its shared partner.
+        let RValue::DeferredError(d0) = &decoded[0] else {
+            panic!()
+        };
+        let RValue::DeferredError(d1) = &decoded[1] else {
+            panic!()
+        };
+        let RValue::DeferredError(d2) = &decoded[2] else {
+            panic!()
+        };
+        let RValue::DeferredError(d3) = &decoded[3] else {
+            panic!()
+        };
+        assert_eq!(d2.id(), Some("f1"));
+        assert!(!d1.was_raised());
+        let _ = d0.raise();
+        assert!(d1.was_raised());
+        assert!(!d3.was_raised());
+        let _ = d2.raise();
+        assert!(d3.was_raised());
+    }
+
+    #[test]
+    fn ancestor_references_and_apply_raised_share_one_deferred_across_pairs() {
+        let parent_d = RValue::deferred_with_id("f", RValue::Str("parent-err".into()));
+        let parent_snap =
+            encode_with_ancestors(std::slice::from_ref(&parent_d), &HashSet::new()).unwrap();
+
+        let mut ancestors = HashSet::new();
+        ancestors.insert(Rc::from("f"));
+        let child_snap = encode_with_ancestors(&[parent_d], &ancestors).unwrap();
+        assert_eq!(child_snap["deferred"], serde_json::json!([]));
+        assert_eq!(child_snap["values"], serde_json::json!([{"~d": "f"}]));
+
+        let mut by_id = HashMap::new();
+        let parent_vals = decode_with_ancestors(&parent_snap, &mut by_id).unwrap();
+        let child_vals = decode_with_ancestors(&child_snap, &mut by_id).unwrap();
+
+        let RValue::DeferredError(pd) = &parent_vals[0] else {
+            panic!()
+        };
+        let RValue::DeferredError(cd) = &child_vals[0] else {
+            panic!()
+        };
+        assert!(Rc::ptr_eq(pd, cd));
+        assert!(!pd.was_raised());
+
+        apply_raised(&["f".to_string(), "nonexistent".to_string()], &by_id);
+        assert!(pd.was_raised());
+        assert!(cd.was_raised());
+    }
+
+    #[test]
+    fn missing_ancestor_id_fails_to_decode() {
+        let snap = serde_json::json!({
+            "values": [{"~d": "missing"}],
+            "deferred": [],
+        });
+        let mut by_id = HashMap::new();
+        assert!(decode_with_ancestors(&snap, &mut by_id).is_err());
+    }
 }

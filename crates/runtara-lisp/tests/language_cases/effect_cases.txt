@@ -1406,3 +1406,45 @@ store/get-order {"input": {"id": 2}}
 mail/send {"input": {"to": "x"}, "options": {"retry": 3}}
 --- result
 = "ok"
+
+=== a deferred error caught inside a sibling branch after suspending is not raised again when the outer let ends
+(defn run [data]
+  (let [f (future (store/get-order {:id 0}))]
+    (let [b1 (future (let [_ (wf/wait-for-signal)] (try (fn [] @f) (fn [e] (:code e)))))
+          b2 (future (let [m (wf/wait-for-signal)] (:k m)))]
+      [@b1 @b2])))
+--- script
+store/get-order !> {"code": "GONE"}
+runtara.core/wait-for-signal ~> {"signal": "b1"}
+runtara.core/wait-for-signal ~> {"signal": "b2"}
+runtara.core/wait-for-signal => {}
+runtara.core/wait-for-signal => {"k": 7}
+--- runs
+2
+--- calls, in any order
+store/get-order {"input": {"id": 0}}
+runtara.core/wait-for-signal {"input": {}}
+runtara.core/wait-for-signal {"input": {}}
+--- result
+= ["GONE", 7]
+
+=== a deferred error unread across sibling branches that suspend fails the outer let when it ends
+(defn run [data]
+  (let [f (future (store/get-order {:id 0}))]
+    (let [b1 (future (let [m1 (wf/wait-for-signal)] (if (:read m1) @f "skipped")))
+          b2 (future (let [m2 (wf/wait-for-signal)] (:k m2)))]
+      [@b1 @b2])))
+--- script
+store/get-order !> {"code": "GONE"}
+runtara.core/wait-for-signal ~> {"signal": "b1"}
+runtara.core/wait-for-signal ~> {"signal": "b2"}
+runtara.core/wait-for-signal => {"read": false}
+runtara.core/wait-for-signal => {"k": 7}
+--- runs
+2
+--- calls, in any order
+store/get-order {"input": {"id": 0}}
+runtara.core/wait-for-signal {"input": {}}
+runtara.core/wait-for-signal {"input": {}}
+--- result
+!code GONE

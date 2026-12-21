@@ -47,8 +47,12 @@ fn suspend(program: &str, data: Value, script: &[(&str, Answer)]) -> (Value, Opt
     let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
     assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
     let taken = host.snapshot.expect("a capture where it suspended");
-    let site = taken["site"].as_u64().unwrap() as usize;
-    (taken, compiled.description.live[site].clone())
+    let branch = taken["branch"].as_u64().unwrap() as usize;
+    let pc = taken["pc"].as_u64().unwrap() as u32;
+    (
+        taken,
+        compiled.description.branches[branch].get(&pc).cloned(),
+    )
 }
 
 #[test]
@@ -100,9 +104,13 @@ fn a_let_holds_the_bindings_before_the_call() {
     );
     assert_eq!(
         live,
-        Some(vec![Live::Let(Some("a".into())), Live::Let(None)])
+        Some(vec![
+            Live::Let(Some("a".into())),
+            Live::Let(Some("x".into())),
+            Live::Let(Some("y".into())),
+        ])
     );
-    assert_eq!(values(&taken), vec![json!(7), json!([1, 2])]);
+    assert_eq!(values(&taken), vec![json!(7), json!(1), json!(2)]);
     assert_eq!(taken["path"], json!([]));
     assert_eq!(taken["deadlines"], json!([]));
 }
@@ -132,11 +140,12 @@ fn a_loop_holds_its_bindings_on_the_pass_under_way() {
     assert_eq!(
         live,
         Some(vec![
+            Live::Let(None),
             Live::Loop(Some("n".into())),
-            Live::Loop(Some("total".into()))
+            Live::Loop(Some("total".into())),
         ])
     );
-    assert_eq!(values(&taken), vec![json!(2), json!(13)]);
+    assert_eq!(values(&taken), vec![json!(false), json!(2), json!(13)]);
     assert_eq!(taken["path"], json!([2]), "the pass is in the path");
 }
 
@@ -167,8 +176,19 @@ fn a_mapping_form_holds_its_items_and_its_results_so_far() {
             ("store/get-order", not_yet()),
         ],
     );
-    assert_eq!(live, Some(vec![Live::EachItems, Live::EachResults]));
-    assert_eq!(values(&taken), vec![json!([4, 5, 6]), json!([40])]);
+    assert_eq!(
+        live,
+        Some(vec![
+            Live::EachItems,
+            Live::Let(None),
+            Live::Let(Some("id".into())),
+            Live::EachResults,
+        ])
+    );
+    assert_eq!(
+        values(&taken),
+        vec![json!([4, 5, 6]), json!(3), json!(5), json!([40])]
+    );
     assert_eq!(taken["path"], json!([1]));
 }
 
@@ -204,7 +224,10 @@ fn a_deadline_around_the_call_is_taken() {
             ("runtara.core/wait-for-signal", not_yet()),
         ],
     );
-    assert_eq!(live, Some(vec![Live::Loop(Some("n".into()))]));
+    assert_eq!(
+        live,
+        Some(vec![Live::Let(None), Live::Loop(Some("n".into()))])
+    );
     assert_eq!(taken["deadlines"], json!([1500]));
 }
 
@@ -227,12 +250,12 @@ fn a_future_s_failure_is_taken_with_whether_it_was_raised() {
     );
     assert_eq!(
         taken["values"]["deferred"],
-        json!([[{"~m": [["code", "UNPAID"]]}, false]])
+        json!([{"id": "f_c", "error": {"~m": [["code", "UNPAID"]]}, "raised": false}])
     );
 }
 
 #[test]
-fn a_call_inside_a_parallel_form_has_no_live_map_and_the_capture_is_around_the_form() {
+fn a_call_inside_a_parallel_form_has_a_live_map_and_each_branch_captures_its_own_pair() {
     let compiled = compile(
         "(defn run [data]
            (let [a (future (store/get-order {:id 1}))
@@ -240,17 +263,8 @@ fn a_call_inside_a_parallel_form_has_no_live_map_and_the_capture_is_around_the_f
              [@a @b]))",
     );
     assert!(!compiled.description.live.is_empty());
-    assert!(compiled.description.live.iter().all(Option::is_none));
-    // The form is the target, at its first site, with nothing live around it.
-    assert_eq!(
-        compiled
-            .description
-            .forms
-            .keys()
-            .copied()
-            .collect::<Vec<_>>(),
-        [0]
-    );
+    assert!(compiled.description.live.iter().all(Option::is_some));
+    assert_eq!(compiled.description.branches.len(), 3);
     let engine = Engine::default();
     let module = Module::new(&engine, &compiled.module).unwrap();
     let mut host = Host::default();
@@ -259,10 +273,12 @@ fn a_call_inside_a_parallel_form_has_no_live_map_and_the_capture_is_around_the_f
     let input = json!({"data": {}, "variables": {}, "run": {}});
     let (ended, host) = run(&engine, &module, &compiled.description, host, &input);
     assert!(matches!(ended, Ended::Suspended(_)), "{ended:?}");
-    let taken = host.snapshot.expect("a capture around the form");
-    assert_eq!(taken["form"], true, "{taken}");
-    assert_eq!(taken["site"], 0, "{taken}");
+    let taken = host.snapshot.expect("a capture at the root form");
+    assert_eq!(taken["branch"], 0, "{taken}");
     assert_eq!(taken["path"], json!([]), "{taken}");
+    assert!(host.store.contains_key(b"_c".as_slice()));
+    assert!(host.store.contains_key(b"a_c".as_slice()));
+    assert!(host.store.contains_key(b"b_c".as_slice()));
 }
 
 #[test]

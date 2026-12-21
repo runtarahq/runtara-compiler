@@ -86,11 +86,37 @@ pub struct Host {
     /// the next call traps, as a process that dies in the middle of a run, and nothing the
     /// call would have done is done. It crashes once; `None` after.
     pub crash_at: Option<usize>,
-    /// Whether the last run ended in a crash ([`Host::crash_at`]).
+    /// A host that crashes on store persistence: once `puts` reaches this count (after
+    /// persisting that `put` to [`Host::store`], or before the first `put` if `Some(0)`
+    /// when `puts == 0`), the `put` call traps as a process that dies during persistence.
+    /// It crashes once; `None` after.
+    pub crash_at_put: Option<usize>,
+    /// Whether the last run ended in a crash ([`Host::crash_at`] or [`Host::crash_at_put`]).
     pub crashed: bool,
 }
 
 impl Host {
+    /// Configure [`Host::crash_at_put`] in builder style: traps once `puts` reaches `at`.
+    pub fn with_crash_at_put(mut self, at: usize) -> Self {
+        self.crash_at_put = Some(at);
+        self
+    }
+
+    /// Configure [`Host::crash_at_put`]: traps once `puts` reaches `at`.
+    pub fn crash_after_puts(&mut self, at: usize) {
+        self.crash_at_put = Some(at);
+    }
+
+    /// Total number of `put` operations persisted to [`Host::store`].
+    pub fn puts(&self) -> usize {
+        self.puts
+    }
+
+    /// Keys written to [`Host::store`] by `put`, in order.
+    pub fn put_keys(&self) -> &[Vec<u8>] {
+        &self.put_keys
+    }
+
     pub fn script(&mut self, effect: &str, answer: Answer) {
         self.script
             .entry(effect.to_string())
@@ -417,13 +443,25 @@ pub fn run(
                          key: i32,
                          key_len: i32,
                          value: i32,
-                         value_len: i32| {
+                         value_len: i32|
+                         -> wasmtime::Result<()> {
                             let key = read(&mut caller, key, key_len);
                             let value = read(&mut caller, value, value_len);
                             let host = caller.data_mut();
+                            if host.crash_at_put == Some(0) && host.puts == 0 {
+                                host.crash_at_put = None;
+                                host.crashed = true;
+                                return Err(wasmtime::Error::msg("the host crashed"));
+                            }
                             host.puts += 1;
                             host.put_keys.push(key.clone());
                             host.store.insert(key, value);
+                            if host.crash_at_put == Some(host.puts) {
+                                host.crash_at_put = None;
+                                host.crashed = true;
+                                return Err(wasmtime::Error::msg("the host crashed"));
+                            }
+                            Ok(())
                         },
                     )
                     .unwrap();
@@ -489,4 +527,20 @@ pub fn run(
         other => panic!("`run` gave the status {other}"),
     };
     (ended, store.into_data())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_crash_at_put_builders_and_accessors() {
+        let mut host = Host::default().with_crash_at_put(2);
+        assert_eq!(host.crash_at_put, Some(2));
+        assert_eq!(host.puts(), 0);
+        assert!(host.put_keys().is_empty());
+
+        host.crash_after_puts(5);
+        assert_eq!(host.crash_at_put, Some(5));
+    }
 }

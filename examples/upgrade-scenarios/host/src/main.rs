@@ -15,9 +15,8 @@ use std::process::ExitCode;
 
 use runtara_compiler::workflow::{Compiled, Description, compile_with};
 use runtara_durable_keys::{
-    KeyTables,
-    Group as KeyGroup, Site as KeySite, Tables, group_key, inside, own_records, parse as parse_key,
-    site_key as format_site_key,
+    Group as KeyGroup, KeyTables, Site as KeySite, Tables, group_key, inside, own_records,
+    parse as parse_key, site_key as format_site_key,
 };
 use runtara_lisp::{
     EffectDeclaration, EffectDeclarations, EffectImports, EffectInput, EffectName, EffectSignature,
@@ -1203,8 +1202,8 @@ fn run_all_scenarios(env: &Env<'_>, filter: Option<&str>) -> usize {
         let (wakes, store, v1_calls) = env.run_v1_until_park(&v1, &data);
         assert_eq!(v1_calls, ["store/get-order"]);
         println!("  v1 store keys : {:?}", store_keys(&store));
-        // `order` itself is still in progress: only `order_e0` is recorded, not `order`.
-        assert_eq!(store_keys(&store), ["order_e0"]);
+        // `order` itself is still in progress: `_c` and `order_e0` are recorded, not `order`.
+        assert_eq!(store_keys(&store), ["_c", "order_e0"]);
 
         let verdict = check_upgrade(env.linker, &v2, &store, &wakes, &data);
         println!("  shadow verdict: {verdict:?}");
