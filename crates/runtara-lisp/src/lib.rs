@@ -32,7 +32,10 @@ pub use effect::{
     StartsRun,
 };
 pub use eval::{EvalContext, EvalError, lower_pure_expr};
-pub use parse::{parse_expr, parse_expr_with_requires, parse_require_specs, parse_workflow};
+pub use parse::{
+    ParseRecovery, ParsedSource, parse_expr, parse_expr_with_requires, parse_require_specs,
+    parse_workflow, parse_workflow_recover,
+};
 pub use span::{
     DIAGNOSTIC_PARAMS, Diagnostic, DiagnosticSeverity, FixKind, LineIndex, Related, SourceSpanView,
     Span, Spanned,

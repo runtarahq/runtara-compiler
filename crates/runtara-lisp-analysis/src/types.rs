@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use runtara_lisp::ast::*;
 use runtara_lisp::effect::{EffectDeclarations, EffectInput, EffectType, EffectTypeKind, FormKind};
-use runtara_lisp::span::{Diagnostic, FixKind, Span, Spanned};
+use runtara_lisp::node_ids::NodeIdMap;
+use runtara_lisp::span::{Diagnostic, FixKind, NodeId, Span, Spanned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::suggest::{format_did_you_mean, suggest};
@@ -228,6 +230,35 @@ impl StaticType {
         }
     }
 
+    /// Convert this inferred static type into the public serializable [`EffectType`] schema.
+    pub(crate) fn to_effect_type(&self) -> EffectType {
+        match self {
+            Self::Any => EffectType::any(),
+            Self::Null => EffectType::null(),
+            Self::Boolean => EffectType::boolean(),
+            Self::Integer => EffectType::integer(),
+            Self::Number => EffectType::number(),
+            Self::String { enum_values } => EffectType {
+                kind: EffectTypeKind::String,
+                nullable: false,
+                fields: None,
+                items: None,
+                enum_values: enum_values.clone(),
+            },
+            Self::Array { items } => EffectType::array(items.to_effect_type()),
+            Self::Set => EffectType::array(EffectType::any()),
+            Self::Object {
+                fields: Some(fs), ..
+            } => EffectType::object(fs.iter().map(|(k, f)| (k.clone(), f.ty.to_effect_type()))),
+            Self::Object { fields: None, .. } => EffectType::open_object(),
+            Self::Nullable(inner) => {
+                let mut out = inner.to_effect_type();
+                out.nullable = true;
+                out
+            }
+        }
+    }
+
     pub(crate) fn display_name(&self) -> &'static str {
         match self {
             Self::Any => "any",
@@ -363,9 +394,158 @@ struct FieldFact {
     value: Value,
 }
 
+/// Where an in-scope lexical binding originates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BindingOrigin {
+    DataParam,
+    CtxParam,
+    LetBinding,
+    StepOutput,
+    LoopBinding,
+    SplitItem,
+    SplitIndex,
+    HandlerError,
+    FnParam,
+}
+
+/// One binding visible in lexical scope at a workflow node, with its inferred [`EffectType`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeBinding {
+    pub name: String,
+    pub origin: BindingOrigin,
+    #[serde(rename = "type")]
+    pub value_type: EffectType,
+}
+
+/// Summary of a file-local `(defn- ...)` helper visible in the workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelperSummary {
+    pub name: String,
+    pub arity: usize,
+}
+
+/// Complete typed lexical scope at a workflow node (`node_id`), for autocomplete and agent repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeInfo {
+    /// Whether the requested `node_id` was located in `wf`.
+    pub found: bool,
+    /// Whether the node is inside a `loop` (so `recur` is valid).
+    pub in_loop: bool,
+    /// Whether the node is in a pure-only position (effect calls are forbidden).
+    pub must_be_pure: bool,
+    /// Lexical bindings in scope, sorted by name, with inferred schemas.
+    pub bindings: Vec<ScopeBinding>,
+    /// Workflow `:variables` keys and their schemas (when declared in `def config`).
+    pub variables: BTreeMap<String, EffectType>,
+    /// File-local `(defn- ...)` helpers visible here.
+    pub helpers: Vec<HelperSummary>,
+}
+
+/// Query the typed lexical scope at `at` (a node id from [`NodeIdMap`], such as a step id,
+/// `if-1`, or a `let` binding id). When `at` is `None` or not found, returns the top-level
+/// `run` parameter scope (`found: false` when `at` was `Some` and not located).
+pub fn scope_at(wf: &LispWorkflow, at: Option<&str>, options: &ValidationOptions<'_>) -> ScopeInfo {
+    let target = at.and_then(|node_id| {
+        let ids = NodeIdMap::build(wf);
+        ids.expr_node_ids
+            .iter()
+            .chain(&ids.let_binding_ids)
+            .find(|(_, id)| id.as_str() == node_id)
+            .map(|(node, _)| *node)
+    });
+
+    let mut checker = TypeChecker {
+        wf,
+        effects: options.effects,
+        options,
+        diagnostics: Vec::new(),
+        emit: false,
+        helper_depth: 0,
+        recur_stack: Vec::new(),
+        probe: target.map(|t| TypeProbe {
+            target: t,
+            found: None,
+        }),
+        in_loop: false,
+        must_be_pure: false,
+    };
+
+    let base_env = build_run_env(wf, &mut checker);
+    let (found, env, in_loop, must_be_pure) = if target.is_some() {
+        checker.infer(&wf.body, &base_env);
+        match checker.probe.take().and_then(|p| p.found) {
+            Some(snap) => (true, snap.env, snap.in_loop, snap.must_be_pure),
+            None => (false, base_env, false, false),
+        }
+    } else {
+        (at.is_none(), base_env, false, false)
+    };
+
+    let mut bindings: Vec<ScopeBinding> = env
+        .vars
+        .iter()
+        .filter(|(name, _)| !name.starts_with("__futures_"))
+        .map(|(name, ty)| ScopeBinding {
+            name: name.clone(),
+            origin: env
+                .origins
+                .get(name)
+                .copied()
+                .unwrap_or(BindingOrigin::LetBinding),
+            value_type: ty.to_effect_type(),
+        })
+        .collect();
+    bindings.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let variables = wf
+        .variables
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                StaticType::from_data_type(v.var_type).to_effect_type(),
+            )
+        })
+        .collect();
+
+    let helpers = wf
+        .helpers
+        .iter()
+        .map(|h| HelperSummary {
+            name: h.name.node.clone(),
+            arity: h.params.len(),
+        })
+        .collect();
+
+    ScopeInfo {
+        found,
+        in_loop,
+        must_be_pure,
+        bindings,
+        variables,
+        helpers,
+    }
+}
+
+struct ScopeSnapshot {
+    env: TypeEnv,
+    in_loop: bool,
+    must_be_pure: bool,
+}
+
+struct TypeProbe {
+    target: NodeId,
+    found: Option<ScopeSnapshot>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct TypeEnv {
     vars: HashMap<String, StaticType>,
+    origins: HashMap<String, BindingOrigin>,
     facts: Vec<FieldFact>,
 }
 
@@ -374,10 +554,16 @@ impl TypeEnv {
         self.vars.get(name).cloned().unwrap_or(StaticType::Any)
     }
 
-    fn insert(&mut self, name: impl Into<String>, ty: StaticType) {
+    fn insert_with_origin(
+        &mut self,
+        name: impl Into<String>,
+        ty: StaticType,
+        origin: BindingOrigin,
+    ) {
         let name = name.into();
         // Shadowing invalidates prior facts about the old binding of this name.
         self.facts.retain(|f| f.target_var != name);
+        self.origins.insert(name.clone(), origin);
         self.vars.insert(name, ty);
     }
 
@@ -452,8 +638,23 @@ pub(crate) fn check_workflow_types(
         emit: true,
         helper_depth: 0,
         recur_stack: Vec::new(),
+        probe: None,
+        in_loop: false,
+        must_be_pure: false,
     };
 
+    let env = build_run_env(wf, &mut checker);
+    let body_ty = checker.infer(&wf.body, &env);
+
+    // Check workflow `:outputs` schema against inferred return type / tail map literals.
+    if !wf.outputs.is_empty() {
+        checker.check_workflow_outputs(&wf.body, &body_ty, &env);
+    }
+
+    checker.diagnostics
+}
+
+fn build_run_env(wf: &LispWorkflow, checker: &mut TypeChecker<'_>) -> TypeEnv {
     let mut env = TypeEnv::default();
     let inputs_obj = build_inputs_type(wf);
 
@@ -476,20 +677,29 @@ pub(crate) fn check_workflow_types(
                         required_when: None,
                     },
                 );
-                env.insert(
+                env.insert_with_origin(
                     name.clone(),
                     StaticType::Object {
                         fields: Some(fields),
                         is_workflow_inputs: false,
                     },
+                    BindingOrigin::CtxParam,
                 );
             }
             CtxParam::Destructured(keys) => {
                 for k in keys {
                     if k == "variables" {
-                        env.insert(k.clone(), vars_obj.clone());
+                        env.insert_with_origin(
+                            k.clone(),
+                            vars_obj.clone(),
+                            BindingOrigin::CtxParam,
+                        );
                     } else {
-                        env.insert(k.clone(), StaticType::open_object());
+                        env.insert_with_origin(
+                            k.clone(),
+                            StaticType::open_object(),
+                            BindingOrigin::CtxParam,
+                        );
                     }
                 }
             }
@@ -499,7 +709,7 @@ pub(crate) fn check_workflow_types(
     match &wf.run_params.data {
         DataParam::Wildcard => {}
         DataParam::Ident(name) => {
-            env.insert(name.clone(), inputs_obj);
+            env.insert_with_origin(name.clone(), inputs_obj, BindingOrigin::DataParam);
         }
         DataParam::Destructured {
             keys,
@@ -507,11 +717,11 @@ pub(crate) fn check_workflow_types(
             as_name,
         } => {
             if let Some(a) = as_name {
-                env.insert(a.clone(), inputs_obj.clone());
+                env.insert_with_origin(a.clone(), inputs_obj.clone(), BindingOrigin::DataParam);
             }
             for k in keys {
                 let default_ty = defaults.get(k).map(|d| checker.infer(d, &env));
-                if !wf.inputs.is_empty() && !wf.inputs.contains_key(k) {
+                if checker.emit && !wf.inputs.is_empty() && !wf.inputs.contains_key(k) {
                     let suggestions = suggest(k, wf.inputs.keys().map(String::as_str));
                     let mut diag = Diagnostic::error(
                         "E029",
@@ -547,19 +757,11 @@ pub(crate) fn check_workflow_types(
                         }
                     })
                     .unwrap_or(StaticType::Any);
-                env.insert(k.clone(), field_ty);
+                env.insert_with_origin(k.clone(), field_ty, BindingOrigin::DataParam);
             }
         }
     }
-
-    let body_ty = checker.infer(&wf.body, &env);
-
-    // Check workflow `:outputs` schema against inferred return type / tail map literals.
-    if !wf.outputs.is_empty() {
-        checker.check_workflow_outputs(&wf.body, &body_ty, &env);
-    }
-
-    checker.diagnostics
+    env
 }
 
 fn build_inputs_type(wf: &LispWorkflow) -> StaticType {
@@ -622,10 +824,28 @@ struct TypeChecker<'a> {
     helper_depth: usize,
     /// Per-enclosing-`loop` accumulated `recur` argument types during fixpoint inference.
     recur_stack: Vec<Vec<Option<StaticType>>>,
+    /// Optional target node probe for [`scope_at`].
+    probe: Option<TypeProbe>,
+    in_loop: bool,
+    must_be_pure: bool,
 }
 
 impl<'a> TypeChecker<'a> {
+    fn maybe_record_probe(&mut self, node: NodeId, env: &TypeEnv) {
+        if let Some(probe) = &mut self.probe
+            && probe.found.is_none()
+            && probe.target == node
+        {
+            probe.found = Some(ScopeSnapshot {
+                env: env.clone(),
+                in_loop: self.in_loop,
+                must_be_pure: self.must_be_pure,
+            });
+        }
+    }
+
     fn infer(&mut self, expr: &Spanned<Expr>, env: &TypeEnv) -> StaticType {
+        self.maybe_record_probe(expr.id, env);
         match &expr.node {
             Expr::Nil => StaticType::Null,
             Expr::Bool(_) => StaticType::Boolean,
@@ -789,7 +1009,12 @@ impl<'a> TypeChecker<'a> {
                 let mut child_env = env.clone();
                 for b in bindings {
                     let val_ty = self.infer(&b.value, &child_env);
-                    self.bind_pattern(&b.pattern, val_ty, &mut child_env);
+                    let origin = if b.value.node.is_effectful() {
+                        BindingOrigin::StepOutput
+                    } else {
+                        BindingOrigin::LetBinding
+                    };
+                    self.bind_pattern_with_origin(&b.pattern, val_ty, origin, &mut child_env);
                 }
                 self.infer(body, &child_env)
             }
@@ -994,7 +1219,12 @@ impl<'a> TypeChecker<'a> {
             } => {
                 let body_ty = self.infer(body, env);
                 let mut catch_env = env.clone();
-                self.bind_pattern(error_pattern, StaticType::open_object(), &mut catch_env);
+                self.bind_pattern_with_origin(
+                    error_pattern,
+                    StaticType::open_object(),
+                    BindingOrigin::HandlerError,
+                    &mut catch_env,
+                );
                 let mut joined = body_ty;
                 for (cond, handler) in catch_arms {
                     self.infer(cond, &catch_env);
@@ -1012,9 +1242,17 @@ impl<'a> TypeChecker<'a> {
             Expr::Fn { params, body } => {
                 let mut inner = env.clone();
                 for p in params {
-                    self.bind_pattern(p, StaticType::Any, &mut inner);
+                    self.bind_pattern_with_origin(
+                        p,
+                        StaticType::Any,
+                        BindingOrigin::FnParam,
+                        &mut inner,
+                    );
                 }
+                let prev_pure = self.must_be_pure;
+                self.must_be_pure = true;
                 self.infer(body, &inner);
+                self.must_be_pure = prev_pure;
                 StaticType::Any
             }
             Expr::Split(s) => {
@@ -1032,9 +1270,19 @@ impl<'a> TypeChecker<'a> {
                 };
                 let mut body_env = env.clone();
                 if let Some(idx) = &s.index_pattern {
-                    self.bind_pattern(idx, StaticType::Integer, &mut body_env);
+                    self.bind_pattern_with_origin(
+                        idx,
+                        StaticType::Integer,
+                        BindingOrigin::SplitIndex,
+                        &mut body_env,
+                    );
                 }
-                self.bind_pattern(&s.item_pattern, elem_ty, &mut body_env);
+                self.bind_pattern_with_origin(
+                    &s.item_pattern,
+                    elem_ty,
+                    BindingOrigin::SplitItem,
+                    &mut body_env,
+                );
                 let body_ty = self.infer(&s.body, &body_env);
                 StaticType::Array {
                     items: Box::new(body_ty),
@@ -1047,7 +1295,12 @@ impl<'a> TypeChecker<'a> {
                 let mut init_tys = Vec::with_capacity(l.bindings.len());
                 for b in &l.bindings {
                     let init_ty = self.infer(&b.value, &init_env);
-                    self.bind_pattern(&b.pattern, init_ty.clone(), &mut init_env);
+                    self.bind_pattern_with_origin(
+                        &b.pattern,
+                        init_ty.clone(),
+                        BindingOrigin::LoopBinding,
+                        &mut init_env,
+                    );
                     init_tys.push(init_ty);
                 }
                 if let Some(t) = &l.timeout_ms {
@@ -1058,6 +1311,7 @@ impl<'a> TypeChecker<'a> {
                 //    preserve object shapes retain exact field schemas, while loops whose
                 //    bindings evolve (e.g. adding fields or starting from `nil`) converge cleanly.
                 let prev_emit = self.emit;
+                let prev_probe = self.probe.take();
                 self.emit = false;
                 let mut binding_tys: Vec<StaticType> = init_tys
                     .iter()
@@ -1068,7 +1322,12 @@ impl<'a> TypeChecker<'a> {
                 for _ in 0..2 {
                     let mut dry_env = env.clone();
                     for (b, ty) in l.bindings.iter().zip(&binding_tys) {
-                        self.bind_pattern(&b.pattern, ty.clone(), &mut dry_env);
+                        self.bind_pattern_with_origin(
+                            &b.pattern,
+                            ty.clone(),
+                            BindingOrigin::LoopBinding,
+                            &mut dry_env,
+                        );
                     }
                     self.recur_stack.push(vec![None; l.bindings.len()]);
                     self.infer(&l.body, &dry_env);
@@ -1093,15 +1352,24 @@ impl<'a> TypeChecker<'a> {
                     binding_tys = binding_tys.into_iter().map(widen_for_loop).collect();
                 }
                 self.emit = prev_emit;
+                self.probe = prev_probe;
 
                 // 3. Emit diagnostics and compute the loop's return type under converged bindings.
                 let mut loop_env = env.clone();
                 for (b, ty) in l.bindings.iter().zip(&binding_tys) {
-                    self.bind_pattern(&b.pattern, ty.clone(), &mut loop_env);
+                    self.bind_pattern_with_origin(
+                        &b.pattern,
+                        ty.clone(),
+                        BindingOrigin::LoopBinding,
+                        &mut loop_env,
+                    );
                 }
+                let prev_in_loop = self.in_loop;
+                self.in_loop = true;
                 self.recur_stack.push(vec![None; l.bindings.len()]);
                 let body_ty = self.infer(&l.body, &loop_env);
                 self.recur_stack.pop();
+                self.in_loop = prev_in_loop;
                 body_ty
             }
             Expr::Recur(args) => {
@@ -1137,11 +1405,21 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn bind_pattern(&mut self, pattern: &LetPattern, val_ty: StaticType, env: &mut TypeEnv) {
+        self.bind_pattern_with_origin(pattern, val_ty, BindingOrigin::LetBinding, env);
+    }
+
+    fn bind_pattern_with_origin(
+        &mut self,
+        pattern: &LetPattern,
+        val_ty: StaticType,
+        origin: BindingOrigin,
+        env: &mut TypeEnv,
+    ) {
         match pattern {
             LetPattern::Wildcard(_) => {}
             LetPattern::Ident(s) => {
                 if s.node != "_" {
-                    env.insert(s.node.clone(), val_ty);
+                    env.insert_with_origin(s.node.clone(), val_ty, origin);
                 }
             }
             LetPattern::Keys {
@@ -1153,7 +1431,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(a) = as_name
                     && a.node != "_"
                 {
-                    env.insert(a.node.clone(), val_ty.clone());
+                    env.insert_with_origin(a.node.clone(), val_ty.clone(), origin);
                 }
                 for k in keys {
                     let def_ty = defaults.get(&k.node).map(|d| self.infer(d, env));
@@ -1174,7 +1452,7 @@ impl<'a> TypeChecker<'a> {
                         field_ty
                     };
                     if k.node != "_" {
-                        env.insert(k.node.clone(), final_ty);
+                        env.insert_with_origin(k.node.clone(), final_ty, origin);
                     }
                 }
             }
@@ -1187,7 +1465,7 @@ impl<'a> TypeChecker<'a> {
                 if let Some(a) = as_name
                     && a.node != "_"
                 {
-                    env.insert(a.node.clone(), val_ty.clone());
+                    env.insert_with_origin(a.node.clone(), val_ty.clone(), origin);
                 }
                 let elem_ty = match &val_ty {
                     StaticType::Array { items } => items.as_ref().clone(),
@@ -1198,14 +1476,15 @@ impl<'a> TypeChecker<'a> {
                     _ => StaticType::Any,
                 };
                 for item in items {
-                    self.bind_pattern(item, elem_ty.clone(), env);
+                    self.bind_pattern_with_origin(item, elem_ty.clone(), origin, env);
                 }
                 if let Some(r) = rest {
-                    self.bind_pattern(
+                    self.bind_pattern_with_origin(
                         r,
                         StaticType::Array {
                             items: Box::new(elem_ty),
                         },
+                        origin,
                         env,
                     );
                 }

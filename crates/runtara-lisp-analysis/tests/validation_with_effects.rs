@@ -957,3 +957,95 @@ fn nested_object_array_schemas_pure_op_types_and_loop_recur_fixpoint_are_checked
     assert_eq!(codes(&diags), ["E031"], "{diags:#?}");
     assert_eq!(diags[0].params["didYouMean"], json!(["order_id"]));
 }
+
+#[test]
+fn scope_at_reports_typed_bindings_origins_and_loop_context() {
+    use runtara_lisp::node_ids::NodeIdMap;
+    use runtara_lisp_analysis::{BindingOrigin, scope_at};
+
+    let decls = typed_effects();
+    let src = r#"(ns shop.flow (:require [store :as store]))
+(def config
+  {:name "Flow"
+   :inputs {:orderId {:type :string :required true}}
+   :variables {:apiKey {:type :string :value "secret"}}})
+(defn- fmt-id [x] (str x))
+(defn run [data {:keys [variables]}]
+  (let [order (store/get-order {:id (:orderId data)})]
+    (if (= (:status order) "paid")
+      (loop [i 0]
+        (if (< i 2)
+          (let [_ ^{:id "loop-step"} (store/get-order {:id (:id order)})]
+            (recur (inc i)))
+          i))
+      :unpaid)))"#;
+    let wf = parse_workflow(src).unwrap();
+    let ids = NodeIdMap::build(&wf);
+    let opts = ValidationOptions {
+        effects: Some(&decls),
+        ..ValidationOptions::default()
+    };
+
+    // 1. At `order` binding itself: `data` and `variables` are in scope, `order` is NOT yet.
+    let at_order = scope_at(&wf, Some("order"), &opts);
+    assert!(at_order.found);
+    assert!(!at_order.in_loop);
+    assert!(
+        at_order
+            .bindings
+            .iter()
+            .any(|b| b.name == "data" && b.origin == BindingOrigin::DataParam)
+    );
+    assert!(!at_order.bindings.iter().any(|b| b.name == "order"));
+    assert_eq!(at_order.helpers.len(), 1);
+    assert_eq!(at_order.helpers[0].name, "fmt-id");
+    assert!(at_order.variables.contains_key("apiKey"));
+
+    // 2. At the outer `if` node: `order` is in scope as `StepOutput` with full output fields!
+    let if_id = ids
+        .expr_node_ids
+        .values()
+        .find(|id| id.starts_with("if"))
+        .unwrap()
+        .clone();
+    let at_if = scope_at(&wf, Some(&if_id), &opts);
+    assert!(at_if.found);
+    let order_binding = at_if
+        .bindings
+        .iter()
+        .find(|b| b.name == "order")
+        .expect("order is in scope at `if`");
+    assert_eq!(order_binding.origin, BindingOrigin::StepOutput);
+    let fields = order_binding
+        .value_type
+        .fields
+        .as_ref()
+        .expect("order has known fields");
+    assert!(fields.contains_key("status"));
+    assert_eq!(
+        fields["status"].enum_values.as_deref(),
+        Some(
+            &[
+                "pending".to_string(),
+                "paid".to_string(),
+                "void".to_string()
+            ][..]
+        )
+    );
+    assert!(fields["note"].nullable);
+
+    // 3. Inside the loop: `in_loop` is true and `i` is a `LoopBinding` of type `integer`.
+    let at_loop_if = scope_at(&wf, Some("loop-step"), &opts);
+    assert!(at_loop_if.found);
+    assert!(at_loop_if.in_loop);
+    let i_binding = at_loop_if
+        .bindings
+        .iter()
+        .find(|b| b.name == "i")
+        .expect("loop binding `i` is in scope");
+    assert_eq!(i_binding.origin, BindingOrigin::LoopBinding);
+    assert_eq!(
+        serde_json::to_value(&at_loop_if).unwrap()["inLoop"],
+        json!(true)
+    );
+}

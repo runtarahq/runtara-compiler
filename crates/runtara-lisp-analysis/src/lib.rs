@@ -37,7 +37,8 @@ pub use format::{
 pub use horizon_lints::horizon_lints;
 pub use notes::ResolvedRun;
 pub use reference::language_reference;
-pub use runtara_lisp::FormKind;
+pub use runtara_lisp::{FormKind, ParseRecovery};
+pub use types::{BindingOrigin, HelperSummary, ScopeBinding, ScopeInfo, scope_at};
 pub use validate::{
     ValidationOptions, fold_constant, validate_expr, validate_workflow, validate_workflow_with,
 };
@@ -45,6 +46,17 @@ pub use validate::{
 /// Parse a complete workflow file, with its comments attached as notes.
 pub fn parse_workflow(src: &str) -> Result<LispWorkflow, Diagnostic> {
     parse_workflow_with_notes(src).map(|(wf, _)| wf)
+}
+
+/// Multi-error recovery parse: returns `workflow: Some(wf)` (with comments attached as notes)
+/// when parsing succeeds cleanly, or `workflow: None` with all recovered syntax and lowering
+/// diagnostics collected in one pass.
+pub fn parse_workflow_recover(src: &str) -> ParseRecovery {
+    let mut recovered = runtara_lisp::parse::parse_workflow_recover(src);
+    if let Some(wf) = &mut recovered.workflow {
+        let _ = notes::attach(wf, &recovered.forms, &recovered.comments);
+    }
+    recovered
 }
 
 /// [`parse_workflow`], also returning where each note's comments are in `src` and what they

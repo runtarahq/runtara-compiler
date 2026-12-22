@@ -20,7 +20,10 @@ use serde_json::Value;
 
 use crate::ast::*;
 use crate::lexer::Comment;
-use crate::sexpr::{SExpr, parse_many_sexprs, parse_many_sexprs_with_comments, parse_single_sexpr};
+use crate::sexpr::{
+    SExpr, parse_many_sexprs, parse_many_sexprs_recover, parse_many_sexprs_with_comments,
+    parse_single_sexpr,
+};
 use crate::span::{Diagnostic, Span, Spanned};
 
 /// Stack-allocated parser state passed explicitly through lowering methods.
@@ -305,6 +308,19 @@ pub struct ParsedSource {
     pub comments: Vec<Comment>,
 }
 
+/// Result of multi-error recovery parsing ([`parse_workflow_recover`]).
+///
+/// When `diagnostics` is empty, `workflow` is `Some(wf)` (identical to [`parse_workflow`]).
+/// When syntax or lowering errors occur, `diagnostics` collects errors across all top-level
+/// forms and sibling expressions in one pass rather than stopping at the first failure.
+#[derive(Debug, Clone)]
+pub struct ParseRecovery {
+    pub workflow: Option<LispWorkflow>,
+    pub forms: Vec<Spanned<SExpr>>,
+    pub comments: Vec<Comment>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 /// [`parse_workflow`], also returning the top-level forms and the comments of `src`, for the
 /// caller to attach as notes.
 pub fn parse_workflow_with_comments(src: &str) -> Result<ParsedSource, Diagnostic> {
@@ -315,6 +331,440 @@ pub fn parse_workflow_with_comments(src: &str) -> Result<ParsedSource, Diagnosti
         forms,
         comments,
     })
+}
+
+/// Parse a workflow collecting as many syntax and lowering errors as possible in one pass.
+pub fn parse_workflow_recover(src: &str) -> ParseRecovery {
+    let (forms, comments, mut diagnostics) = parse_many_sexprs_recover(src);
+    if diagnostics.is_empty() {
+        match parse_workflow_forms(&forms) {
+            Ok(wf) => {
+                return ParseRecovery {
+                    workflow: Some(wf),
+                    forms,
+                    comments,
+                    diagnostics,
+                };
+            }
+            Err(_) => {
+                // Fall through to multi-error recovery over top-level and nested forms.
+            }
+        }
+    }
+    if !forms.is_empty() {
+        recover_workflow_forms(&forms, &mut diagnostics);
+    }
+    dedup_diagnostics(&mut diagnostics);
+    ParseRecovery {
+        workflow: None,
+        forms,
+        comments,
+        diagnostics,
+    }
+}
+
+fn dedup_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
+    const MAX_RECOVERED: usize = 64;
+    let mut seen: HashSet<(String, usize, usize)> = HashSet::new();
+    diagnostics.retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end)));
+    diagnostics.truncate(MAX_RECOVERED);
+}
+
+fn recover_workflow_forms(forms: &[Spanned<SExpr>], diagnostics: &mut Vec<Diagnostic>) {
+    let full_span = forms
+        .first()
+        .map(|f| f.span.merge(forms.last().unwrap().span))
+        .unwrap_or_default();
+
+    let mut namespace: Option<String> = None;
+    let mut requires: Vec<RequireSpec> = Vec::new();
+    let mut config_sexpr: Option<&Spanned<SExpr>> = None;
+    let mut helper_forms: Vec<&Spanned<SExpr>> = Vec::new();
+    let mut seen_helpers: HashSet<String> = HashSet::new();
+    let mut run_form: Option<&Spanned<SExpr>> = None;
+
+    for (form_idx, form) in forms.iter().enumerate() {
+        let SExpr::List(items) = &form.node else {
+            diagnostics.push(Diagnostic::error(
+                "L020",
+                format!(
+                    "top-level workflow form must be a list (`ns`, `def config`, `defn-`, or `defn run`), got {}",
+                    form.node.kind_name()
+                ),
+                form.span,
+            ));
+            continue;
+        };
+        let Some(head) = items.first() else {
+            diagnostics.push(Diagnostic::error(
+                "L020",
+                "empty top-level list `()`",
+                form.span,
+            ));
+            continue;
+        };
+        let SExpr::Symbol(sym) = &head.node else {
+            diagnostics.push(Diagnostic::error(
+                "L020",
+                "expected top-level symbol (`ns`, `def`, `defn-`, or `defn`)",
+                head.span,
+            ));
+            continue;
+        };
+
+        match sym.as_str() {
+            "ns" => {
+                if namespace.is_some() {
+                    diagnostics.push(Diagnostic::error(
+                        "L020",
+                        "duplicate `(ns ...)` declaration in workflow file",
+                        form.span,
+                    ));
+                    continue;
+                }
+                if form_idx > 0 {
+                    diagnostics.push(Diagnostic::error(
+                        "L020",
+                        "`(ns ...)` declaration must be the first top-level form in a workflow file",
+                        form.span,
+                    ));
+                }
+                match parse_ns_form(items, form.span) {
+                    Ok((ns_name, reqs)) => {
+                        namespace = Some(ns_name);
+                        requires = reqs;
+                    }
+                    Err(d) => diagnostics.push(d),
+                }
+            }
+            "def" => {
+                if run_form.is_some() {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "L020",
+                            "`(def config ...)` must be defined before `(defn run ...)`",
+                            form.span,
+                        )
+                        .with_hint("move `(def config ...)` above `(defn run ...)`"),
+                    );
+                }
+                if items.len() != 3 {
+                    diagnostics.push(Diagnostic::error(
+                        "L020",
+                        "top-level `def` must be `(def config {...})`",
+                        form.span,
+                    ));
+                    continue;
+                }
+                match expect_ident(&items[1], "config var name") {
+                    Ok(var_name) if var_name.node == "config" => {
+                        if config_sexpr.is_some() {
+                            diagnostics.push(Diagnostic::error(
+                                "L020",
+                                "duplicate `(def config ...)` declaration",
+                                form.span,
+                            ));
+                        } else {
+                            config_sexpr = Some(&items[2]);
+                        }
+                    }
+                    Ok(var_name) => diagnostics.push(
+                        Diagnostic::error(
+                            "L010",
+                            format!("unsupported top-level `(def {} ...)`", var_name.node),
+                            var_name.span,
+                        )
+                        .with_hint(
+                            "use `(def config {...})` for workflow metadata or `(let [...])` inside `(defn run ...)` for local bindings",
+                        ),
+                    ),
+                    Err(d) => diagnostics.push(d),
+                }
+            }
+            "defn-" => {
+                if run_form.is_some() {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "L020",
+                            "`(defn- ...)` helper must be defined before `(defn run ...)`",
+                            form.span,
+                        )
+                        .with_hint("move `(defn- ...)` above `(defn run ...)`"),
+                    );
+                }
+                if items.len() < 4 {
+                    diagnostics.push(Diagnostic::error(
+                        "L020",
+                        "`defn-` expects `(defn- helper-name [params...] body)`",
+                        form.span,
+                    ));
+                    continue;
+                }
+                match expect_ident(&items[1], "helper name") {
+                    Ok(fn_name) => {
+                        if fn_name.node == "_"
+                            || fn_name.node == "run"
+                            || fn_name.node == "config"
+                            || is_builtin_head(&fn_name.node)
+                        {
+                            diagnostics.push(Diagnostic::error(
+                                "L020",
+                                format!("helper name `{}` is reserved", fn_name.node),
+                                fn_name.span,
+                            ));
+                        } else if !seen_helpers.insert(fn_name.node.clone()) {
+                            diagnostics.push(Diagnostic::error(
+                                "L012",
+                                format!("duplicate helper `(defn- {} ...)`", fn_name.node),
+                                fn_name.span,
+                            ));
+                        } else {
+                            helper_forms.push(form);
+                        }
+                    }
+                    Err(d) => diagnostics.push(d),
+                }
+            }
+            "defn" => {
+                if items.len() < 4 {
+                    diagnostics.push(Diagnostic::error(
+                        "L020",
+                        "`defn` expects `(defn run [data] body)`",
+                        form.span,
+                    ));
+                    continue;
+                }
+                match expect_ident(&items[1], "function name") {
+                    Ok(fn_name) if fn_name.node == "run" => {
+                        if run_form.is_some() {
+                            diagnostics.push(Diagnostic::error(
+                                "L020",
+                                "duplicate `(defn run ...)` declaration",
+                                form.span,
+                            ));
+                        } else {
+                            run_form = Some(form);
+                        }
+                    }
+                    Ok(fn_name) => diagnostics.push(
+                        Diagnostic::error(
+                            "L010",
+                            format!("public `(defn {} ...)` is not supported in the language", fn_name.node),
+                            fn_name.span,
+                        )
+                        .with_hint(
+                            "use `(defn- helper [x] ...)` for non-recursive pure file-local helpers, or require an effect namespace in `(ns ... (:require ...))`",
+                        ),
+                    ),
+                    Err(d) => diagnostics.push(d),
+                }
+            }
+            "workflow" => diagnostics.push(
+                Diagnostic::error(
+                    "L020",
+                    "legacy `(workflow ...)` form was replaced by standard `(ns ...)` + `(def config {...})` + `(defn run [data] ...)`",
+                    form.span,
+                )
+                .with_hint("start the file with `(ns my.workflow (:require [store :as store]))` and `(defn run [data] ...)`"),
+            ),
+            other => diagnostics.push(
+                Diagnostic::error(
+                    "L020",
+                    format!("unexpected top-level form `({other} ...)`"),
+                    form.span,
+                )
+                .with_hint("a workflow file contains `(ns ...)`, optional `(def config {...})`, optional pure `(defn- ...)` helpers, and `(defn run [data] ...)`"),
+            ),
+        }
+    }
+
+    if namespace.is_none() {
+        diagnostics.push(Diagnostic::error(
+            "L020",
+            "workflow file must start with `(ns <namespace> (:require ...))`",
+            full_span,
+        ));
+    }
+    if run_form.is_none() {
+        diagnostics.push(Diagnostic::error(
+            "L020",
+            "workflow file must define entrypoint `(defn run [data] ...)`",
+            full_span,
+        ));
+    }
+
+    let mut ctx = ParseCtx::new(requires.clone(), Vec::new(), None, false);
+    let mut wf = LispWorkflow {
+        namespace: namespace.clone(),
+        name: namespace.unwrap_or_default(),
+        description: None,
+        requires,
+        helpers: Vec::new(),
+        run_params: RunParams::default(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        variables: BTreeMap::new(),
+        settings: Vec::new(),
+        body: Spanned::new(Expr::Nil, full_span),
+        span: full_span,
+        ns_span: Span::default(),
+        config_span: None,
+        run_span: run_form.map(|f| f.span).unwrap_or(full_span),
+        note: None,
+        notes: BTreeMap::new(),
+        surface: SurfaceForms::default(),
+    };
+
+    for hform in &helper_forms {
+        let SExpr::List(hitems) = &hform.node else {
+            continue;
+        };
+        match ctx.parse_helper_defn(hitems, hform.span) {
+            Ok(helper) => {
+                ctx.helpers.push(helper.clone());
+                wf.helpers.push(helper);
+            }
+            Err(d) => {
+                let before = diagnostics.len();
+                for body_item in hitems.iter().skip(3) {
+                    ctx.recover_expr_errors(body_item, diagnostics, 0);
+                }
+                if diagnostics.len() == before {
+                    diagnostics.push(d);
+                }
+            }
+        }
+    }
+
+    if let Some(cfg) = config_sexpr
+        && let Err(d) = ctx.apply_workflow_config(&mut wf, cfg)
+    {
+        diagnostics.push(d);
+    }
+
+    if let Some(run_sexpr) = run_form
+        && let SExpr::List(run_items) = &run_sexpr.node
+        && let Err(d) = ctx.parse_run_defn(run_items, run_sexpr.span)
+    {
+        let before = diagnostics.len();
+        for body_item in run_items.iter().skip(3) {
+            ctx.recover_expr_errors(body_item, diagnostics, 0);
+        }
+        if diagnostics.len() == before {
+            diagnostics.push(d);
+        }
+    }
+}
+
+impl ParseCtx {
+    /// Collect multiple lowering errors across compound sub-expressions when `lower_expr` fails.
+    fn recover_expr_errors(
+        &mut self,
+        sexpr: &Spanned<SExpr>,
+        diagnostics: &mut Vec<Diagnostic>,
+        depth: usize,
+    ) {
+        if depth > 48 || self.lower_expr(sexpr).is_ok() {
+            return;
+        }
+        let Err(top_err) = self.lower_expr(sexpr) else {
+            return;
+        };
+        let before = diagnostics.len();
+        match &sexpr.node {
+            SExpr::Vector(items) | SExpr::Set(items) => {
+                for item in items {
+                    self.recover_expr_errors(item, diagnostics, depth + 1);
+                }
+            }
+            SExpr::Map(entries) => {
+                for (k, v) in entries {
+                    self.recover_expr_errors(k, diagnostics, depth + 1);
+                    self.recover_expr_errors(v, diagnostics, depth + 1);
+                }
+            }
+            SExpr::List(items) if !items.is_empty() => {
+                if let SExpr::Symbol(head) = &items[0].node {
+                    match head.as_str() {
+                        "let" | "loop" if items.len() >= 3 => {
+                            if let SExpr::Vector(bvec) = &items[1].node {
+                                if bvec.len() % 2 != 0 {
+                                    diagnostics.push(Diagnostic::error(
+                                        "L020",
+                                        format!("`{head}` bindings vector must have an even number of forms"),
+                                        items[1].span,
+                                    ));
+                                }
+                                for pair in bvec.chunks(2) {
+                                    if pair.len() == 2 {
+                                        if let Err(pd) = self.parse_let_pattern(&pair[0], head) {
+                                            diagnostics.push(pd);
+                                        }
+                                        self.recover_expr_errors(&pair[1], diagnostics, depth + 1);
+                                    }
+                                }
+                            } else {
+                                diagnostics.push(Diagnostic::error(
+                                    "L020",
+                                    format!("`{head}` expects a binding vector `[...]`"),
+                                    items[1].span,
+                                ));
+                            }
+                            let body_fn = |this: &mut Self, diags: &mut Vec<Diagnostic>| {
+                                for b in items.iter().skip(2) {
+                                    this.recover_expr_errors(b, diags, depth + 1);
+                                }
+                            };
+                            if head == "loop"
+                                && let SExpr::Vector(bvec) = &items[1].node
+                            {
+                                self.with_loop_arity(bvec.len() / 2, |this| {
+                                    body_fn(this, diagnostics)
+                                });
+                            } else {
+                                body_fn(self, diagnostics);
+                            }
+                        }
+                        "do" | "and" | "or" | "if" | "if-not" | "when" | "when-not" | "cond"
+                        | "case" | "try" | "future" => {
+                            for child in items.iter().skip(1) {
+                                self.recover_expr_errors(child, diagnostics, depth + 1);
+                            }
+                        }
+                        "fn" if items.len() >= 3 => {
+                            for child in items.iter().skip(2) {
+                                self.recover_expr_errors(child, diagnostics, depth + 1);
+                            }
+                        }
+                        "^" if items.len() == 3 => {
+                            self.recover_expr_errors(&items[1], diagnostics, depth + 1);
+                            self.recover_expr_errors(&items[2], diagnostics, depth + 1);
+                        }
+                        _ => {
+                            // General call / pure op / sugar: check arguments independently,
+                            // and if the head itself is invalid (e.g. forbidden/unknown),
+                            // still report `top_err`.
+                            for arg in items.iter().skip(1) {
+                                self.recover_expr_errors(arg, diagnostics, depth + 1);
+                            }
+                            if diagnostics.len() == before {
+                                diagnostics.push(top_err);
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    for item in items {
+                        self.recover_expr_errors(item, diagnostics, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if diagnostics.len() == before {
+            diagnostics.push(top_err);
+        }
+    }
 }
 
 /// Parse a standalone pure/effectful expression (used by tests, UI edits, and form conditions).

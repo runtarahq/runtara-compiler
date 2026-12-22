@@ -14,6 +14,7 @@ use runtara_lisp::pure_expr::PureExprOp;
 use runtara_lisp::span::{Diagnostic, Span};
 use runtara_lisp::{EffectDeclarations, parse_workflow};
 use runtara_lisp_forms::{Forms, GExpr, lower_workflow_with};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::sm::{self, CompiledBranch, CompiledProgram, PureOp, SlotId, Term};
@@ -21,6 +22,304 @@ use crate::workflow::{CompileError, Live};
 
 /// Maximum active wave tickets in `runtara-lisp-rt` before wave lookahead stops early.
 pub const MAX_WAVE_TICKETS: u32 = 512;
+
+/// Complete static Event-Horizon & snapshot execution plan for a workflow, without linking Wasm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HorizonPlan {
+    /// Whether any effect in this workflow can be started ahead of its turn (wave lookahead).
+    pub ahead_enabled: bool,
+    /// Maximum durability key path depth across all nested branches.
+    pub max_path_depth: u32,
+    /// Per-branch state-machine layout and suspension/checkpoint points.
+    pub branches: Vec<BranchPlan>,
+    /// Overlapping parallel / `pmap` wave groups and whether they actually overlap.
+    pub waves: Vec<WaveGroupPlan>,
+    /// Sequential `Each` (`mapv`) steps and whether their result buffer was elided.
+    pub each_buffers: Vec<EachBufferPlan>,
+    /// Effect-result bindings automatically narrowed by the compiler before suspensions.
+    pub narrowed_bindings: Vec<NarrowedBindingPlan>,
+    /// Exact post-`sm` Event-Horizon & snapshot diagnostics (`W101`, `W103`, `W104`, `W106`).
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Summary of one compiled branch in a [`HorizonPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPlan {
+    pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub is_each_item: bool,
+    pub defer_error: bool,
+    pub num_states: u32,
+    pub num_slots: u32,
+    pub num_buffers: u32,
+    pub max_local_path_depth: u32,
+    pub suspension_points: Vec<SuspensionPointPlan>,
+}
+
+/// One capturable suspension or post-effect checkpoint PC inside a branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuspensionPointPlan {
+    pub pc: u32,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub live_slots: Vec<String>,
+    pub live_slot_count: usize,
+    pub live_buffer_count: usize,
+    pub open_groups: Vec<String>,
+    pub deadline_depth: u32,
+}
+
+/// One overlapping `ForkPar` (`future`) or `ForkEach` (`pmap`) wave group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveGroupPlan {
+    pub branch: u32,
+    pub pc: u32,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub child_branches: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concurrency_limit: Option<u32>,
+    pub overlaps: bool,
+    pub blocking_effects: Vec<String>,
+}
+
+/// One sequential `Each` (`mapv`) form and whether its `EachResults` buffer was elided.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EachBufferPlan {
+    pub branch: u32,
+    pub pc: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub elided: bool,
+}
+
+/// One binding automatically narrowed by `sm.rs` before downstream suspensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NarrowedBindingPlan {
+    pub branch: u32,
+    pub binding: String,
+    pub fields: Vec<String>,
+    pub eliminated_sites: u32,
+}
+
+/// Parse, lower (`lower_workflow_with` + `opt` + `sm::lower_to_branches`), verify, and produce
+/// a complete [`HorizonPlan`] without linking a Wasm runtime.
+pub fn inspect_horizon_plan(
+    source: &str,
+    effects: &EffectDeclarations,
+    forms: &dyn Forms,
+) -> Result<HorizonPlan, CompileError> {
+    let wf = parse_workflow(source).map_err(|d| CompileError::Parse(Box::new(d)))?;
+    let lowered = lower_workflow_with(&wf, effects, forms).map_err(CompileError::Lower)?;
+    let optimized = crate::opt::optimize(&lowered);
+    let program = sm::lower_to_branches(&optimized, Some(effects), true)?;
+    sm::verify_program(&program)
+        .map_err(|e| CompileError::Tree(format!("state-machine verifier failed: {e}")))?;
+    Ok(inspect_program_plan(&program, Some(effects)))
+}
+
+/// Produce a [`HorizonPlan`] directly from an already-lowered [`CompiledProgram`].
+pub fn inspect_program_plan(
+    program: &CompiledProgram,
+    effects: Option<&EffectDeclarations>,
+) -> HorizonPlan {
+    let diagnostics = analyze_program(program, effects);
+    let branch_startable = compute_branch_startable(program, effects);
+
+    let group_step_id = |gid: u32| -> Option<String> {
+        program
+            .tables
+            .groups
+            .get(gid as usize)
+            .map(|g| g.step_id.clone())
+    };
+
+    let format_live = |live: &Live| -> String {
+        match live {
+            Live::Let(Some(n)) => n.clone(),
+            Live::Let(None) => "<temp>".to_string(),
+            Live::Loop(Some(n)) => format!("loop:{n}"),
+            Live::Loop(None) => "loop:<temp>".to_string(),
+            Live::Handler(n) => format!("handler:{n}"),
+            Live::EachItems => "<each-items>".to_string(),
+            Live::EachResults => "<each-results>".to_string(),
+            Live::Bodies => "<bodies>".to_string(),
+        }
+    };
+
+    let mut branches = Vec::with_capacity(program.branches.len());
+    let mut waves = Vec::new();
+    let mut each_buffers = Vec::new();
+    let mut narrowed_bindings = Vec::new();
+
+    for (b_idx, branch) in program.branches.iter().enumerate() {
+        let mut suspension_points = Vec::new();
+        if let Some(bl) = program.branch_live.get(b_idx) {
+            for (&pc, lives) in bl {
+                let blk = &branch.blocks[pc as usize];
+                let (kind, effect, step_id) = match &blk.term {
+                    Term::Effect { site, .. } => {
+                        let meta = program.tables.sites.get(*site as usize);
+                        (
+                            "effect".to_string(),
+                            meta.map(|m| m.effect.clone()),
+                            meta.and_then(|m| m.group).and_then(group_step_id),
+                        )
+                    }
+                    Term::ForkPar { step_groups, .. } => (
+                        "fork-par".to_string(),
+                        None,
+                        step_groups.first().copied().and_then(group_step_id),
+                    ),
+                    Term::ForkEach { each_group, .. } => {
+                        ("fork-each".to_string(), None, group_step_id(*each_group))
+                    }
+                    _ => (
+                        "post-effect-checkpoint".to_string(),
+                        None,
+                        blk.open_groups.first().copied().and_then(group_step_id),
+                    ),
+                };
+                let live_slots: Vec<String> = lives.iter().map(format_live).collect();
+                let open_groups: Vec<String> = blk
+                    .open_groups
+                    .iter()
+                    .filter_map(|&g| group_step_id(g))
+                    .collect();
+                suspension_points.push(SuspensionPointPlan {
+                    pc,
+                    kind,
+                    effect,
+                    step_id,
+                    live_slot_count: blk
+                        .live_in
+                        .iter()
+                        .filter(|&&s| s >= branch.num_params)
+                        .count(),
+                    live_buffer_count: blk.live_buffers_in.len(),
+                    live_slots,
+                    open_groups,
+                    deadline_depth: blk.deadline_depth,
+                });
+            }
+        }
+
+        for (pc_idx, blk) in branch.blocks.iter().enumerate() {
+            let pc = pc_idx as u32;
+            match &blk.term {
+                Term::ForkPar {
+                    step_groups,
+                    children,
+                    ..
+                } => {
+                    let startable_count = children
+                        .iter()
+                        .filter(|c| branch_startable[c.branch as usize])
+                        .count();
+                    let mut blocking = BTreeSet::new();
+                    for c in children {
+                        if !branch_startable[c.branch as usize] {
+                            collect_branch_non_startable_effects(
+                                program,
+                                c.branch,
+                                effects,
+                                &mut blocking,
+                            );
+                        }
+                    }
+                    waves.push(WaveGroupPlan {
+                        branch: branch.id,
+                        pc,
+                        kind: "parallel".to_string(),
+                        step_id: step_groups.first().copied().and_then(group_step_id),
+                        child_branches: children.iter().map(|c| c.branch).collect(),
+                        concurrency_limit: None,
+                        overlaps: startable_count >= 2,
+                        blocking_effects: blocking.into_iter().collect(),
+                    });
+                }
+                Term::ForkEach {
+                    each_group,
+                    branch: item_branch,
+                    limit,
+                    ..
+                } => {
+                    let mut blocking = BTreeSet::new();
+                    let overlaps = branch_startable[*item_branch as usize];
+                    if !overlaps {
+                        collect_branch_non_startable_effects(
+                            program,
+                            *item_branch,
+                            effects,
+                            &mut blocking,
+                        );
+                    }
+                    waves.push(WaveGroupPlan {
+                        branch: branch.id,
+                        pc,
+                        kind: "each".to_string(),
+                        step_id: group_step_id(*each_group),
+                        child_branches: vec![*item_branch],
+                        concurrency_limit: *limit,
+                        overlaps,
+                        blocking_effects: blocking.into_iter().collect(),
+                    });
+                }
+                Term::EachInit { count_slot, .. } => {
+                    each_buffers.push(EachBufferPlan {
+                        branch: branch.id,
+                        pc,
+                        step_id: blk.open_groups.first().copied().and_then(group_step_id),
+                        elided: count_slot.is_none(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        for n in &branch.narrowed_slots {
+            narrowed_bindings.push(NarrowedBindingPlan {
+                branch: branch.id,
+                binding: n.binding.clone(),
+                fields: n.fields.clone(),
+                eliminated_sites: n.eliminated_sites,
+            });
+        }
+
+        branches.push(BranchPlan {
+            id: branch.id,
+            step_id: branch.group.and_then(group_step_id),
+            is_each_item: branch.is_each_item,
+            defer_error: branch.defer_error,
+            num_states: branch.blocks.len() as u32,
+            num_slots: branch.num_slots,
+            num_buffers: branch.num_buffers,
+            max_local_path_depth: branch.max_local_path_depth,
+            suspension_points,
+        });
+    }
+
+    HorizonPlan {
+        ahead_enabled: program.ahead,
+        max_path_depth: program.max_path_depth,
+        branches,
+        waves,
+        each_buffers,
+        narrowed_bindings,
+        diagnostics,
+    }
+}
 
 /// Parse, lower (`lower_workflow_with` + `opt` + `sm::lower_to_branches`), verify, and run
 /// exact Event-Horizon & snapshot diagnostics on `source` without linking a Wasm runtime.
@@ -1015,5 +1314,55 @@ mod tests {
         // W106 on unbounded ForkEach
         let w106 = run_horizon("(pmap (fn [id] (store/get-order {:id id})) (:ids data))");
         assert!(w106.iter().any(|d| d.code == "W106"), "{w106:#?}");
+    }
+
+    #[test]
+    fn horizon_plan_reports_waves_elided_buffers_narrowed_bindings_and_suspension_points() {
+        let src = "(ns t (:require [store :as store] [sync :as sync] [mail :as mail]))
+(defn run [data]
+  (let [order (store/get-order {:id 1})
+        _     (mapv (fn [x] (sync/log {:x x})) (:ids data))
+        kept  (mapv (fn [x] (mail/send {:x x})) (:ids data))
+        a     (future (store/get-order {:id 2}))
+        b     (future (store/get-order {:id 3}))
+        ab    [@a @b]
+        c     (future (sync/log {:m 1}))
+        d     (future (mail/send {:m 2}))]
+    {:id (:id order) :kept kept :ab ab :cd [@c @d]}))";
+        let plan = inspect_horizon_plan(src, &effects(), &NoForms).unwrap();
+        assert!(plan.ahead_enabled);
+        assert!(!plan.branches.is_empty());
+        assert!(
+            plan.branches[0]
+                .suspension_points
+                .iter()
+                .any(|sp| sp.kind == "effect"),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.narrowed_bindings
+                .iter()
+                .any(|n| n.binding == "order" && n.fields == vec!["id"] && n.eliminated_sites >= 1),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.each_buffers.iter().any(|e| e.elided)
+                && plan.each_buffers.iter().any(|e| !e.elided),
+            "expected both an elided and a kept Each buffer: {:#?}",
+            plan.each_buffers
+        );
+        assert!(
+            plan.waves.iter().any(|w| w.overlaps)
+                && plan
+                    .waves
+                    .iter()
+                    .any(|w| !w.overlaps && !w.blocking_effects.is_empty()),
+            "expected both overlapping and blocking waves: {:#?}",
+            plan.waves
+        );
+        // Must serialize cleanly as camelCase JSON.
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["aheadEnabled"], json!(true));
+        assert!(json["narrowedBindings"].is_array());
     }
 }

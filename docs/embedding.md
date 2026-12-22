@@ -223,13 +223,20 @@ typing with nested object/array input checking, pure-operator type checking
 `:outputs` checks `E030` plus extra-key warning `W083`), two additive
 static analyses are available:
 
-- **Event-Horizon & snapshot lints**: enable
+- **Event-Horizon & snapshot lints & Horizon Plan**: enable
   `ValidationOptions::horizon_lints = true` (or call
   `runtara_lisp_analysis::horizon_lints`) for AST-level checks (`W084`,
   `W099`, `W101`–`W107`), or call
-  `runtara_compiler::horizon::analyze_workflow` / `analyze_program` for exact
-  post-`Forms`/post-`sm` liveness and wave-parallelism checks without linking
-  a Wasm runtime module.
+  `runtara_compiler::horizon::analyze_workflow` / `analyze_program` /
+  `inspect_horizon_plan` for exact post-`Forms`/post-`sm` liveness,
+  wave-parallelism, elided buffer, and auto-narrowed slot reports without
+  linking a Wasm runtime module.
+- **Typed scope & multi-error parse recovery**: call
+  `runtara_lisp_analysis::scope_at` to inspect every in-scope binding and its
+  inferred `EffectType` schema at any workflow node id, and
+  `runtara_lisp::parse_workflow_recover` (or
+  `runtara_lisp_analysis::parse_workflow_recover`) to collect multiple syntax
+  and lowering errors in a single pass.
 - **Static upgrade compatibility diff**: call
   `runtara_compiler::upgrade::diff_descriptions`, `diff_tables`, or
   `diff_workflows` to classify an edit (`FastRestore`, `SafeReplay`,
