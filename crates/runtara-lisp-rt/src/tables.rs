@@ -264,7 +264,6 @@ impl Tables {
 
     /// The JSON the compiler writes for the runtime module, extending [`Tables::to_json`]
     /// with `seqRank`, `passModes`, and `branches`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn to_runtime_json(&self) -> Value {
         let mut tables = self.to_json();
         if let Some(sites) = tables.get_mut("sites").and_then(Value::as_array_mut) {
@@ -436,7 +435,6 @@ impl Tables {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn pass_mode_json(spec: &OrderPassSpec) -> Value {
     let mode = match spec.mode {
         PassMode::Sequential => Value::String("sequential".to_string()),
@@ -483,7 +481,6 @@ fn parse_pass_modes(group: &Value) -> Result<Vec<OrderPassSpec>, String> {
     Ok(out)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn branch_json(branch: &BranchMeta) -> Value {
     let states: Vec<Value> = branch
         .states
