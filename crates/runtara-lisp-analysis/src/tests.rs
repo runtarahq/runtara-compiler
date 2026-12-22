@@ -2758,10 +2758,11 @@ fn every_diagnostic_carries_only_the_params_listed_for_its_code() {
         }
     };
     for snippet in [
-        // E025, E026, E027, E028, E031, E032, E033
+        // E025, E026, E027, E028, E031, E032, E033, E034
         "(ns t (:require [api :as api])) (defn run [data] (api/fetch {:url nil :urll \"x\" :id \"bad\" :method \"PUT\" :count \"nan\" :payload {:nmae 1}}))",
         "(ns t (:require [api :as api])) (defn run [data] (let [res (api/fetch {:url \"https://x\"}) _ (+ 1 (:status_code res)) _ (case (:mode res) \"fastest\" 1) _ (str (:body res))] (api/fetch {:url (:body res)})))",
         "(ns t (:require [api :as api])) (defn run [data] (let [res (api/fetch {:url \"https://x\"})] (:foo (:statusCode res))))",
+        "(ns t) (defn run [data] (+ \"bad\" 1))",
         // E029, E030, W083
         "(ns t) (def config {:inputs {:orderId {:type :string :required true}} :outputs {:done {:type :boolean :required true}}}) (defn run [data] (let [_ (:order_id data)] {:extra 1}))",
         // W084, W099, W101, W102, W103, W104, W105, W106, W107
@@ -2778,8 +2779,8 @@ fn every_diagnostic_carries_only_the_params_listed_for_its_code() {
         check_rich(snippet);
     }
     for required_code in [
-        "E025", "E026", "E027", "E028", "E029", "E030", "E031", "E032", "E033", "W083", "W084",
-        "W099", "W101", "W102", "W103", "W104", "W105", "W106", "W107",
+        "E025", "E026", "E027", "E028", "E029", "E030", "E031", "E032", "E033", "E034", "W083",
+        "W084", "W099", "W101", "W102", "W103", "W104", "W105", "W106", "W107",
     ] {
         assert!(
             seen_codes.contains(required_code),

@@ -276,6 +276,7 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     ("E031", &["field", "targetType", "didYouMean"]),
     ("E032", &["effect", "input", "binding"]),
     ("E033", &["value", "allowed", "didYouMean"]),
+    ("E034", &["op", "expected", "found"]),
     ("E137", &["variable"]),
     ("E147", &["what", "value"]),
     ("E150", &["variable", "type"]),

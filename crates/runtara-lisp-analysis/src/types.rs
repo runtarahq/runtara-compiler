@@ -439,7 +439,7 @@ fn condition_satisfied_by(cond: &Value, fact: &FieldFact) -> bool {
 }
 
 /// Run cross-step flow-sensitive type and schema checking over `wf`, returning any
-/// diagnostics (`E025`–`E033`, `W083`).
+/// diagnostics (`E025`–`E034`, `W083`).
 pub(crate) fn check_workflow_types(
     wf: &LispWorkflow,
     options: &ValidationOptions<'_>,
@@ -451,6 +451,7 @@ pub(crate) fn check_workflow_types(
         diagnostics: Vec::new(),
         emit: true,
         helper_depth: 0,
+        recur_stack: Vec::new(),
     };
 
     let mut env = TypeEnv::default();
@@ -619,6 +620,8 @@ struct TypeChecker<'a> {
     diagnostics: Vec<Diagnostic>,
     emit: bool,
     helper_depth: usize,
+    /// Per-enclosing-`loop` accumulated `recur` argument types during fixpoint inference.
+    recur_stack: Vec<Vec<Option<StaticType>>>,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -1038,21 +1041,78 @@ impl<'a> TypeChecker<'a> {
                 }
             }
             Expr::Loop(l) => {
-                let mut loop_env = env.clone();
+                // 1. Infer initial binding expressions once (with current `emit` so initial
+                //    expressions are type-checked).
+                let mut init_env = env.clone();
+                let mut init_tys = Vec::with_capacity(l.bindings.len());
                 for b in &l.bindings {
-                    let init_ty = self.infer(&b.value, &loop_env);
-                    // Loop bindings may change type across `recur`; keep primitive/object shape
-                    // conservatively by widening literals' singleton enums.
-                    self.bind_pattern(&b.pattern, widen_for_loop(init_ty), &mut loop_env);
+                    let init_ty = self.infer(&b.value, &init_env);
+                    self.bind_pattern(&b.pattern, init_ty.clone(), &mut init_env);
+                    init_tys.push(init_ty);
                 }
                 if let Some(t) = &l.timeout_ms {
                     self.infer(t, env);
                 }
-                self.infer(&l.body, &loop_env)
+
+                // 2. Two-pass fixpoint over `recur` argument types (quietly) so loops that
+                //    preserve object shapes retain exact field schemas, while loops whose
+                //    bindings evolve (e.g. adding fields or starting from `nil`) converge cleanly.
+                let prev_emit = self.emit;
+                self.emit = false;
+                let mut binding_tys: Vec<StaticType> = init_tys
+                    .iter()
+                    .cloned()
+                    .map(widen_literal_for_loop)
+                    .collect();
+                let mut converged = false;
+                for _ in 0..2 {
+                    let mut dry_env = env.clone();
+                    for (b, ty) in l.bindings.iter().zip(&binding_tys) {
+                        self.bind_pattern(&b.pattern, ty.clone(), &mut dry_env);
+                    }
+                    self.recur_stack.push(vec![None; l.bindings.len()]);
+                    self.infer(&l.body, &dry_env);
+                    let recur_tys = self.recur_stack.pop().unwrap_or_default();
+                    let mut next_tys = Vec::with_capacity(binding_tys.len());
+                    for (prev, rec) in binding_tys.iter().zip(recur_tys) {
+                        let joined = match rec {
+                            Some(r) => widen_literal_for_loop(StaticType::join(prev.clone(), r)),
+                            None => prev.clone(),
+                        };
+                        next_tys.push(joined);
+                    }
+                    if next_tys == binding_tys {
+                        converged = true;
+                        break;
+                    }
+                    binding_tys = next_tys;
+                }
+                if !converged {
+                    // Fall back to conservative widening for bindings that kept growing across
+                    // iterations so inference always terminates cleanly.
+                    binding_tys = binding_tys.into_iter().map(widen_for_loop).collect();
+                }
+                self.emit = prev_emit;
+
+                // 3. Emit diagnostics and compute the loop's return type under converged bindings.
+                let mut loop_env = env.clone();
+                for (b, ty) in l.bindings.iter().zip(&binding_tys) {
+                    self.bind_pattern(&b.pattern, ty.clone(), &mut loop_env);
+                }
+                self.recur_stack.push(vec![None; l.bindings.len()]);
+                let body_ty = self.infer(&l.body, &loop_env);
+                self.recur_stack.pop();
+                body_ty
             }
             Expr::Recur(args) => {
-                for a in args {
-                    self.infer(a, env);
+                let arg_tys: Vec<StaticType> = args.iter().map(|a| self.infer(a, env)).collect();
+                if let Some(frame) = self.recur_stack.last_mut() {
+                    for (slot, ty) in frame.iter_mut().zip(arg_tys) {
+                        *slot = Some(match slot.take() {
+                            Some(prev) => StaticType::join(prev, ty),
+                            None => ty,
+                        });
+                    }
                 }
                 StaticType::Any
             }
@@ -1246,6 +1306,9 @@ impl<'a> TypeChecker<'a> {
         arg_tys: &[StaticType],
         span: Span,
     ) -> StaticType {
+        if self.emit {
+            self.check_pure_op_args(op, args, arg_tys);
+        }
         match op {
             PureOp::Str
             | PureOp::StrTrim
@@ -1486,9 +1549,15 @@ impl<'a> TypeChecker<'a> {
                     return StaticType::open_object();
                 }
                 match arg_tys.first() {
-                    Some(StaticType::Array { items }) => StaticType::Array {
-                        items: items.clone(),
-                    },
+                    Some(StaticType::Array { items }) => {
+                        let mut elem = items.as_ref().clone();
+                        for v_ty in arg_tys.iter().skip(2).step_by(2) {
+                            elem = StaticType::join(elem, v_ty.clone());
+                        }
+                        StaticType::Array {
+                            items: Box::new(elem),
+                        }
+                    }
                     Some(StaticType::Object { .. } | StaticType::Null) => StaticType::open_object(),
                     _ => StaticType::Any,
                 }
@@ -1710,12 +1779,19 @@ impl<'a> TypeChecker<'a> {
                     continue;
                 };
 
-                // 3. Value checks: static nil (`E025`), type/enum mismatch (`E028`), nullable (`E032`).
+                // 3. Value checks: static nil (`E025`), type/enum/nested schema mismatch (`E028`/`E026`), nullable (`E032`).
                 let prev_emit = self.emit;
                 self.emit = false;
                 let val_ty = self.infer(val_spanned, env);
                 self.emit = prev_emit;
-                self.check_input_value(call, effect_name, declared_input, val_spanned, &val_ty);
+                self.check_input_value(
+                    call,
+                    effect_name,
+                    declared_input,
+                    val_spanned,
+                    &val_ty,
+                    env,
+                );
             }
         } else {
             // Positional inputs.
@@ -1723,7 +1799,14 @@ impl<'a> TypeChecker<'a> {
                 effect.positional.iter().zip(&call.args).zip(arg_tys.iter())
             {
                 if let Some(declared_input) = effect.signature.input(name) {
-                    self.check_input_value(call, effect_name, declared_input, arg_expr, arg_ty);
+                    self.check_input_value(
+                        call,
+                        effect_name,
+                        declared_input,
+                        arg_expr,
+                        arg_ty,
+                        env,
+                    );
                 }
             }
         }
@@ -1736,6 +1819,7 @@ impl<'a> TypeChecker<'a> {
         declared: &EffectInput,
         val_expr: &Spanned<Expr>,
         val_ty: &StaticType,
+        env: &TypeEnv,
     ) {
         // Static `nil` for required input -> `E025`.
         let is_static_nil = matches!(val_expr.node, Expr::Nil)
@@ -1819,26 +1903,19 @@ impl<'a> TypeChecker<'a> {
             return;
         }
 
-        // Schema or DataType compatibility check (`E028`).
+        // Schema or DataType compatibility check (`E028`, plus recursive nested object/array
+        // schema checks).
         if let Some(schema) = &declared.schema {
-            if !val_ty.compatible_with_effect_type(schema) {
-                let expected = schema.kind.as_str();
-                let found = val_ty.display_name();
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E028",
-                        format!(
-                            "Input `{}` of `{}/{}` expects `{expected}`, and is given `{found}`",
-                            declared.name, call.invoke_alias, call.member
-                        ),
-                        val_expr.span,
-                    )
-                    .with_param("effect", effect_name)
-                    .with_param("input", declared.name.as_str())
-                    .with_param("expected", expected)
-                    .with_param("found", found),
-                );
-            }
+            self.check_value_against_schema(
+                call,
+                effect_name,
+                &declared.name,
+                schema,
+                val_expr,
+                val_ty,
+                env,
+                0,
+            );
         } else if let Some(expected_dt) = declared.data_type
             && !val_ty.compatible_with_data_type(expected_dt)
         {
@@ -1858,6 +1935,463 @@ impl<'a> TypeChecker<'a> {
                 .with_param("expected", expected)
                 .with_param("found", found),
             );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_value_against_schema(
+        &mut self,
+        call: &EffectCallExpr,
+        effect_name: &str,
+        input_path: &str,
+        schema: &EffectType,
+        val_expr: &Spanned<Expr>,
+        val_ty: &StaticType,
+        env: &TypeEnv,
+        depth: usize,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        if *val_ty == StaticType::Null {
+            if !schema.nullable
+                && schema.kind != EffectTypeKind::Null
+                && schema.kind != EffectTypeKind::Any
+            {
+                let expected = schema.kind.as_str();
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E028",
+                        format!(
+                            "Input `{input_path}` of `{}/{}` expects `{expected}`, and is given `null`",
+                            call.invoke_alias, call.member
+                        ),
+                        val_expr.span,
+                    )
+                    .with_param("effect", effect_name)
+                    .with_param("input", input_path)
+                    .with_param("expected", expected)
+                    .with_param("found", "null"),
+                );
+            }
+            return;
+        }
+        if let Some(allowed) = &schema.enum_values
+            && let Some(lit) = literal_string_or_keyword(&val_expr.node)
+            && !allowed.iter().any(|a| a == lit)
+        {
+            let suggestions = suggest(lit, allowed.iter().map(String::as_str));
+            let expected = format!("one of {}", allowed.join(", "));
+            let mut diag = Diagnostic::error(
+                "E028",
+                format!(
+                    "Input `{input_path}` of `{}/{}` expects {expected}, and is given `\"{lit}\"`",
+                    call.invoke_alias, call.member
+                ),
+                val_expr.span,
+            )
+            .with_param("effect", effect_name)
+            .with_param("input", input_path)
+            .with_param("expected", expected)
+            .with_param("found", lit);
+            if let Some(hint) = format_did_you_mean(&suggestions) {
+                diag = diag
+                    .with_hint(hint)
+                    .with_param("didYouMean", suggestions)
+                    .with_fix(FixKind::RenameReference);
+            }
+            self.diagnostics.push(diag);
+            return;
+        }
+        if !val_ty.compatible_with_effect_type(schema) {
+            let expected = schema.kind.as_str();
+            let found = val_ty.display_name();
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E028",
+                    format!(
+                        "Input `{input_path}` of `{}/{}` expects `{expected}`, and is given `{found}`",
+                        call.invoke_alias, call.member
+                    ),
+                    val_expr.span,
+                )
+                .with_param("effect", effect_name)
+                .with_param("input", input_path)
+                .with_param("expected", expected)
+                .with_param("found", found),
+            );
+            return;
+        }
+
+        // Recursive nested object schema validation.
+        if schema.kind == EffectTypeKind::Object
+            && let Some(expected_fields) = &schema.fields
+            && !expected_fields.is_empty()
+        {
+            let allowed_keys: Vec<&str> = expected_fields.keys().map(String::as_str).collect();
+            if let Expr::Map(entries) = &val_expr.node {
+                for (k_spanned, v_spanned) in entries {
+                    let k = k_spanned.node.as_str();
+                    let child_path = format!("{input_path}.{k}");
+                    if let Some(field_schema) = expected_fields.get(k) {
+                        let prev_emit = self.emit;
+                        self.emit = false;
+                        let v_ty = self.infer(v_spanned, env);
+                        self.emit = prev_emit;
+                        self.check_value_against_schema(
+                            call,
+                            effect_name,
+                            &child_path,
+                            field_schema,
+                            v_spanned,
+                            &v_ty,
+                            env,
+                            depth + 1,
+                        );
+                    } else {
+                        let suggestions = suggest(k, allowed_keys.iter().copied());
+                        let mut diag = Diagnostic::error(
+                            "E026",
+                            format!(
+                                "`{}/{}` input `{input_path}` has no declared field named `{k}`",
+                                call.invoke_alias, call.member
+                            ),
+                            k_spanned.span,
+                        )
+                        .with_param("effect", effect_name)
+                        .with_param("input", child_path);
+                        if let Some(hint) = format_did_you_mean(&suggestions) {
+                            diag = diag
+                                .with_hint(hint)
+                                .with_param("didYouMean", suggestions)
+                                .with_fix(FixKind::RenameReference);
+                        }
+                        self.diagnostics.push(diag);
+                    }
+                }
+            } else {
+                let base = match val_ty {
+                    StaticType::Nullable(inner) => inner.as_ref(),
+                    other => other,
+                };
+                if let StaticType::Object {
+                    fields: Some(actual_fields),
+                    ..
+                } = base
+                {
+                    for (k, actual_field) in actual_fields {
+                        let child_path = format!("{input_path}.{k}");
+                        if let Some(field_schema) = expected_fields.get(k) {
+                            if !actual_field.ty.compatible_with_effect_type(field_schema) {
+                                let expected = field_schema.kind.as_str();
+                                let found = actual_field.ty.display_name();
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E028",
+                                        format!(
+                                            "Input `{child_path}` of `{}/{}` expects `{expected}`, and is given `{found}`",
+                                            call.invoke_alias, call.member
+                                        ),
+                                        val_expr.span,
+                                    )
+                                    .with_param("effect", effect_name)
+                                    .with_param("input", child_path)
+                                    .with_param("expected", expected)
+                                    .with_param("found", found),
+                                );
+                            }
+                        } else {
+                            let suggestions = suggest(k, allowed_keys.iter().copied());
+                            let mut diag = Diagnostic::error(
+                                "E026",
+                                format!(
+                                    "`{}/{}` input `{input_path}` has no declared field named `{k}`",
+                                    call.invoke_alias, call.member
+                                ),
+                                val_expr.span,
+                            )
+                            .with_param("effect", effect_name)
+                            .with_param("input", child_path);
+                            if let Some(hint) = format_did_you_mean(&suggestions) {
+                                diag = diag
+                                    .with_hint(hint)
+                                    .with_param("didYouMean", suggestions)
+                                    .with_fix(FixKind::RenameReference);
+                            }
+                            self.diagnostics.push(diag);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recursive array item schema validation.
+        if schema.kind == EffectTypeKind::Array
+            && let Some(item_schema) = &schema.items
+        {
+            if let Expr::Vector(items) = &val_expr.node {
+                for (i, item_expr) in items.iter().enumerate() {
+                    let prev_emit = self.emit;
+                    self.emit = false;
+                    let item_ty = self.infer(item_expr, env);
+                    self.emit = prev_emit;
+                    let child_path = format!("{input_path}[{i}]");
+                    self.check_value_against_schema(
+                        call,
+                        effect_name,
+                        &child_path,
+                        item_schema,
+                        item_expr,
+                        &item_ty,
+                        env,
+                        depth + 1,
+                    );
+                }
+            } else {
+                let base = match val_ty {
+                    StaticType::Nullable(inner) => inner.as_ref(),
+                    other => other,
+                };
+                if let StaticType::Array {
+                    items: actual_item_ty,
+                } = base
+                    && !actual_item_ty.compatible_with_effect_type(item_schema)
+                {
+                    let expected = item_schema.kind.as_str();
+                    let found = actual_item_ty.display_name();
+                    let child_path = format!("{input_path}[]");
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E028",
+                            format!(
+                                "Input `{child_path}` of `{}/{}` expects `{expected}`, and is given `{found}`",
+                                call.invoke_alias, call.member
+                            ),
+                            val_expr.span,
+                        )
+                        .with_param("effect", effect_name)
+                        .with_param("input", child_path)
+                        .with_param("expected", expected)
+                        .with_param("found", found),
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_pure_op_args(&mut self, op: PureOp, args: &[Spanned<Expr>], arg_tys: &[StaticType]) {
+        let op_name = pure_op_display_name(op);
+        let mut check_arg = |idx: usize,
+                             expected: &'static str,
+                             allows_nil: bool,
+                             pred: fn(&StaticType) -> bool| {
+            let (Some(arg_expr), Some(ty)) = (args.get(idx), arg_tys.get(idx)) else {
+                return;
+            };
+            match ty {
+                StaticType::Any => {}
+                StaticType::Null => {
+                    if !allows_nil {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E034",
+                                format!("`{op_name}` expects {expected}, and is given `null`"),
+                                arg_expr.span,
+                            )
+                            .with_param("op", op_name)
+                            .with_param("expected", expected)
+                            .with_param("found", "null"),
+                        );
+                    }
+                }
+                other => {
+                    let base = match other {
+                        StaticType::Nullable(inner) => inner.as_ref(),
+                        t => t,
+                    };
+                    if *base != StaticType::Any && !pred(base) {
+                        let found = base.display_name();
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E034",
+                                format!("`{op_name}` expects {expected}, and is given `{found}`"),
+                                arg_expr.span,
+                            )
+                            .with_param("op", op_name)
+                            .with_param("expected", expected)
+                            .with_param("found", found),
+                        );
+                    }
+                }
+            }
+        };
+
+        let is_number: fn(&StaticType) -> bool =
+            |t| matches!(t, StaticType::Integer | StaticType::Number);
+        let is_integer: fn(&StaticType) -> bool = |t| matches!(t, StaticType::Integer);
+        let is_string: fn(&StaticType) -> bool = |t| matches!(t, StaticType::String { .. });
+        let is_object: fn(&StaticType) -> bool = |t| matches!(t, StaticType::Object { .. });
+        let is_array: fn(&StaticType) -> bool = |t| matches!(t, StaticType::Array { .. });
+        let is_seq: fn(&StaticType) -> bool = |t| {
+            matches!(
+                t,
+                StaticType::Array { .. } | StaticType::Object { .. } | StaticType::Set
+            )
+        };
+        let is_countable: fn(&StaticType) -> bool = |t| {
+            matches!(
+                t,
+                StaticType::Array { .. }
+                    | StaticType::Object { .. }
+                    | StaticType::Set
+                    | StaticType::String { .. }
+            )
+        };
+        let is_assoc_target: fn(&StaticType) -> bool =
+            |t| matches!(t, StaticType::Object { .. } | StaticType::Array { .. });
+
+        match op {
+            PureOp::Add
+            | PureOp::Sub
+            | PureOp::Mul
+            | PureOp::Div
+            | PureOp::Quot
+            | PureOp::Mod
+            | PureOp::Rem
+            | PureOp::Inc
+            | PureOp::Dec
+            | PureOp::Min
+            | PureOp::Max
+            | PureOp::Abs
+            | PureOp::Lt
+            | PureOp::Lte
+            | PureOp::Gt
+            | PureOp::Gte
+            | PureOp::NumEq
+            | PureOp::ZeroPred
+            | PureOp::PosPred
+            | PureOp::NegPred
+            | PureOp::IntCast
+            | PureOp::DoubleCast
+            | PureOp::MathFloor
+            | PureOp::MathCeil
+            | PureOp::MathPow
+            | PureOp::MathSqrt => {
+                for i in 0..args.len() {
+                    check_arg(i, "a number", false, is_number);
+                }
+            }
+            PureOp::MathRound => {
+                check_arg(0, "a number", false, is_number);
+                if args.len() >= 2 {
+                    check_arg(1, "an integer", false, is_integer);
+                }
+            }
+            PureOp::EvenPred | PureOp::OddPred | PureOp::Range => {
+                for i in 0..args.len() {
+                    check_arg(i, "an integer", false, is_integer);
+                }
+            }
+            PureOp::StartsWith
+            | PureOp::EndsWith
+            | PureOp::Includes
+            | PureOp::StrSplit
+            | PureOp::StrReplace => {
+                check_arg(0, "a string", false, is_string);
+                check_arg(1, "a string", false, is_string);
+            }
+            PureOp::StrTrim
+            | PureOp::StrLowerCase
+            | PureOp::StrUpperCase
+            | PureOp::ParseLong
+            | PureOp::ParseDouble
+            | PureOp::ParseBoolean
+            | PureOp::Name => {
+                check_arg(0, "a string", false, is_string);
+            }
+            PureOp::Subs => {
+                check_arg(0, "a string", false, is_string);
+                check_arg(1, "an integer", false, is_integer);
+                if args.len() >= 3 {
+                    check_arg(2, "an integer", false, is_integer);
+                }
+            }
+            PureOp::StrBlank | PureOp::StrChars | PureOp::KeywordFn => {
+                check_arg(0, "a string or nil", true, is_string);
+            }
+            PureOp::Count | PureOp::Empty => {
+                check_arg(0, "a collection, string, or nil", true, is_countable);
+            }
+            PureOp::Contains
+            | PureOp::First
+            | PureOp::Second
+            | PureOp::Last
+            | PureOp::Rest
+            | PureOp::Reverse
+            | PureOp::SetFn
+            | PureOp::VecFn => {
+                check_arg(0, "a collection or nil", true, is_seq);
+            }
+            PureOp::Distinct => {
+                check_arg(0, "a vector or nil", true, is_array);
+            }
+            PureOp::Concat => {
+                for i in 0..args.len() {
+                    check_arg(i, "a collection or nil", true, is_seq);
+                }
+            }
+            PureOp::Take | PureOp::Drop => {
+                check_arg(0, "an integer", false, is_integer);
+                check_arg(1, "a collection or nil", true, is_seq);
+            }
+            PureOp::Nth => {
+                check_arg(0, "a vector or nil", true, is_array);
+                check_arg(1, "an integer", false, is_integer);
+            }
+            PureOp::Keys | PureOp::Vals | PureOp::Dissoc | PureOp::SelectKeys => {
+                check_arg(0, "a map or nil", true, is_object);
+            }
+            PureOp::Merge => {
+                for i in 0..args.len() {
+                    check_arg(i, "a map or nil", true, is_object);
+                }
+            }
+            PureOp::Assoc => {
+                check_arg(0, "a map, vector, or nil", true, is_assoc_target);
+            }
+            PureOp::StrJoin => {
+                let coll_idx = if args.len() == 1 { 0 } else { 1 };
+                check_arg(coll_idx, "a collection or nil", true, is_seq);
+            }
+            PureOp::Get => {
+                if let (Some(t0), Some(t1), Some(e1)) =
+                    (arg_tys.first(), arg_tys.get(1), args.get(1))
+                {
+                    let base0 = match t0 {
+                        StaticType::Nullable(inner) => inner.as_ref(),
+                        t => t,
+                    };
+                    let base1 = match t1 {
+                        StaticType::Nullable(inner) => inner.as_ref(),
+                        t => t,
+                    };
+                    if matches!(base0, StaticType::String { .. })
+                        && matches!(base1, StaticType::Integer | StaticType::Number)
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E034",
+                                "`get` cannot index a string by a number; use `subs` or `str/chars`",
+                                e1.span,
+                            )
+                            .with_param("op", "get")
+                            .with_param("expected", "a non-string collection or non-numeric key")
+                            .with_param("found", base1.display_name()),
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2241,6 +2775,39 @@ fn expr_to_json_literal(expr: &Expr) -> Option<Value> {
     })
 }
 
+/// Light widening for the initial pass of loop fixpoint inference: strip singleton string
+/// enums while preserving object field shapes so loops that keep consistent map keys still get
+/// field-level checking.
+fn widen_literal_for_loop(ty: StaticType) -> StaticType {
+    match ty {
+        StaticType::String { .. } => StaticType::string(),
+        StaticType::Nullable(inner) => StaticType::nullable(widen_literal_for_loop(*inner)),
+        StaticType::Array { items } => StaticType::Array {
+            items: Box::new(widen_literal_for_loop(*items)),
+        },
+        StaticType::Object {
+            fields: Some(fs),
+            is_workflow_inputs,
+        } => StaticType::Object {
+            fields: Some(
+                fs.into_iter()
+                    .map(|(k, f)| {
+                        (
+                            k,
+                            ObjectField {
+                                ty: widen_literal_for_loop(f.ty),
+                                required_when: f.required_when,
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            is_workflow_inputs,
+        },
+        other => other,
+    }
+}
+
 fn widen_for_loop(ty: StaticType) -> StaticType {
     match ty {
         StaticType::Null => StaticType::Any,
@@ -2251,6 +2818,81 @@ fn widen_for_loop(ty: StaticType) -> StaticType {
         },
         StaticType::Object { .. } => StaticType::open_object(),
         other => other,
+    }
+}
+
+fn pure_op_display_name(op: PureOp) -> &'static str {
+    match op {
+        PureOp::Add => "+",
+        PureOp::Sub => "-",
+        PureOp::Mul => "*",
+        PureOp::Div => "/",
+        PureOp::Quot => "quot",
+        PureOp::Mod => "mod",
+        PureOp::Rem => "rem",
+        PureOp::Inc => "inc",
+        PureOp::Dec => "dec",
+        PureOp::Min => "min",
+        PureOp::Max => "max",
+        PureOp::Abs => "abs",
+        PureOp::Lt => "<",
+        PureOp::Lte => "<=",
+        PureOp::Gt => ">",
+        PureOp::Gte => ">=",
+        PureOp::NumEq => "==",
+        PureOp::ZeroPred => "zero?",
+        PureOp::PosPred => "pos?",
+        PureOp::NegPred => "neg?",
+        PureOp::EvenPred => "even?",
+        PureOp::OddPred => "odd?",
+        PureOp::IntCast => "int",
+        PureOp::DoubleCast => "double",
+        PureOp::MathRound => "math/round",
+        PureOp::MathFloor => "math/floor",
+        PureOp::MathCeil => "math/ceil",
+        PureOp::MathPow => "math/pow",
+        PureOp::MathSqrt => "math/sqrt",
+        PureOp::Range => "range",
+        PureOp::StartsWith => "str/starts-with?",
+        PureOp::EndsWith => "str/ends-with?",
+        PureOp::Includes => "str/includes?",
+        PureOp::StrTrim => "str/trim",
+        PureOp::StrLowerCase => "str/lower-case",
+        PureOp::StrUpperCase => "str/upper-case",
+        PureOp::StrJoin => "str/join",
+        PureOp::StrSplit => "str/split",
+        PureOp::StrReplace => "str/replace",
+        PureOp::StrBlank => "str/blank?",
+        PureOp::StrChars => "str/chars",
+        PureOp::Subs => "subs",
+        PureOp::ParseLong => "parse-long",
+        PureOp::ParseDouble => "parse-double",
+        PureOp::ParseBoolean => "parse-boolean",
+        PureOp::Name => "name",
+        PureOp::KeywordFn => "keyword",
+        PureOp::Count => "count",
+        PureOp::Empty => "empty?",
+        PureOp::Contains => "contains?",
+        PureOp::First => "first",
+        PureOp::Second => "second",
+        PureOp::Last => "last",
+        PureOp::Rest => "rest",
+        PureOp::Distinct => "distinct",
+        PureOp::Reverse => "reverse",
+        PureOp::Concat => "concat",
+        PureOp::Take => "take",
+        PureOp::Drop => "drop",
+        PureOp::Nth => "nth",
+        PureOp::Keys => "keys",
+        PureOp::Vals => "vals",
+        PureOp::Dissoc => "dissoc",
+        PureOp::SelectKeys => "select-keys",
+        PureOp::Merge => "merge",
+        PureOp::Assoc => "assoc",
+        PureOp::SetFn => "set",
+        PureOp::VecFn => "vec",
+        PureOp::Get => "get",
+        _ => "op",
     }
 }
 

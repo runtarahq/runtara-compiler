@@ -815,3 +815,145 @@ fn workflow_inputs_and_outputs_schemas_detect_typos_and_mismatches() {
         "{diags:#?}"
     );
 }
+
+#[test]
+fn nested_object_array_schemas_pure_op_types_and_loop_recur_fixpoint_are_checked() {
+    let decls: EffectDeclarations = serde_json::from_value(json!([
+        {
+            "name": "orders/create",
+            "imports": {"call": {"module": "effects", "name": "orders.create"}},
+            "signature": {
+                "inputs": [
+                    {
+                        "name": "customer",
+                        "dataType": "object",
+                        "required": true,
+                        "schema": {
+                            "type": "object",
+                            "fields": {
+                                "email": {"type": "string"},
+                                "tier": {"type": "string", "enumValues": ["standard", "vip"]},
+                                "address": {
+                                    "type": "object",
+                                    "fields": {
+                                        "zip": {"type": "string"}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "tags",
+                        "dataType": "array",
+                        "schema": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        }
+                    }
+                ],
+                "output": {
+                    "type": "object",
+                    "fields": {
+                        "order_id": {"type": "string"},
+                        "status": {"type": "string", "enumValues": ["new", "done"]}
+                    }
+                }
+            }
+        }
+    ]))
+    .unwrap();
+
+    // 1. Nested object & array input schema checks: unknown nested key (E026 + didYouMean),
+    //    nested type/enum mismatch (E028), and array item type mismatch (E028).
+    let nested_bad = workflow(
+        "[orders :as orders]",
+        "{:name \"x\"}",
+        "(orders/create {:customer {:emial \"a@b.com\" :tier \"gold\" :address {:zip 12345}}
+                         :tags [\"ok\" 99]})",
+    );
+    let diags = validate_workflow(&parse_workflow(&nested_bad).unwrap(), Some(&decls));
+    assert!(
+        diags.iter().any(|d| d.code == "E026"
+            && d.severity == DiagnosticSeverity::Error
+            && d.params["input"] == json!("customer.emial")
+            && d.params["didYouMean"] == json!(["email"])),
+        "{diags:#?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "E028"
+            && d.params["input"] == json!("customer.tier")
+            && d.params["found"] == json!("gold")),
+        "{diags:#?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "E028"
+            && d.params["input"] == json!("customer.address.zip")
+            && d.params["expected"] == json!("string")
+            && d.params["found"] == json!("integer")),
+        "{diags:#?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "E028"
+            && d.params["input"] == json!("tags[1]")
+            && d.params["expected"] == json!("string")
+            && d.params["found"] == json!("integer")),
+        "{diags:#?}"
+    );
+
+    // Valid nested call produces zero diagnostics.
+    let nested_ok = workflow(
+        "[orders :as orders]",
+        "{:name \"x\"}",
+        "(orders/create {:customer {:email \"a@b.com\" :tier \"vip\" :address {:zip \"00-100\"}}
+                         :tags [\"priority\"]})",
+    );
+    assert!(validate_workflow(&parse_workflow(&nested_ok).unwrap(), Some(&decls)).is_empty());
+
+    // 2. Pure operator type checking (E034) catches provably invalid calls without false positives.
+    let bad_pure = workflow(
+        "[orders :as orders] [runtara.string :as str]",
+        "{:name \"x\"}",
+        "(let [_ (+ \"a\" 1)
+               _ (inc nil)
+               _ (first \"abc\")
+               _ (assoc 42 :k 1)
+               _ (get \"abc\" 0)]
+           {:ok (count nil) :s (str 1 nil) :b (str/blank? nil) :m (assoc nil :a 1)})",
+    );
+    let diags = validate_workflow(&parse_workflow(&bad_pure).unwrap(), Some(&decls));
+    let ops: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.code == "E034" && d.severity == DiagnosticSeverity::Error)
+        .map(|d| d.params["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, vec!["+", "inc", "first", "assoc", "get"], "{diags:#?}");
+
+    // 3. 2-pass loop `recur` fixpoint keeps closed object field schemas across iterations:
+    //    - Consistent state map catches typo `(:nmae state)` -> E031 suggesting `name`.
+    let loop_typo = workflow(
+        "[orders :as orders]",
+        "{:name \"x\"}",
+        "(loop [state {:count 0 :name \"a\"}]
+           (if (< (:count state) 2)
+             (recur {:count (inc (:count state)) :name (:name state)})
+             (:nmae state)))",
+    );
+    let diags = validate_workflow(&parse_workflow(&loop_typo).unwrap(), Some(&decls));
+    assert_eq!(codes(&diags), ["E031"], "{diags:#?}");
+    assert_eq!(diags[0].params["didYouMean"], json!(["name"]));
+
+    //    - Loop starting from `nil` and recurring with a typed effect result catches typos
+    //      on the effect's output fields.
+    let loop_from_nil = workflow(
+        "[orders :as orders]",
+        "{:name \"x\"}",
+        "(loop [i 0 prev nil]
+           (if (< i 2)
+             (let [o (orders/create {:customer {:email \"a@b.com\"}})]
+               (recur (inc i) o))
+             (:orderId prev)))",
+    );
+    let diags = validate_workflow(&parse_workflow(&loop_from_nil).unwrap(), Some(&decls));
+    assert_eq!(codes(&diags), ["E031"], "{diags:#?}");
+    assert_eq!(diags[0].params["didYouMean"], json!(["order_id"]));
+}

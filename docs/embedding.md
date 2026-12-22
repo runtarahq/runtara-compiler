@@ -217,9 +217,10 @@ Validation leaves `nodeId` empty, on the diagnostic and on each related
 place: which construct a canvas shows at a span is the canvas's to say.
 
 Beyond default validation (which includes cross-step schema/occurrence
-typing, misplaced step-option detection `E027`, unknown input/field checks
-`E026`/`E029`/`E031`, strict workflow `:outputs` checks `E030` plus extra-key
-warning `W083`), two additive
+typing with nested object/array input checking, pure-operator type checking
+`E034`, 2-pass loop `recur` fixpoint typing, misplaced step-option detection
+`E027`, unknown input/field checks `E026`/`E029`/`E031`, strict workflow
+`:outputs` checks `E030` plus extra-key warning `W083`), two additive
 static analyses are available:
 
 - **Event-Horizon & snapshot lints**: enable
