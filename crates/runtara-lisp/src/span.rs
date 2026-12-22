@@ -217,6 +217,10 @@ pub enum FixKind {
     RemoveDelimiter,
     /// Give the map's last key a value, or remove the key.
     CompleteMap,
+    /// Move a misplaced step option key from an effect's input map into `^{...}` metadata.
+    MoveToMetadata,
+    /// Replace a misspelled name or key with `params.didYouMean[0]`.
+    RenameReference,
 }
 
 /// A span-annotated error or warning emitted by the lexer, parser, or validator.
@@ -255,21 +259,47 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     ("L005", &["open", "close", "found"]),
     ("L006", &["key"]),
     // Validation.
-    ("E020", &["namespace"]),
-    ("E021", &["namespace", "member"]),
+    ("E020", &["namespace", "didYouMean"]),
+    ("E021", &["namespace", "member", "didYouMean"]),
     ("E022", &["effect", "input"]),
     ("E023", &["effect", "takes", "given"]),
     ("E024", &["effect"]),
+    ("E025", &["effect", "input"]),
     ("E137", &["variable"]),
     ("E147", &["what", "value"]),
     ("E150", &["variable", "type"]),
     ("E152", &["id"]),
     ("E153", &["id", "reason"]),
     ("L030", &["field", "what"]),
-    ("L031", &["name", "field", "on"]),
+    ("L031", &["name", "field", "on", "didYouMean"]),
     ("L033", &["branch"]),
     ("L042", &["field", "what"]),
-    ("L043", &["variable"]),
+    ("L043", &["variable", "didYouMean"]),
+    // Effect / schema & cross-step type warnings.
+    ("W078", &["effect", "input", "didYouMean"]),
+    ("W079", &["effect", "option"]),
+    (
+        "W081",
+        &["effect", "input", "expected", "found", "didYouMean"],
+    ),
+    ("W082", &["field", "path", "didYouMean"]),
+    (
+        "W083",
+        &["field", "reason", "expected", "found", "didYouMean"],
+    ),
+    ("W084", &[]),
+    ("W085", &["field", "targetType", "didYouMean"]),
+    ("W086", &["effect", "input", "binding"]),
+    ("W087", &["value", "allowed", "didYouMean"]),
+    // Event-Horizon & snapshot advisory lints.
+    ("W099", &["future"]),
+    ("W101", &["binding", "op"]),
+    ("W102", &["stepId", "binding"]),
+    ("W103", &["binding", "fields", "siteCount"]),
+    ("W104", &["form", "effects"]),
+    ("W105", &["branch", "reason"]),
+    ("W106", &["limit", "maxWaveTickets"]),
+    ("W107", &["binding"]),
 ];
 
 impl Diagnostic {

@@ -8,10 +8,12 @@
 
 mod emit_pure;
 mod emit_sm;
+pub mod horizon;
 pub mod link;
 mod liveness;
 mod opt;
 pub mod pure;
 mod settle;
 pub mod sm;
+pub mod upgrade;
 pub mod workflow;

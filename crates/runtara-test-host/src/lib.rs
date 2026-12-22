@@ -237,11 +237,7 @@ pub fn declarations_that_start(
         let inputs = required
             .iter()
             .filter(|(effect, _)| *effect == name)
-            .map(|(_, input)| EffectInput {
-                name: (*input).to_string(),
-                data_type: None,
-                required: true,
-            })
+            .map(|(_, input)| EffectInput::new(*input, None, true))
             .collect();
         declarations
             .declare(EffectDeclaration {
@@ -251,7 +247,10 @@ pub fn declarations_that_start(
                     call: ImportName::new("effects", name),
                     start: start.then(|| ImportName::new("effects", &format!("{name}!start"))),
                 },
-                signature: EffectSignature { inputs },
+                signature: EffectSignature {
+                    inputs,
+                    output: Default::default(),
+                },
                 positional: positional.iter().map(|p| (*p).to_string()).collect(),
                 kind: kind.map(str::to_string),
                 clock: name == "runtara.core/now",

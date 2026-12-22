@@ -68,9 +68,16 @@ embedder's. The embedder declares every effect a workflow may call
   `(store/get-order {:id 1})`;
 - `kind`: what kind of step a call is, for a plug's events. With none it is
   the effect's name;
-- `signature.inputs`: each input's name, type, and whether a call must give
-  it. A required input that is absent or `nil` when the call is made fails
-  the call before the import is called;
+- `signature.inputs`: each input's name, type, requiredness, and optional
+  `enumValues` / nested `schema` (`EffectType`). A required input that is
+  absent or `nil` when the call is made fails the call before the import is
+  called (and a static `nil` is refused during validation as `E025`);
+- `signature.output`: the shape of the value the effect returns
+  (`EffectType`: `"any"`, `"null"`, primitives, `"array"` with `items`,
+  `"object"` with optional known `fields`, `nullable`, and `enumValues`;
+  defaults to `"any"` when omitted in JSON). Used by `runtara-lisp-analysis`
+  for cross-step field/type/nullability/enum checking (`W081`, `W085`–`W087`);
+  not written into Wasm tables and does not affect `Description::build`;
 - `starts_run`: read by validation (`runtara-lisp-analysis`), not by the
   compiler.
 
@@ -203,10 +210,29 @@ way, each left out of the JSON when empty:
 - `related`: other places the diagnostic is about, each with a `role`, such
   as the first of two steps with one id (`first-definition`);
 - `fix`: the kind of edit that would mend it (`FixKind`), such as
-  `rename-step` or `close-form`.
+  `rename-step`, `close-form`, `move-to-metadata`, or `rename-reference`
+  (paired with `params.didYouMean` fuzzy suggestions).
 
 Validation leaves `nodeId` empty, on the diagnostic and on each related
 place: which construct a canvas shows at a span is the canvas's to say.
+
+Beyond default validation (which includes cross-step schema/occurrence
+typing, misplaced step-option detection `W079`, unknown input/field checks
+`W078`/`W082`/`W085`, and workflow `:outputs` checks `W083`), two additive
+static analyses are available:
+
+- **Event-Horizon & snapshot lints**: enable
+  `ValidationOptions::horizon_lints = true` (or call
+  `runtara_lisp_analysis::horizon_lints`) for AST-level checks (`W084`,
+  `W099`, `W101`–`W107`), or call
+  `runtara_compiler::horizon::analyze_workflow` / `analyze_program` for exact
+  post-`Forms`/post-`sm` liveness and wave-parallelism checks without linking
+  a Wasm runtime module.
+- **Static upgrade compatibility diff**: call
+  `runtara_compiler::upgrade::diff_descriptions`, `diff_tables`, or
+  `diff_workflows` to classify an edit (`FastRestore`, `SafeReplay`,
+  `NeedsAttention`, or `Incompatible`) over step/site tables, `OrderTables`,
+  and `Description::build` before deploying to in-flight runs.
 
 `runtara_lisp_analysis::validate_expr` checks one expression before it is
 spliced into a workflow: against the effects' declarations, and with the

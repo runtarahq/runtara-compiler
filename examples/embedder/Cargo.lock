@@ -733,6 +733,7 @@ dependencies = [
  "runtara-lisp",
  "runtara-lisp-forms",
  "runtara-lisp-rt",
+ "serde",
  "serde_json",
  "sha2",
  "wasm-encoder 0.247.0",

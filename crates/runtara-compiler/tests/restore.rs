@@ -1548,6 +1548,60 @@ fn script() -> impl Strategy<Value = Vec<(&'static str, Answer)>> {
         })
 }
 
+#[test]
+fn discarded_sequential_each_restores_and_unwinds_like_replay() {
+    let program = "(defn run [data]
+      (let [caught (try
+                     (fn []
+                       (let [_ (mapv (fn [id] (store/get-order {:id id})) (:ids data))]
+                         :ok))
+                     (fn [e]
+                       (let [_ (wf/wait-for-signal)]
+                         (:code e))))]
+        caught))";
+    let compiled = ready(program);
+    for (label, ids, script, expected) in [
+        ("empty collection", json!([]), vec![], json!("ok")),
+        (
+            "suspend mid-way and succeed",
+            json!([1, 2, 3]),
+            vec![
+                ("store/get-order", Answer::Value(json!({"ok": 1}))),
+                ("store/get-order", Answer::NotYet(json!("later"))),
+                ("store/get-order", Answer::Value(json!({"ok": 2}))),
+                ("store/get-order", Answer::NotYet(json!("later2"))),
+                ("store/get-order", Answer::Value(json!({"ok": 3}))),
+            ],
+            json!("ok"),
+        ),
+        (
+            "suspend then fail inside try and suspend in handler",
+            json!([1, 2, 3]),
+            vec![
+                ("store/get-order", Answer::Value(json!({"ok": 1}))),
+                ("store/get-order", Answer::NotYet(json!("later"))),
+                ("store/get-order", Answer::Error(json!({"code": "BOOM"}))),
+                ("runtara.core/wait-for-signal", Answer::NotYet(json!("sig"))),
+                ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ],
+            json!("BOOM"),
+        ),
+    ] {
+        let data = json!({"ids": ids});
+        let replayed = drive(&compiled, &data, &script, Keeps::None, Crash::Never);
+        assert_eq!(replayed.ended, Ended::Value(expected), "{label}");
+        for (keeps, crash) in [
+            (Keeps::Every, Crash::Never),
+            (Keeps::OneIn(2), Crash::Never),
+            (Keeps::Every, Crash::EveryRun(1)),
+        ] {
+            let driven = drive(&compiled, &data, &script, keeps, crash);
+            assert_eq!(driven.ended, replayed.ended, "{label} {keeps:?} {crash:?}");
+            assert_eq!(driven.calls, replayed.calls, "{label} {keeps:?} {crash:?}");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, ..ProptestConfig::default() })]
 

@@ -143,6 +143,159 @@ pub struct EffectImports {
     pub handed: Option<HandedImport>,
 }
 
+/// Value category of an [`EffectType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EffectTypeKind {
+    Any,
+    Null,
+    Boolean,
+    Integer,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+impl EffectTypeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Null => "null",
+            Self::Boolean => "boolean",
+            Self::Integer => "integer",
+            Self::Number => "number",
+            Self::String => "string",
+            Self::Array => "array",
+            Self::Object => "object",
+        }
+    }
+}
+
+/// The static shape of a value accepted or returned by an effect.
+///
+/// Mirrors the output and field metadata an embedder declares for its effects
+/// (primitives, arrays, nested objects, nullability, and fixed string enums),
+/// allowing static validation to check cross-step field reads and types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EffectType {
+    #[serde(rename = "type")]
+    pub kind: EffectTypeKind,
+    /// Whether the value may be `nil` (for example an optional field on an output object).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nullable: bool,
+    /// For [`EffectTypeKind::Object`]: known fields by name. `None` denotes an open object
+    /// permitting arbitrary keys (such as HTTP headers or arbitrary JSON maps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, EffectType>>,
+    /// For [`EffectTypeKind::Array`]: element shape (`None` means `Any`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Box<EffectType>>,
+    /// Allowed string values when the value is a fixed enum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_values: Option<Vec<String>>,
+}
+
+impl Default for EffectType {
+    fn default() -> Self {
+        Self::any()
+    }
+}
+
+impl EffectType {
+    pub fn any() -> Self {
+        Self::primitive(EffectTypeKind::Any)
+    }
+
+    pub fn null() -> Self {
+        Self::primitive(EffectTypeKind::Null)
+    }
+
+    pub fn boolean() -> Self {
+        Self::primitive(EffectTypeKind::Boolean)
+    }
+
+    pub fn integer() -> Self {
+        Self::primitive(EffectTypeKind::Integer)
+    }
+
+    pub fn number() -> Self {
+        Self::primitive(EffectTypeKind::Number)
+    }
+
+    pub fn string() -> Self {
+        Self::primitive(EffectTypeKind::String)
+    }
+
+    pub fn open_object() -> Self {
+        Self::primitive(EffectTypeKind::Object)
+    }
+
+    pub fn object(fields: impl IntoIterator<Item = (impl Into<String>, EffectType)>) -> Self {
+        let mut map = BTreeMap::new();
+        for (k, v) in fields {
+            map.insert(k.into(), v);
+        }
+        Self {
+            kind: EffectTypeKind::Object,
+            nullable: false,
+            fields: Some(map),
+            items: None,
+            enum_values: None,
+        }
+    }
+
+    pub fn array(items: EffectType) -> Self {
+        Self {
+            kind: EffectTypeKind::Array,
+            nullable: false,
+            fields: None,
+            items: Some(Box::new(items)),
+            enum_values: None,
+        }
+    }
+
+    pub fn from_data_type(dt: DataType) -> Self {
+        match dt {
+            DataType::String | DataType::Connection => Self::string(),
+            DataType::Integer => Self::integer(),
+            DataType::Number => Self::number(),
+            DataType::Boolean => Self::boolean(),
+            DataType::Array => Self::primitive(EffectTypeKind::Array),
+            DataType::Object | DataType::File => Self::open_object(),
+        }
+    }
+
+    pub fn nullable(mut self) -> Self {
+        self.nullable = true;
+        self
+    }
+
+    pub fn with_enum(mut self, values: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.enum_values = Some(values.into_iter().map(Into::into).collect());
+        self
+    }
+
+    fn primitive(kind: EffectTypeKind) -> Self {
+        Self {
+            kind,
+            nullable: false,
+            fields: None,
+            items: None,
+            enum_values: None,
+        }
+    }
+
+    fn is_unconstrained_any(&self) -> bool {
+        self.kind == EffectTypeKind::Any
+            && !self.nullable
+            && self.fields.is_none()
+            && self.items.is_none()
+            && self.enum_values.is_none()
+    }
+}
+
 /// One named input of an effect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -154,14 +307,37 @@ pub struct EffectInput {
     /// Whether a call must give this input.
     #[serde(default)]
     pub required: bool,
+    /// Allowed string values when this input is a fixed enum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_values: Option<Vec<String>>,
+    /// Detailed nested schema (fields, items, nullability) when the embedder provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<EffectType>,
 }
 
-/// What an effect takes.
+impl EffectInput {
+    /// Construct a plain input with `name`, optional `data_type`, and `required` flag.
+    pub fn new(name: impl Into<String>, data_type: Option<DataType>, required: bool) -> Self {
+        Self {
+            name: name.into(),
+            data_type,
+            required,
+            enum_values: None,
+            schema: None,
+        }
+    }
+}
+
+/// What an effect takes and returns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EffectSignature {
     #[serde(default)]
     pub inputs: Vec<EffectInput>,
+    /// Shape of the value returned by this effect (defaults to [`EffectType::any`] when
+    /// omitted in JSON).
+    #[serde(default, skip_serializing_if = "EffectType::is_unconstrained_any")]
+    pub output: EffectType,
 }
 
 impl EffectSignature {
@@ -426,17 +602,13 @@ mod tests {
     fn a_signature_names_its_required_inputs() {
         let signature = EffectSignature {
             inputs: vec![
-                EffectInput {
-                    name: "sku".into(),
-                    data_type: Some(DataType::String),
-                    required: true,
-                },
-                EffectInput {
-                    name: "note".into(),
-                    data_type: None,
-                    required: false,
-                },
+                EffectInput::new("sku", Some(DataType::String), true),
+                EffectInput::new("note", None, false),
             ],
+            output: EffectType::object([
+                ("reserved", EffectType::boolean()),
+                ("count", EffectType::integer()),
+            ]),
         };
         let required: Vec<&str> = signature
             .required_inputs()
@@ -548,5 +720,71 @@ mod tests {
             json_err.to_string().contains("multiple clock effects"),
             "{json_err}"
         );
+    }
+
+    #[test]
+    fn effect_output_and_input_schemas_round_trip_and_reject_unknown_fields() {
+        let decls: EffectDeclarations = serde_json::from_value(json!([
+            {
+                "name": "http/http-request",
+                "imports": {"call": {"module": "effects", "name": "http.request"}},
+                "signature": {
+                    "inputs": [
+                        {"name": "url", "dataType": "string", "required": true},
+                        {"name": "method", "dataType": "string", "enumValues": ["GET", "POST"]}
+                    ],
+                    "output": {
+                        "type": "object",
+                        "fields": {
+                            "status_code": {"type": "integer"},
+                            "headers": {"type": "object"},
+                            "body": {"type": "any"},
+                            "success": {"type": "boolean"},
+                            "trace_id": {"type": "string", "nullable": true},
+                            "tags": {"type": "array", "items": {"type": "string"}}
+                        }
+                    }
+                }
+            },
+            {
+                "name": "wf/delay",
+                "imports": {"call": {"module": "effects", "name": "wf.delay"}},
+                "signature": {
+                    "inputs": [{"name": "durationMs", "dataType": "integer", "required": true}],
+                    "output": {"type": "null"}
+                }
+            }
+        ]))
+        .unwrap();
+
+        let http = decls.get("http", "http-request").unwrap();
+        assert_eq!(http.signature.output.kind, EffectTypeKind::Object);
+        let fields = http.signature.output.fields.as_ref().unwrap();
+        assert_eq!(fields["status_code"].kind, EffectTypeKind::Integer);
+        assert_eq!(fields["body"].kind, EffectTypeKind::Any);
+        assert!(fields["trace_id"].nullable);
+        assert_eq!(
+            http.signature
+                .input("method")
+                .unwrap()
+                .enum_values
+                .as_deref(),
+            Some(&["GET".to_string(), "POST".to_string()][..])
+        );
+        assert_eq!(
+            decls.get("wf", "delay").unwrap().signature.output.kind,
+            EffectTypeKind::Null
+        );
+
+        let written = serde_json::to_value(&decls).unwrap();
+        let read_back: EffectDeclarations = serde_json::from_value(written).unwrap();
+        assert_eq!(read_back, decls);
+
+        let bad_output = json!([{
+            "name": "http/get",
+            "imports": {"call": {"module": "effects", "name": "x"}},
+            "signature": {"output": {"type": "object", "bogus": 1}}
+        }]);
+        assert!(serde_json::from_value::<EffectDeclarations>(bad_output).is_err());
     }
 }

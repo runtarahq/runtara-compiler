@@ -12,9 +12,12 @@
 pub mod boundary_lints;
 pub mod dataflow;
 pub mod format;
+pub mod horizon_lints;
 pub mod notes;
 pub mod reference;
 pub mod splice;
+pub(crate) mod suggest;
+pub(crate) mod types;
 pub mod validate;
 
 #[cfg(test)]
@@ -31,6 +34,7 @@ pub use format::{
     format_expr, format_expr_in_workflow, format_spanned_expr_in_workflow, format_workflow,
     format_workflow_helper,
 };
+pub use horizon_lints::horizon_lints;
 pub use notes::ResolvedRun;
 pub use reference::language_reference;
 pub use runtara_lisp::FormKind;

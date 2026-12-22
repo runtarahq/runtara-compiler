@@ -1031,6 +1031,7 @@ dependencies = [
  "runtara-lisp-rt",
  "runtara-plug-durable",
  "runtara-test-host",
+ "serde",
  "serde_json",
  "sha2",
  "wasm-encoder 0.247.0",

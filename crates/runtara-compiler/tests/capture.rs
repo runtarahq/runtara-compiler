@@ -333,6 +333,27 @@ fn a_run_that_ends_takes_nothing() {
 }
 
 #[test]
+fn a_discarded_sequential_mapping_form_elides_its_results_buffer() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (let [_ (mapv (fn [id] (store/get-order {:id id})) (:ids data))]
+             :done))",
+        json!({"ids": [4, 5, 6]}),
+        &[
+            ("store/get-order", Answer::Value(json!({"total": 40}))),
+            ("store/get-order", not_yet()),
+        ],
+    );
+    assert_eq!(
+        live,
+        Some(vec![Live::EachItems, Live::Let(Some("id".into()))]),
+        "discarded sequential mapv must not capture EachResults"
+    );
+    assert_eq!(values(&taken), vec![json!([4, 5, 6]), json!(5)]);
+    assert_eq!(taken["path"], json!([1]));
+}
+
+#[test]
 fn every_site_outside_a_parallel_form_has_a_live_map() {
     let compiled = compile(
         "(defn run [data]

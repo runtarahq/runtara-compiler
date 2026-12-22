@@ -214,18 +214,20 @@ pub enum Term {
     },
     EachInit {
         depth: u32,
-        count_slot: SlotId,
+        items_slot: SlotId,
+        count_slot: Option<SlotId>,
         body_pc: StateId,
         done_pc: StateId,
     },
     EachNext {
         depth: u32,
-        count_slot: SlotId,
+        items_slot: SlotId,
+        count_slot: Option<SlotId>,
         body_pc: StateId,
         done_pc: StateId,
     },
     EachExitErr {
-        buf: BufferId,
+        buf: Option<BufferId>,
         depth: u32,
         next_err: Option<StateId>,
     },
@@ -2464,10 +2466,17 @@ impl<'d> LowerCtx<'d> {
             };
         }
 
-        // Sequential Each
+        // Sequential Each. When the enclosing step's result is provably discarded
+        // (`result_used == false`), elide the result buffer so snapshots stay O(1).
+        let discard_results = !self.tables.groups[owner as usize].result_used;
         let items_slot = bctx.alloc_slot(Live::EachItems);
-        let count_slot = bctx.alloc_slot(Live::Let(None));
-        let buf = bctx.alloc_buffer();
+        let buffered = if discard_results {
+            None
+        } else {
+            let count_slot = bctx.alloc_slot(Live::Let(None));
+            let buf = bctx.alloc_buffer();
+            Some((buf, count_slot))
+        };
         let item_slot = bctx.alloc_slot(Live::Let((item != "_").then(|| item.to_string())));
         let index_slot = index
             .filter(|n| *n != "_")
@@ -2481,37 +2490,54 @@ impl<'d> LowerCtx<'d> {
                 dst: items_slot,
             },
         );
-        bctx.push_op(
-            cur,
-            PureOp::InitEachBuffer {
-                buf,
-                items_slot,
-                count_dst: count_slot,
-            },
-        );
+        if let Some((buf, count_slot)) = buffered {
+            bctx.push_op(
+                cur,
+                PureOp::InitEachBuffer {
+                    buf,
+                    items_slot,
+                    count_dst: count_slot,
+                },
+            );
+        }
 
         let done_pc = bctx.alloc_block_cur(outer_err_pc);
-        bctx.push_op(
-            done_pc,
-            PureOp::EachFinish {
-                buf,
-                count_slot,
-                dst,
-            },
-        );
+        if let Some((buf, count_slot)) = buffered {
+            bctx.push_op(
+                done_pc,
+                PureOp::EachFinish {
+                    buf,
+                    count_slot,
+                    dst,
+                },
+            );
+        } else {
+            bctx.push_op(
+                done_pc,
+                PureOp::EvalPure {
+                    dst,
+                    reads: Vec::new(),
+                    expr: Box::new(GExpr::Lit { value: Value::Null }),
+                    bound_locals: Vec::new(),
+                    fail_ids: Vec::new(),
+                },
+            );
+        }
 
         bctx.enter_path(Entry::Pass(owner));
-        bctx.active_buffers.push(BufferLive {
-            buf,
-            items_slot,
-            count_slot,
-            at_depth: depth,
-        });
+        if let Some((buf, count_slot)) = buffered {
+            bctx.active_buffers.push(BufferLive {
+                buf,
+                items_slot,
+                count_slot,
+                at_depth: depth,
+            });
+        }
         let each_exit_err_pc = bctx.alloc_block_cur(outer_err_pc);
         bctx.set_term(
             each_exit_err_pc,
             Term::EachExitErr {
-                buf,
+                buf: buffered.map(|(buf, _)| buf),
                 depth,
                 next_err: outer_err_pc,
             },
@@ -2521,7 +2547,8 @@ impl<'d> LowerCtx<'d> {
             cur,
             Term::EachInit {
                 depth,
-                count_slot,
+                items_slot,
+                count_slot: buffered.map(|(_, count_slot)| count_slot),
                 body_pc,
                 done_pc,
             },
@@ -2546,24 +2573,29 @@ impl<'d> LowerCtx<'d> {
         }
         let body_res = self.lower_tail(bctx, body, body_pc, Some(each_exit_err_pc));
         bctx.bound.truncate(saved_bound);
-        bctx.active_buffers.pop();
+        if buffered.is_some() {
+            bctx.active_buffers.pop();
+        }
         bctx.leave_path();
 
         match body_res {
             TailResult::Value { slot, block } => {
-                bctx.push_op(
-                    block,
-                    PureOp::EachStoreResult {
-                        buf,
-                        depth,
-                        val_slot: slot,
-                    },
-                );
+                if let Some((buf, _)) = buffered {
+                    bctx.push_op(
+                        block,
+                        PureOp::EachStoreResult {
+                            buf,
+                            depth,
+                            val_slot: slot,
+                        },
+                    );
+                }
                 bctx.set_term(
                     block,
                     Term::EachNext {
                         depth,
-                        count_slot,
+                        items_slot,
+                        count_slot: buffered.map(|(_, count_slot)| count_slot),
                         body_pc,
                         done_pc,
                     },
@@ -2990,8 +3022,21 @@ fn term_reads(term: &Term) -> Vec<SlotId> {
         | Term::Catch { .. } => Vec::new(),
         Term::Branch { cond, .. } => vec![*cond],
         Term::BranchIfZero { val, .. } => vec![*val],
-        Term::EachInit { count_slot, .. } | Term::EachNext { count_slot, .. } => {
-            vec![*count_slot]
+        Term::EachInit {
+            items_slot,
+            count_slot,
+            ..
+        }
+        | Term::EachNext {
+            items_slot,
+            count_slot,
+            ..
+        } => {
+            let mut out = vec![*items_slot];
+            if let Some(c) = count_slot {
+                out.push(*c);
+            }
+            out
         }
         Term::Effect {
             input_slot,
@@ -3488,12 +3533,12 @@ fn verify_branch(
                 }
                 PureOp::EachBindItem { depth, .. } => {
                     if (*depth as usize) >= blk.path_entries.len()
-                        || !active_bufs.values().any(|&d| d == *depth)
+                        || !matches!(blk.path_entries[*depth as usize], Entry::Pass(_))
                     {
                         return Err(err(
                             Some(bid),
                             Some(pc),
-                            format!("EachBindItem at depth {depth} has no active buffer"),
+                            format!("EachBindItem at depth {depth} has no active pass entry"),
                         ));
                     }
                 }
@@ -3810,15 +3855,23 @@ fn verify_branch(
             }
             Term::EachInit {
                 depth,
+                items_slot,
+                count_slot,
                 body_pc,
                 done_pc,
-                ..
             } => {
                 if *depth as usize != blk.path_entries.len() {
                     return Err(err(
                         Some(bid),
                         Some(pc),
                         "EachInit depth != path_entries.len()",
+                    ));
+                }
+                if *items_slot >= branch.num_slots || !avail.contains(items_slot) {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        format!("EachInit items_slot {items_slot} unavailable"),
                     ));
                 }
                 let owner = if program.has_plug {
@@ -3842,8 +3895,16 @@ fn verify_branch(
                         }
                     }
                 };
-                if !cur_bufs.iter().any(|&(_, d)| d == *depth) {
+                let has_buf = cur_bufs.iter().any(|&(_, d)| d == *depth);
+                if count_slot.is_some() && !has_buf {
                     return Err(err(Some(bid), Some(pc), "EachInit has no buffer at depth"));
+                }
+                if count_slot.is_none() && has_buf {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        "bufferless EachInit has unexpected active buffer at depth",
+                    ));
                 }
                 let mut next_path = blk.path_entries.clone();
                 next_path.push(Entry::Pass(owner));
@@ -3871,17 +3932,33 @@ fn verify_branch(
             }
             Term::EachNext {
                 depth,
+                items_slot,
+                count_slot,
                 body_pc,
                 done_pc,
-                ..
             } => {
                 if (*depth as usize) + 1 != blk.path_entries.len()
                     || !matches!(blk.path_entries[*depth as usize], Entry::Pass(_))
                 {
                     return Err(err(Some(bid), Some(pc), "EachNext depth invalid"));
                 }
-                if !cur_bufs.iter().any(|&(_, d)| d == *depth) {
+                if *items_slot >= branch.num_slots || !avail.contains(items_slot) {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        format!("EachNext items_slot {items_slot} unavailable"),
+                    ));
+                }
+                let has_buf = cur_bufs.iter().any(|&(_, d)| d == *depth);
+                if count_slot.is_some() && !has_buf {
                     return Err(err(Some(bid), Some(pc), "EachNext has no buffer at depth"));
+                }
+                if count_slot.is_none() && has_buf {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        "bufferless EachNext has unexpected active buffer at depth",
+                    ));
                 }
                 check_edge(
                     *body_pc,
@@ -3916,19 +3993,33 @@ fn verify_branch(
                 {
                     return Err(err(Some(bid), Some(pc), "EachExitErr depth invalid"));
                 }
-                if active_bufs.get(buf) != Some(depth) {
-                    return Err(err(
-                        Some(bid),
-                        Some(pc),
-                        "EachExitErr buffer not active at depth",
-                    ));
-                }
+                let popped_bufs: Vec<_> = match buf {
+                    Some(buf) => {
+                        if active_bufs.get(buf) != Some(depth) {
+                            return Err(err(
+                                Some(bid),
+                                Some(pc),
+                                "EachExitErr buffer not active at depth",
+                            ));
+                        }
+                        cur_bufs
+                            .iter()
+                            .copied()
+                            .filter(|&(b, _)| b != *buf)
+                            .collect()
+                    }
+                    None => {
+                        if cur_bufs.iter().any(|&(_, d)| d == *depth) {
+                            return Err(err(
+                                Some(bid),
+                                Some(pc),
+                                "bufferless EachExitErr has unexpected active buffer at depth",
+                            ));
+                        }
+                        cur_bufs.clone()
+                    }
+                };
                 let popped_path = &blk.path_entries[..blk.path_entries.len() - 1];
-                let popped_bufs: Vec<_> = cur_bufs
-                    .iter()
-                    .copied()
-                    .filter(|&(b, _)| b != *buf)
-                    .collect();
                 check_err_target(
                     *next_err,
                     &blk.open_groups,
