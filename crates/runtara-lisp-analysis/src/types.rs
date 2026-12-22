@@ -44,7 +44,7 @@ pub(crate) enum StaticType {
         /// `Some` = closed/known schema fields.
         fields: Option<BTreeMap<String, ObjectField>>,
         /// Whether this object is the workflow's root `:inputs` (`data`), so unknown-field
-        /// reads report `W082` rather than `W085`.
+        /// reads report `E029` rather than `E031`.
         is_workflow_inputs: bool,
     },
     /// Value may be `nil` or the inner non-null type.
@@ -439,7 +439,7 @@ fn condition_satisfied_by(cond: &Value, fact: &FieldFact) -> bool {
 }
 
 /// Run cross-step flow-sensitive type and schema checking over `wf`, returning any
-/// diagnostics (`W078`, `W079`, `E025`, `W081`, `W082`, `W083`, `W085`, `W086`, `W087`).
+/// diagnostics (`E025`–`E033`, `W083`).
 pub(crate) fn check_workflow_types(
     wf: &LispWorkflow,
     options: &ValidationOptions<'_>,
@@ -512,8 +512,8 @@ pub(crate) fn check_workflow_types(
                 let default_ty = defaults.get(k).map(|d| checker.infer(d, &env));
                 if !wf.inputs.is_empty() && !wf.inputs.contains_key(k) {
                     let suggestions = suggest(k, wf.inputs.keys().map(String::as_str));
-                    let mut diag = Diagnostic::warning(
-                        "W082",
+                    let mut diag = Diagnostic::error(
+                        "E029",
                         format!("The workflow input `{k}` is not declared in `:inputs`"),
                         wf.run_params.span,
                     )
@@ -604,7 +604,7 @@ fn build_variables_type(wf: &LispWorkflow) -> StaticType {
             )
         })
         .collect();
-    // Variables may also include runtime variables, so keep lookup open for W085 (L043 already
+    // Variables may also include runtime variables, so keep lookup open for E031 (L043 already
     // reports undeclared variables in `validate.rs`).
     StaticType::Object {
         fields: Some(fields),
@@ -1185,8 +1185,8 @@ impl<'a> TypeChecker<'a> {
                     if self.emit && check_unknown {
                         let suggestions = suggest(key, fields.keys().map(String::as_str));
                         if *is_workflow_inputs {
-                            let mut diag = Diagnostic::warning(
-                                "W082",
+                            let mut diag = Diagnostic::error(
+                                "E029",
                                 format!("The workflow input `{key}` is not declared in `:inputs`"),
                                 span,
                             )
@@ -1200,8 +1200,8 @@ impl<'a> TypeChecker<'a> {
                             }
                             self.diagnostics.push(diag);
                         } else {
-                            let mut diag = Diagnostic::warning(
-                                "W085",
+                            let mut diag = Diagnostic::error(
+                                "E031",
                                 format!("Field `:{key}` does not exist on this object"),
                                 span,
                             )
@@ -1229,7 +1229,7 @@ impl<'a> TypeChecker<'a> {
                         format!("Reading `:{key}` on a `{kind}` value always evaluates to `nil`")
                     };
                     self.diagnostics.push(
-                        Diagnostic::warning("W085", msg, span)
+                        Diagnostic::error("E031", msg, span)
                             .with_param("field", key)
                             .with_param("targetType", kind),
                     );
@@ -1661,13 +1661,13 @@ impl<'a> TypeChecker<'a> {
 
             for (key_spanned, val_spanned) in entries {
                 let key = key_spanned.node.as_str();
-                // 1. Misplaced step metadata option inside input map (`W079`).
+                // 1. Misplaced step metadata option inside input map (`E027`).
                 if let Some(canonical_opt) =
                     misplaced_metadata_option(key, consumed_options, has_declared_inputs, effect)
                 {
                     self.diagnostics.push(
-                        Diagnostic::warning(
-                            "W079",
+                        Diagnostic::error(
+                            "E027",
                             format!(
                                 "`:{key}` is inside the input map of `{}/{}`, not in step metadata `^{{...}}`",
                                 call.invoke_alias, call.member
@@ -1685,12 +1685,12 @@ impl<'a> TypeChecker<'a> {
                     continue;
                 }
 
-                // 2. Unknown input key (`W078`).
+                // 2. Unknown input key (`E026`).
                 let Some(declared_input) = effect.signature.input(key) else {
                     if has_declared_inputs {
                         let suggestions = suggest(key, input_names.iter().copied());
-                        let mut diag = Diagnostic::warning(
-                            "W078",
+                        let mut diag = Diagnostic::error(
+                            "E026",
                             format!(
                                 "`{}/{}` has no declared input named `{key}`",
                                 call.invoke_alias, call.member
@@ -1710,7 +1710,7 @@ impl<'a> TypeChecker<'a> {
                     continue;
                 };
 
-                // 3. Value checks: static nil (`E025`), type/enum mismatch (`W081`), nullable (`W086`).
+                // 3. Value checks: static nil (`E025`), type/enum mismatch (`E028`), nullable (`E032`).
                 let prev_emit = self.emit;
                 self.emit = false;
                 let val_ty = self.infer(val_spanned, env);
@@ -1757,11 +1757,11 @@ impl<'a> TypeChecker<'a> {
             return;
         }
 
-        // Potentially-nil (`Nullable`) value passed unguarded to required input -> `W086`.
+        // Potentially-nil (`Nullable`) value passed unguarded to required input -> `E032`.
         if declared.required && val_ty.is_nullable() {
             let binding_name = expr_binding_hint(&val_expr.node);
-            let mut diag = Diagnostic::warning(
-                "W086",
+            let mut diag = Diagnostic::error(
+                "E032",
                 format!(
                     "`{}/{}` requires `{}` to be non-nil, but this value may be `nil`",
                     call.invoke_alias, call.member, declared.name
@@ -1797,8 +1797,8 @@ impl<'a> TypeChecker<'a> {
         {
             let suggestions = suggest(lit, allowed.iter().map(String::as_str));
             let expected = format!("one of {}", allowed.join(", "));
-            let mut diag = Diagnostic::warning(
-                "W081",
+            let mut diag = Diagnostic::error(
+                "E028",
                 format!(
                     "Input `{}` of `{}/{}` expects {expected}, and is given `\"{lit}\"`",
                     declared.name, call.invoke_alias, call.member
@@ -1819,14 +1819,14 @@ impl<'a> TypeChecker<'a> {
             return;
         }
 
-        // Schema or DataType compatibility check (`W081`).
+        // Schema or DataType compatibility check (`E028`).
         if let Some(schema) = &declared.schema {
             if !val_ty.compatible_with_effect_type(schema) {
                 let expected = schema.kind.as_str();
                 let found = val_ty.display_name();
                 self.diagnostics.push(
-                    Diagnostic::warning(
-                        "W081",
+                    Diagnostic::error(
+                        "E028",
                         format!(
                             "Input `{}` of `{}/{}` expects `{expected}`, and is given `{found}`",
                             declared.name, call.invoke_alias, call.member
@@ -1845,8 +1845,8 @@ impl<'a> TypeChecker<'a> {
             let expected = expected_dt.as_str();
             let found = val_ty.display_name();
             self.diagnostics.push(
-                Diagnostic::warning(
-                    "W081",
+                Diagnostic::error(
+                    "E028",
                     format!(
                         "Input `{}` of `{}/{}` expects `{expected}`, and is given `{found}`",
                         declared.name, call.invoke_alias, call.member
@@ -1897,8 +1897,8 @@ impl<'a> TypeChecker<'a> {
                 covered.insert(lit_str.to_string());
             } else {
                 let suggestions = suggest(lit_str, allowed.iter().map(String::as_str));
-                let mut diag = Diagnostic::warning(
-                    "W087",
+                let mut diag = Diagnostic::error(
+                    "E033",
                     format!(
                         "Case arm `{lit_str}` cannot match enum values ({})",
                         allowed.join(", ")
@@ -1921,8 +1921,8 @@ impl<'a> TypeChecker<'a> {
                 .collect();
             if !missing.is_empty() {
                 self.diagnostics.push(
-                    Diagnostic::warning(
-                        "W087",
+                    Diagnostic::error(
+                        "E033",
                         format!(
                             "`case` does not handle enum value(s): {}",
                             missing.join(", ")
@@ -1954,12 +1954,12 @@ impl<'a> TypeChecker<'a> {
                 fields: Some(actual),
                 ..
             } => {
-                // 1. Missing required output keys.
+                // 1. Missing required output keys (`E030`).
                 for (name, schema) in &self.wf.outputs {
                     if schema.required && !actual.contains_key(name) {
                         self.diagnostics.push(
-                            Diagnostic::warning(
-                                "W083",
+                            Diagnostic::error(
+                                "E030",
                                 format!(
                                     "Workflow output is missing declared required key `:{name}`"
                                 ),
@@ -1970,7 +1970,7 @@ impl<'a> TypeChecker<'a> {
                         );
                     }
                 }
-                // 2. Type mismatches & unknown keys.
+                // 2. Type mismatches (`E030`) & extra undeclared keys (`W083` warning).
                 let declared_keys: Vec<&str> = self.wf.outputs.keys().map(String::as_str).collect();
                 for (key, actual_field) in actual {
                     let Some(schema) = self.wf.outputs.get(key) else {
@@ -1997,8 +1997,8 @@ impl<'a> TypeChecker<'a> {
                         let expected = schema.field_type.as_str();
                         let found = actual_field.ty.display_name();
                         self.diagnostics.push(
-                            Diagnostic::warning(
-                                "W083",
+                            Diagnostic::error(
+                                "E030",
                                 format!(
                                     "Workflow output `:{key}` expects `{expected}`, and returns `{found}`"
                                 ),
@@ -2014,8 +2014,8 @@ impl<'a> TypeChecker<'a> {
             }
             other => {
                 self.diagnostics.push(
-                    Diagnostic::warning(
-                        "W083",
+                    Diagnostic::error(
+                        "E030",
                         format!(
                             "Workflow declares `:outputs` fields, but returns `{}` instead of a map",
                             other.display_name()
@@ -2246,6 +2246,9 @@ fn widen_for_loop(ty: StaticType) -> StaticType {
         StaticType::Null => StaticType::Any,
         StaticType::String { .. } => StaticType::string(),
         StaticType::Nullable(inner) => StaticType::nullable(widen_for_loop(*inner)),
+        StaticType::Array { items } => StaticType::Array {
+            items: Box::new(widen_for_loop(*items)),
+        },
         StaticType::Object { .. } => StaticType::open_object(),
         other => other,
     }

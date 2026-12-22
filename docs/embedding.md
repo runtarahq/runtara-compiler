@@ -76,7 +76,7 @@ embedder's. The embedder declares every effect a workflow may call
   (`EffectType`: `"any"`, `"null"`, primitives, `"array"` with `items`,
   `"object"` with optional known `fields`, `nullable`, and `enumValues`;
   defaults to `"any"` when omitted in JSON). Used by `runtara-lisp-analysis`
-  for cross-step field/type/nullability/enum checking (`W081`, `W085`–`W087`);
+  for cross-step field/type/nullability/enum checking (`E028`, `E031`–`E033`);
   not written into Wasm tables and does not affect `Description::build`;
 - `starts_run`: read by validation (`runtara-lisp-analysis`), not by the
   compiler.
@@ -217,8 +217,9 @@ Validation leaves `nodeId` empty, on the diagnostic and on each related
 place: which construct a canvas shows at a span is the canvas's to say.
 
 Beyond default validation (which includes cross-step schema/occurrence
-typing, misplaced step-option detection `W079`, unknown input/field checks
-`W078`/`W082`/`W085`, and workflow `:outputs` checks `W083`), two additive
+typing, misplaced step-option detection `E027`, unknown input/field checks
+`E026`/`E029`/`E031`, strict workflow `:outputs` checks `E030` plus extra-key
+warning `W083`), two additive
 static analyses are available:
 
 - **Event-Horizon & snapshot lints**: enable

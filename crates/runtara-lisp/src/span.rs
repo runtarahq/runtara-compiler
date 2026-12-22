@@ -265,6 +265,17 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     ("E023", &["effect", "takes", "given"]),
     ("E024", &["effect"]),
     ("E025", &["effect", "input"]),
+    ("E026", &["effect", "input", "didYouMean"]),
+    ("E027", &["effect", "option"]),
+    (
+        "E028",
+        &["effect", "input", "expected", "found", "didYouMean"],
+    ),
+    ("E029", &["field", "path", "didYouMean"]),
+    ("E030", &["field", "reason", "expected", "found"]),
+    ("E031", &["field", "targetType", "didYouMean"]),
+    ("E032", &["effect", "input", "binding"]),
+    ("E033", &["value", "allowed", "didYouMean"]),
     ("E137", &["variable"]),
     ("E147", &["what", "value"]),
     ("E150", &["variable", "type"]),
@@ -275,22 +286,9 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     ("L033", &["branch"]),
     ("L042", &["field", "what"]),
     ("L043", &["variable", "didYouMean"]),
-    // Effect / schema & cross-step type warnings.
-    ("W078", &["effect", "input", "didYouMean"]),
-    ("W079", &["effect", "option"]),
-    (
-        "W081",
-        &["effect", "input", "expected", "found", "didYouMean"],
-    ),
-    ("W082", &["field", "path", "didYouMean"]),
-    (
-        "W083",
-        &["field", "reason", "expected", "found", "didYouMean"],
-    ),
+    // Output & Event-Horizon / snapshot warnings.
+    ("W083", &["field", "reason", "didYouMean"]),
     ("W084", &[]),
-    ("W085", &["field", "targetType", "didYouMean"]),
-    ("W086", &["effect", "input", "binding"]),
-    ("W087", &["value", "allowed", "didYouMean"]),
     // Event-Horizon & snapshot advisory lints.
     ("W099", &["future"]),
     ("W101", &["binding", "op"]),

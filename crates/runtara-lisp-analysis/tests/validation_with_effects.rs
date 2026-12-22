@@ -4,7 +4,7 @@
 //! written by hand and the options an embedder supplies.
 
 use runtara_lisp::effect::EffectDeclarations;
-use runtara_lisp::span::Diagnostic;
+use runtara_lisp::span::{Diagnostic, DiagnosticSeverity};
 use runtara_lisp_analysis::{
     ValidationOptions, parse_workflow, validate_workflow, validate_workflow_with,
 };
@@ -358,7 +358,7 @@ fn a_function_given_to_a_call_is_an_embedder_s_form_or_an_error() {
         "(let [o ^{:max-retries 2} (store/get-order {:wrong 1})] o)",
     );
     let found = validate_workflow_with(&parse_workflow(&bad_retried).unwrap(), &options);
-    assert_eq!(codes(&found), ["E022", "W078"], "{found:#?}");
+    assert_eq!(codes(&found), ["E022", "E026"], "{found:#?}");
 
     let undeclared_retried = workflow(
         "[store :as store]",
@@ -564,16 +564,17 @@ fn fuzzy_did_you_mean_suggestions_cover_effects_inputs_vars_and_fields() {
     let e021 = diags.iter().find(|d| d.code == "E021").unwrap();
     assert_eq!(e021.params["didYouMean"], json!(["get-order"]));
 
-    // Unknown effect input with camelCase vs snake_case -> W078 with didYouMean
+    // Unknown effect input with camelCase vs snake_case -> E026 (Error) with didYouMean
     let key_typo = workflow(
         "[billing :as billing]",
         "{:name \"x\"}",
         "(billing/charge {:orderId \"1\" :amount 10 :card_number \"4242\"})",
     );
     let diags = validate_workflow(&parse_workflow(&key_typo).unwrap(), Some(&decls));
-    let w078 = diags.iter().find(|d| d.code == "W078").unwrap();
-    assert_eq!(w078.params["input"], json!("orderId"));
-    assert_eq!(w078.params["didYouMean"], json!(["order_id"]));
+    let e026 = diags.iter().find(|d| d.code == "E026").unwrap();
+    assert_eq!(e026.severity, DiagnosticSeverity::Error);
+    assert_eq!(e026.params["input"], json!("orderId"));
+    assert_eq!(e026.params["didYouMean"], json!(["order_id"]));
 
     // Unbound variable -> L031 with didYouMean
     let var_typo = workflow(
@@ -610,21 +611,21 @@ fn misplaced_step_metadata_and_static_nil_required_inputs_are_caught() {
         ..ValidationOptions::default()
     };
 
-    // `:timeout-ms`, `:id`, and form-consumed `:max-retries` inside input map -> W079
+    // `:timeout-ms`, `:id`, and form-consumed `:max-retries` inside input map -> E027 (Error)
     let misplaced = workflow(
         "[billing :as billing]",
         "{:name \"x\"}",
         "(billing/charge {:order_id \"1\" :amount 10 :card_number \"4242\" :id \"step1\" :timeout-ms 500 :max-retries 3})",
     );
     let diags = validate_workflow_with(&parse_workflow(&misplaced).unwrap(), &options);
-    let w079: Vec<&str> = diags
+    let e027: Vec<&str> = diags
         .iter()
-        .filter(|d| d.code == "W079")
+        .filter(|d| d.code == "E027" && d.severity == DiagnosticSeverity::Error)
         .map(|d| d.params["option"].as_str().unwrap())
         .collect();
-    assert_eq!(w079, vec!["id", "timeout-ms", "max-retries"], "{diags:#?}");
+    assert_eq!(e027, vec!["id", "timeout-ms", "max-retries"], "{diags:#?}");
 
-    // Legitimately declared `:id` input on `store/get-order` must NOT trigger W079.
+    // Legitimately declared `:id` input on `store/get-order` must NOT trigger E027.
     let legit_id = workflow(
         "[store :as store]",
         "{:name \"x\"}",
@@ -650,8 +651,8 @@ fn misplaced_step_metadata_and_static_nil_required_inputs_are_caught() {
 fn cross_step_output_schemas_and_occurrence_narrowing_catch_real_bugs_without_false_positives() {
     let decls = typed_effects();
 
-    // 1. HttpResponse: `(:status resp)` typo -> W085 suggesting `status_code`, while `(:body resp)`
-    //    is `Any` and `(:headers resp)` is open object (zero warnings on arbitrary sub-fields!).
+    // 1. HttpResponse: `(:status resp)` typo -> E031 suggesting `status_code`, while `(:body resp)`
+    //    is `Any` and `(:headers resp)` is open object (zero diagnostics on arbitrary sub-fields!).
     let http_src = workflow(
         "[http :as http]",
         "{:name \"x\"}",
@@ -661,31 +662,34 @@ fn cross_step_output_schemas_and_occurrence_narrowing_catch_real_bugs_without_fa
             :payload (:anything (:body resp))})",
     );
     let diags = validate_workflow(&parse_workflow(&http_src).unwrap(), Some(&decls));
-    assert_eq!(codes(&diags), ["W085"], "{diags:#?}");
+    assert_eq!(codes(&diags), ["E031"], "{diags:#?}");
+    assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
     assert_eq!(diags[0].params["field"], json!("status"));
     assert_eq!(diags[0].params["didYouMean"], json!(["status_code"]));
 
-    // 2. Enum input typo -> W081 with didYouMean.
+    // 2. Enum input typo -> E028 with didYouMean.
     let bad_method = workflow(
         "[http :as http]",
         "{:name \"x\"}",
         "(http/http-request {:url \"https://example.com\" :method \"GOT\"})",
     );
     let diags = validate_workflow(&parse_workflow(&bad_method).unwrap(), Some(&decls));
-    assert_eq!(codes(&diags), ["W081"], "{diags:#?}");
+    assert_eq!(codes(&diags), ["E028"], "{diags:#?}");
+    assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
     assert_eq!(diags[0].params["didYouMean"], json!(["GET"]));
 
-    // 3. Reading field off `Null` (void) effect -> W085.
+    // 3. Reading field off `Null` (void) effect -> E031.
     let void_read = workflow(
         "[wf :as wf]",
         "{:name \"x\"}",
         "(let [d (wf/delay 100)] (:elapsed d))",
     );
     let diags = validate_workflow(&parse_workflow(&void_read).unwrap(), Some(&decls));
-    assert_eq!(codes(&diags), ["W085"], "{diags:#?}");
+    assert_eq!(codes(&diags), ["E031"], "{diags:#?}");
+    assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
     assert_eq!(diags[0].params["targetType"], json!("null"));
 
-    // 4. Cross-step type mismatch (string `currency` passed to number `amount`) -> W081.
+    // 4. Cross-step type mismatch (string `currency` passed to number `amount`) -> E028.
     let cross_mismatch = workflow(
         "[store :as store] [billing :as billing]",
         "{:name \"x\"}",
@@ -693,11 +697,12 @@ fn cross_step_output_schemas_and_occurrence_narrowing_catch_real_bugs_without_fa
            (billing/charge {:order_id (:id order) :amount (:currency order) :card_number \"4242\"}))",
     );
     let diags = validate_workflow(&parse_workflow(&cross_mismatch).unwrap(), Some(&decls));
-    assert_eq!(codes(&diags), ["W081"], "{diags:#?}");
+    assert_eq!(codes(&diags), ["E028"], "{diags:#?}");
+    assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
     assert_eq!(diags[0].params["expected"], json!("number"));
     assert_eq!(diags[0].params["found"], json!("string"));
 
-    // 5. Nullable output field passed unguarded -> W086; guarded with `when-let` / `or` -> clean!
+    // 5. Nullable output field passed unguarded -> E032; guarded with `when-let` / `or` -> clean!
     let unguarded = workflow(
         "[store :as store]",
         "{:name \"x\"}",
@@ -705,7 +710,8 @@ fn cross_step_output_schemas_and_occurrence_narrowing_catch_real_bugs_without_fa
            (store/get-order {:id (:note order)}))",
     );
     let diags = validate_workflow(&parse_workflow(&unguarded).unwrap(), Some(&decls));
-    assert_eq!(codes(&diags), ["W086"], "{diags:#?}");
+    assert_eq!(codes(&diags), ["E032"], "{diags:#?}");
+    assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
 
     let guarded = workflow(
         "[store :as store]",
@@ -738,9 +744,11 @@ fn cross_step_output_schemas_and_occurrence_narrowing_catch_real_bugs_without_fa
         "(billing/charge {:order_id \"1\" :amount 10 :card_number (:cardNumber data)})",
     );
     let diags = validate_workflow(&parse_workflow(&unguarded_card).unwrap(), Some(&decls));
-    assert_eq!(codes(&diags), ["W086"], "{diags:#?}");
+    assert_eq!(codes(&diags), ["E032"], "{diags:#?}");
+    assert_eq!(diags[0].severity, DiagnosticSeverity::Error);
 
-    // 7. Helper polymorphism + mapv item types + future deref + case enum check (W087).
+    // 7. Helper polymorphism + mapv item types + future deref + case enum check (E033) +
+    //    extra output key (W083 warning).
     let helper_and_case = "(ns t (:require [store :as store]))
 (def config
   {:name \"ok\"
@@ -759,15 +767,15 @@ fn cross_step_output_schemas_and_occurrence_narrowing_catch_real_bugs_without_fa
     {:total (:total order) :skus skus :extra label}))";
     let diags = validate_workflow(&parse_workflow(helper_and_case).unwrap(), Some(&decls));
     assert!(
-        diags
-            .iter()
-            .any(|d| d.code == "W087" && d.params.get("value") == Some(&json!("voidd"))),
+        diags.iter().any(|d| d.code == "E033"
+            && d.severity == DiagnosticSeverity::Error
+            && d.params.get("value") == Some(&json!("voidd"))),
         "{diags:#?}"
     );
     assert!(
-        diags
-            .iter()
-            .any(|d| d.code == "W083" && d.params.get("reason") == Some(&json!("unknown-key"))),
+        diags.iter().any(|d| d.code == "W083"
+            && d.severity == DiagnosticSeverity::Warning
+            && d.params.get("reason") == Some(&json!("unknown-key"))),
         "{diags:#?}"
     );
 }
@@ -787,19 +795,21 @@ fn workflow_inputs_and_outputs_schemas_detect_typos_and_mismatches() {
     );
     let diags = validate_workflow(&parse_workflow(&src).unwrap(), Some(&decls));
     assert!(
-        diags
-            .iter()
-            .any(|d| d.code == "W082" && d.params["didYouMean"] == json!(["orderId"])),
+        diags.iter().any(|d| d.code == "E029"
+            && d.severity == DiagnosticSeverity::Error
+            && d.params["didYouMean"] == json!(["orderId"])),
         "{diags:#?}"
     );
     assert!(
-        diags.iter().any(|d| d.code == "W083"
+        diags.iter().any(|d| d.code == "E030"
+            && d.severity == DiagnosticSeverity::Error
             && d.params["reason"] == json!("missing-required")
             && d.params["field"] == json!("ok")),
         "{diags:#?}"
     );
     assert!(
-        diags.iter().any(|d| d.code == "W083"
+        diags.iter().any(|d| d.code == "E030"
+            && d.severity == DiagnosticSeverity::Error
             && d.params["reason"] == json!("type-mismatch")
             && d.params["field"] == json!("total")),
         "{diags:#?}"

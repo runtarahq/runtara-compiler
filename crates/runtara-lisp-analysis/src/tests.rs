@@ -2695,8 +2695,8 @@ fn every_diagnostic_carries_only_the_params_listed_for_its_code() {
         check(vec![parse_workflow(bad).unwrap_err()]);
     }
 
-    // Exercise schema/type/suggestion diagnostics (E025, W078-W087) and horizon lints
-    // (W099, W101-W107) to confirm every emitted param key is listed in DIAGNOSTIC_PARAMS.
+    // Exercise schema/type/suggestion diagnostics (E025-E033, W083) and horizon lints
+    // (W084, W099, W101-W107) to confirm every emitted param key is listed in DIAGNOSTIC_PARAMS.
     let rich_effects: EffectDeclarations = serde_json::from_value(json!([
         {
             "name": "api/fetch",
@@ -2749,15 +2749,20 @@ fn every_diagnostic_carries_only_the_params_listed_for_its_code() {
                 assert!(listed(&d.code).contains(&key.as_str()), "{d:?}");
                 seen += 1;
             }
+            if d.code.starts_with('E') {
+                assert_eq!(d.severity, DiagnosticSeverity::Error, "{d:?}");
+            } else if d.code.starts_with('W') {
+                assert_eq!(d.severity, DiagnosticSeverity::Warning, "{d:?}");
+            }
             seen_codes.insert(d.code);
         }
     };
     for snippet in [
-        // E025, W078, W079, W081, W085, W086
+        // E025, E026, E027, E028, E031, E032, E033
         "(ns t (:require [api :as api])) (defn run [data] (api/fetch {:url nil :urll \"x\" :id \"bad\" :method \"PUT\" :count \"nan\" :payload {:nmae 1}}))",
         "(ns t (:require [api :as api])) (defn run [data] (let [res (api/fetch {:url \"https://x\"}) _ (+ 1 (:status_code res)) _ (case (:mode res) \"fastest\" 1) _ (str (:body res))] (api/fetch {:url (:body res)})))",
         "(ns t (:require [api :as api])) (defn run [data] (let [res (api/fetch {:url \"https://x\"})] (:foo (:statusCode res))))",
-        // W082, W083
+        // E029, E030, W083
         "(ns t) (def config {:inputs {:orderId {:type :string :required true}} :outputs {:done {:type :boolean :required true}}}) (defn run [data] (let [_ (:order_id data)] {:extra 1}))",
         // W084, W099, W101, W102, W103, W104, W105, W106, W107
         "(ns t (:require [api :as api])) (defn run [data] ^{:timeout-ms 1000} (loop [i 0] (if (< i 1) (let [_ (api/slow {})] (recur (inc i))) i)))",
@@ -2773,8 +2778,8 @@ fn every_diagnostic_carries_only_the_params_listed_for_its_code() {
         check_rich(snippet);
     }
     for required_code in [
-        "E025", "W078", "W079", "W081", "W082", "W083", "W084", "W085", "W086", "W087", "W099",
-        "W101", "W102", "W103", "W104", "W105", "W106", "W107",
+        "E025", "E026", "E027", "E028", "E029", "E030", "E031", "E032", "E033", "W083", "W084",
+        "W099", "W101", "W102", "W103", "W104", "W105", "W106", "W107",
     ] {
         assert!(
             seen_codes.contains(required_code),
