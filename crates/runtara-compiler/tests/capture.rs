@@ -354,6 +354,41 @@ fn a_discarded_sequential_mapping_form_elides_its_results_buffer() {
 }
 
 #[test]
+fn an_effect_result_only_read_by_keyword_fields_is_auto_narrowed_in_snapshots() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (let [order (store/get-order {:id 1})
+                 _     (wf/wait-for-signal)]
+             {:id (:id order) :total (:total order)}))",
+        json!({}),
+        &[
+            (
+                "store/get-order",
+                Answer::Value(json!({
+                    "id": "ord-9",
+                    "total": 99,
+                    "huge_blob": "x".repeat(4096)
+                })),
+            ),
+            ("runtara.core/wait-for-signal", not_yet()),
+        ],
+    );
+    assert_eq!(
+        live,
+        Some(vec![
+            Live::Let(Some("order:id".into())),
+            Live::Let(Some("order:total".into())),
+        ]),
+        "full `order` map should not be captured at the suspension"
+    );
+    assert_eq!(values(&taken), vec![json!("ord-9"), json!(99)]);
+    assert!(
+        !taken.to_string().contains("huge_blob"),
+        "snapshot must not contain unused fields: {taken}"
+    );
+}
+
+#[test]
 fn every_site_outside_a_parallel_form_has_a_live_map() {
     let compiled = compile(
         "(defn run [data]

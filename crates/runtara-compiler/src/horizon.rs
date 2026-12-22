@@ -976,9 +976,23 @@ mod tests {
             "{w101:#?}"
         );
 
-        // W103 on exact sm.rs live_in
-        let w103 = run_horizon(
+        // Automatic compiler field narrowing eliminates W103 for 2-arg static keyword reads on
+        // effect results...
+        let auto_narrowed = run_horizon(
             "(let [order (store/get-order {:id 1})
+                   _     (sync/log {:m 1})
+                   _     (mail/send {:m 2})]
+               (:id order))",
+        );
+        assert!(
+            !auto_narrowed.iter().any(|d| d.code == "W103"),
+            "compiler should auto-narrow `order`: {auto_narrowed:#?}"
+        );
+
+        // ...while non-auto-narrowed bindings (e.g. a pure binding or 3-arg `get` with default)
+        // still report W103 on exact sm.rs live_in.
+        let w103 = run_horizon(
+            "(let [order (assoc (:raw data) :tag \"x\")
                    _     (sync/log {:m 1})
                    _     (mail/send {:m 2})]
                (:id order))",
