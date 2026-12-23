@@ -96,6 +96,38 @@ pub fn parse_many_sexprs_with_comments(
     Ok((forms, comments))
 }
 
+/// Recovery S-expression parser: parses as many forms as possible, collecting multiple reader
+/// diagnostics (`L005`, `L006`, `L010`, `L011`) instead of stopping at the first error.
+pub fn parse_many_sexprs_recover(
+    src: &str,
+) -> (Vec<Spanned<SExpr>>, Vec<Comment>, Vec<Diagnostic>) {
+    let (tokens, comments) = match tokenize_with_comments(src) {
+        Ok(pair) => pair,
+        Err(diag) => return (Vec::new(), Vec::new(), vec![diag]),
+    };
+    let mut parser = SExprParser::new(tokens);
+    let mut forms = Vec::new();
+    let mut diagnostics = Vec::new();
+    while parser.peek().is_some() {
+        let before = parser.pos;
+        match parser.parse_one_recover(&mut diagnostics) {
+            Some(form) => forms.push(form),
+            None => {
+                if parser.pos == before {
+                    parser.bump();
+                }
+            }
+        }
+    }
+    if forms.is_empty() && diagnostics.is_empty() {
+        diagnostics.push(
+            Diagnostic::error("L005", "The source is empty", Span::new(0, 0, 1, 1))
+                .with_hint("a workflow starts with `(ns ...)` and has a `(defn run ...)`"),
+        );
+    }
+    (forms, comments, diagnostics)
+}
+
 fn parse_forms(tokens: Vec<Spanned<Token>>) -> Result<Vec<Spanned<SExpr>>, Diagnostic> {
     let mut parser = SExprParser::new(tokens);
     let mut forms = Vec::new();
@@ -347,6 +379,254 @@ impl SExprParser {
                 Some(_) => {
                     if let Some(expr) = self.parse_one()? {
                         items.push(expr);
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_one_recover(&mut self, diagnostics: &mut Vec<Diagnostic>) -> Option<Spanned<SExpr>> {
+        let tok = self.bump()?;
+        let span = tok.span;
+        if self.depth >= MAX_NESTING_DEPTH {
+            diagnostics.push(Diagnostic::error(
+                "L005",
+                "expression nesting exceeds maximum depth",
+                span,
+            ));
+            return None;
+        }
+        self.depth += 1;
+        let out = self.parse_token_recover(tok, diagnostics);
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_token_recover(
+        &mut self,
+        tok: Spanned<Token>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Option<Spanned<SExpr>> {
+        let span = tok.span;
+        let expr = match tok.node {
+            Token::Nil => Spanned::new(SExpr::Nil, span),
+            Token::Bool(b) => Spanned::new(SExpr::Bool(b), span),
+            Token::Int(n) => Spanned::new(SExpr::Int(n), span),
+            Token::BigInt(s) => Spanned::new(SExpr::BigInt(s), span),
+            Token::Float(n) => Spanned::new(SExpr::Float(n), span),
+            Token::Str(s) => Spanned::new(SExpr::Str(s), span),
+            Token::Regex(r) => Spanned::new(SExpr::Regex(r), span),
+            Token::Keyword(k) => Spanned::new(SExpr::Keyword(k), span),
+            Token::Symbol(s) => Spanned::new(SExpr::Symbol(s), span),
+            Token::AnonFnStart => {
+                if self.in_anon_fn {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "L010",
+                            "nested anonymous function shorthand `#(...)` is not allowed",
+                            span,
+                        )
+                        .with_hint("replace the inner `#(...)` with an explicit `(fn [x] ...)`"),
+                    );
+                    let _ =
+                        self.parse_delimited_recover(Token::RParen, span, "#(", ")", diagnostics);
+                    return Some(Spanned::new(SExpr::Nil, span));
+                }
+                self.in_anon_fn = true;
+                let (items, end_span) =
+                    self.parse_delimited_recover(Token::RParen, span, "#(", ")", diagnostics);
+                self.in_anon_fn = false;
+                let full_span = span.merge(end_span);
+                if items.is_empty() {
+                    diagnostics.push(Diagnostic::error(
+                        "L011",
+                        "empty anonymous function `#()` is not a valid expression",
+                        full_span,
+                    ));
+                    Spanned::new(SExpr::Nil, full_span)
+                } else {
+                    match expand_anon_fn(items, full_span) {
+                        Ok(expanded) => expanded,
+                        Err(d) => {
+                            diagnostics.push(d);
+                            Spanned::new(SExpr::Nil, full_span)
+                        }
+                    }
+                }
+            }
+            Token::Quote => {
+                let Some(inner) = self.parse_one_recover(diagnostics) else {
+                    diagnostics.push(Diagnostic::error(
+                        "L005",
+                        "expected a form after quote `'`",
+                        span,
+                    ));
+                    return Some(Spanned::new(SExpr::Nil, span));
+                };
+                let full_span = span.merge(inner.span);
+                Spanned::new(SExpr::Quote(Box::new(inner)), full_span)
+            }
+            Token::Deref => {
+                let Some(form) = self.parse_one_recover(diagnostics) else {
+                    diagnostics.push(Diagnostic::error("L005", "expected a form after `@`", span));
+                    return Some(Spanned::new(SExpr::Nil, span));
+                };
+                let full_span = span.merge(form.span);
+                Spanned::new(
+                    SExpr::List(vec![
+                        Spanned::new(SExpr::Symbol("deref".to_string()), span),
+                        form,
+                    ]),
+                    full_span,
+                )
+            }
+            Token::Meta => {
+                let Some(meta) = self.parse_one_recover(diagnostics) else {
+                    diagnostics.push(Diagnostic::error(
+                        "L005",
+                        "expected metadata after `^`",
+                        span,
+                    ));
+                    return Some(Spanned::new(SExpr::Nil, span));
+                };
+                let Some(form) = self.parse_one_recover(diagnostics) else {
+                    diagnostics.push(Diagnostic::error(
+                        "L005",
+                        "expected a form after its metadata",
+                        meta.span,
+                    ));
+                    return Some(Spanned::new(SExpr::Nil, span.merge(meta.span)));
+                };
+                let full_span = span.merge(form.span);
+                Spanned::new(
+                    SExpr::List(vec![
+                        Spanned::new(SExpr::Symbol("^".to_string()), span),
+                        meta,
+                        form,
+                    ]),
+                    full_span,
+                )
+            }
+            Token::LParen => {
+                let (items, end_span) =
+                    self.parse_delimited_recover(Token::RParen, span, "(", ")", diagnostics);
+                Spanned::new(SExpr::List(items), span.merge(end_span))
+            }
+            Token::LBracket => {
+                let (items, end_span) =
+                    self.parse_delimited_recover(Token::RBracket, span, "[", "]", diagnostics);
+                Spanned::new(SExpr::Vector(items), span.merge(end_span))
+            }
+            Token::LBrace => {
+                let (mut items, end_span) =
+                    self.parse_delimited_recover(Token::RBrace, span, "{", "}", diagnostics);
+                if items.len() % 2 != 0 {
+                    let last = items.last();
+                    let key = last.and_then(|i| atom_text(&i.node));
+                    let message = match &key {
+                        Some(key) => format!("The key `{key}` has no value in this map"),
+                        None => "The last key in this map has no value".to_string(),
+                    };
+                    let last_span = last.map(|i| i.span).unwrap_or(span);
+                    let mut diagnostic = Diagnostic::error("L006", message, last_span)
+                        .with_hint("give the key a value after it, or remove the key")
+                        .with_fix(FixKind::CompleteMap);
+                    if let Some(key) = key {
+                        diagnostic = diagnostic.with_param("key", key);
+                    }
+                    diagnostics.push(diagnostic);
+                    items.push(Spanned::new(SExpr::Nil, last_span));
+                }
+                let mut pairs = Vec::with_capacity(items.len() / 2);
+                let mut iter = items.into_iter();
+                while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                    pairs.push((k, v));
+                }
+                Spanned::new(SExpr::Map(pairs), span.merge(end_span))
+            }
+            Token::HashLBrace => {
+                let (items, end_span) =
+                    self.parse_delimited_recover(Token::RBrace, span, "#{", "}", diagnostics);
+                Spanned::new(SExpr::Set(items), span.merge(end_span))
+            }
+            Token::RParen | Token::RBracket | Token::RBrace => {
+                let found = match tok.node {
+                    Token::RParen => ")",
+                    Token::RBracket => "]",
+                    _ => "}",
+                };
+                diagnostics.push(
+                    Diagnostic::error(
+                        "L005",
+                        format!("This `{found}` closes nothing that was opened"),
+                        span,
+                    )
+                    .with_hint("remove it, or add the opening one it was meant to close")
+                    .with_param("found", found)
+                    .with_fix(FixKind::RemoveDelimiter),
+                );
+                return None;
+            }
+        };
+        Some(expr)
+    }
+
+    fn parse_delimited_recover(
+        &mut self,
+        closing: Token,
+        open_span: Span,
+        open: &str,
+        close: &str,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> (Vec<Spanned<SExpr>>, Span) {
+        let mut items = Vec::new();
+        let mut last_span = open_span;
+        loop {
+            match self.peek() {
+                None => {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "L005",
+                            format!("This `{open}` is never closed"),
+                            open_span,
+                        )
+                        .with_hint(format!("add `{close}` where what it opens ends"))
+                        .with_param("open", open)
+                        .with_param("close", close)
+                        .with_fix(FixKind::CloseForm),
+                    );
+                    return (items, last_span);
+                }
+                Some(tok) if tok.node == closing => {
+                    let end = self.bump().unwrap().span;
+                    return (items, end);
+                }
+                // Mismatched closer (e.g. `]` when expecting `)` or `)` when expecting `]`):
+                // report unclosed inner form without consuming the outer closer so the parent
+                // form can still close cleanly.
+                Some(tok)
+                    if matches!(tok.node, Token::RParen | Token::RBracket | Token::RBrace) =>
+                {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "L005",
+                            format!("This `{open}` is never closed"),
+                            open_span,
+                        )
+                        .with_hint(format!("add `{close}` where what it opens ends"))
+                        .with_param("open", open)
+                        .with_param("close", close)
+                        .with_fix(FixKind::CloseForm),
+                    );
+                    return (items, last_span);
+                }
+                Some(_) => {
+                    let before = self.pos;
+                    if let Some(expr) = self.parse_one_recover(diagnostics) {
+                        last_span = expr.span;
+                        items.push(expr);
+                    } else if self.pos == before {
+                        self.bump();
                     }
                 }
             }

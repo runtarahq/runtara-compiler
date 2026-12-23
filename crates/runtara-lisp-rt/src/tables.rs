@@ -230,7 +230,6 @@ impl Tables {
     }
 
     /// Convert to [`runtara_durable_keys::OrderTables`] for program-derived key ordering.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn to_order_tables(&self) -> runtara_durable_keys::OrderTables {
         runtara_durable_keys::OrderTables {
             groups: self

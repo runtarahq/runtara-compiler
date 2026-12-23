@@ -1161,3 +1161,43 @@ fn group_c_grammar_uniformity_and_tightening() {
     let toks = crate::lexer::tokenize("a@b").unwrap();
     assert_eq!(toks.len(), 3, "{toks:?}");
 }
+
+#[test]
+fn parse_workflow_recover_collects_multiple_reader_and_lowering_errors() {
+    // 1. Clean workflow returns Some(wf) and zero diagnostics.
+    let clean = parse_workflow_recover("(ns ok)\n(defn run [data] {:a 1})");
+    assert!(clean.workflow.is_some());
+    assert!(clean.diagnostics.is_empty());
+
+    // 2. Multiple reader errors in one file: stray `)`, odd map `{:a}`, and unclosed `(`.
+    let reader_bad =
+        parse_workflow_recover("(ns bad)\n)\n(defn run [data]\n  (let [m {:a}]\n    (+ 1 2");
+    assert!(reader_bad.workflow.is_none());
+    let codes: Vec<&str> = reader_bad
+        .diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
+    assert!(
+        codes.contains(&"L005") && codes.contains(&"L006") && reader_bad.diagnostics.len() >= 3,
+        "expected >= 3 reader errors (L005 + L006): {:#?}",
+        reader_bad.diagnostics
+    );
+
+    // 3. Multiple top-level and sibling `let` lowering errors collected in a single pass.
+    let lowering_bad = parse_workflow_recover(
+        r#"(ns bad)
+(def other {:a 1})
+(defn helper-not-private [x] x)
+(defn run [data]
+  (let [a (parallel {:x 1})
+        b (def local 2)]
+    (+ a b)))"#,
+    );
+    assert!(lowering_bad.workflow.is_none());
+    assert!(
+        lowering_bad.diagnostics.len() >= 4,
+        "expected >= 4 top-level + sibling let diagnostics: {:#?}",
+        lowering_bad.diagnostics
+    );
+}

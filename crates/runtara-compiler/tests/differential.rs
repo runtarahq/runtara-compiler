@@ -470,11 +470,8 @@ fn mixed_start_and_non_start_effects_exercise_rt_effect_deferred() {
                 start: Some(ImportName::new("effects", "store/get-order!start")),
             },
             signature: EffectSignature {
-                inputs: vec![EffectInput {
-                    name: "id".into(),
-                    data_type: None,
-                    required: true,
-                }],
+                inputs: vec![EffectInput::new("id", None, true)],
+                output: Default::default(),
             },
             positional: Vec::new(),
             kind: None,
@@ -490,7 +487,7 @@ fn mixed_start_and_non_start_effects_exercise_rt_effect_deferred() {
                 call: ImportName::new("effects", "mail/send"),
                 start: None,
             },
-            signature: EffectSignature { inputs: Vec::new() },
+            signature: EffectSignature::default(),
             positional: Vec::new(),
             kind: None,
             clock: false,

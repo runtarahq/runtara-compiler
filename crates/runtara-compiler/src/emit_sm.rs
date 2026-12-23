@@ -1311,22 +1311,14 @@ impl<'a> BranchEmit<'a> {
             },
             Term::EachInit {
                 depth,
+                items_slot,
                 count_slot: _,
                 body_pc,
                 done_pc,
             } => {
-                let items_slot = blk
-                    .ops
-                    .iter()
-                    .rev()
-                    .find_map(|op| match op {
-                        PureOp::InitEachBuffer { items_slot, .. } => Some(*items_slot),
-                        _ => None,
-                    })
-                    .expect("EachInit block must contain InitEachBuffer");
                 let p_loc = self.pass_locals[*depth as usize];
                 self.ops([I::I32Const(0), I::LocalSet(p_loc)]);
-                self.op(I::LocalGet(self.slot_local(items_slot)));
+                self.op(I::LocalGet(self.slot_local(*items_slot)));
                 self.rt("rt_len");
                 self.ops([I::I32Const(0), I::I32GtU, I::If(BlockType::Empty)]);
                 self.store_path_entry_const(*depth, 0);
@@ -1341,23 +1333,18 @@ impl<'a> BranchEmit<'a> {
             }
             Term::EachNext {
                 depth,
+                items_slot,
                 count_slot: _,
                 body_pc,
                 done_pc,
             } => {
-                let items_slot = blk
-                    .live_buffers_in
-                    .iter()
-                    .find(|bl| bl.at_depth == *depth)
-                    .map(|bl| bl.items_slot)
-                    .expect("EachNext block must have live buffer at depth");
                 let p_loc = self.pass_locals[*depth as usize];
                 self.ops([
                     I::LocalGet(p_loc),
                     I::I32Const(1),
                     I::I32Add,
                     I::LocalTee(p_loc),
-                    I::LocalGet(self.slot_local(items_slot)),
+                    I::LocalGet(self.slot_local(*items_slot)),
                 ]);
                 self.rt("rt_len");
                 self.ops([I::I32LtU, I::If(BlockType::Empty)]);
@@ -1376,30 +1363,32 @@ impl<'a> BranchEmit<'a> {
                 depth: _,
                 next_err,
             } => {
-                let items_slot = blk
-                    .live_buffers_in
-                    .iter()
-                    .find(|bl| bl.buf == *buf)
-                    .map(|bl| bl.items_slot)
-                    .expect("EachExitErr block must have live buffer");
-                let b = *buf as usize;
-                self.ops([
-                    I::LocalGet(self.buf_locals[b]),
-                    I::LocalGet(self.slot_local(items_slot)),
-                ]);
-                self.rt("rt_len");
-                self.ops([
-                    I::I32Const(4),
-                    I::I32Mul,
-                    I::LocalGet(self.each_at_locals[b]),
-                ]);
-                self.rt("rt_buffer_free");
-                self.ops([
-                    I::I32Const(0),
-                    I::LocalSet(self.buf_locals[b]),
-                    I::I32Const(0),
-                    I::LocalSet(self.each_at_locals[b]),
-                ]);
+                if let Some(buf) = buf {
+                    let items_slot = blk
+                        .live_buffers_in
+                        .iter()
+                        .find(|bl| bl.buf == *buf)
+                        .map(|bl| bl.items_slot)
+                        .expect("EachExitErr block must have live buffer");
+                    let b = *buf as usize;
+                    self.ops([
+                        I::LocalGet(self.buf_locals[b]),
+                        I::LocalGet(self.slot_local(items_slot)),
+                    ]);
+                    self.rt("rt_len");
+                    self.ops([
+                        I::I32Const(4),
+                        I::I32Mul,
+                        I::LocalGet(self.each_at_locals[b]),
+                    ]);
+                    self.rt("rt_buffer_free");
+                    self.ops([
+                        I::I32Const(0),
+                        I::LocalSet(self.buf_locals[b]),
+                        I::I32Const(0),
+                        I::LocalSet(self.each_at_locals[b]),
+                    ]);
+                }
                 match next_err {
                     Some(epc) => {
                         self.release_dead_on_edge(live_and_ops_written, *epc);

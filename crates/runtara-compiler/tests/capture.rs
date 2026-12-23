@@ -333,6 +333,117 @@ fn a_run_that_ends_takes_nothing() {
 }
 
 #[test]
+fn a_discarded_sequential_mapping_form_elides_its_results_buffer() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (let [_ (mapv (fn [id] (store/get-order {:id id})) (:ids data))]
+             :done))",
+        json!({"ids": [4, 5, 6]}),
+        &[
+            ("store/get-order", Answer::Value(json!({"total": 40}))),
+            ("store/get-order", not_yet()),
+        ],
+    );
+    assert_eq!(
+        live,
+        Some(vec![Live::EachItems, Live::Let(Some("id".into()))]),
+        "discarded sequential mapv must not capture EachResults"
+    );
+    assert_eq!(values(&taken), vec![json!([4, 5, 6]), json!(5)]);
+    assert_eq!(taken["path"], json!([1]));
+}
+
+#[test]
+fn an_effect_result_only_read_by_keyword_fields_is_auto_narrowed_in_snapshots() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (let [order (store/get-order {:id 1})
+                 _     (wf/wait-for-signal)]
+             {:id (:id order) :total (:total order)}))",
+        json!({}),
+        &[
+            (
+                "store/get-order",
+                Answer::Value(json!({
+                    "id": "ord-9",
+                    "total": 99,
+                    "huge_blob": "x".repeat(4096)
+                })),
+            ),
+            ("runtara.core/wait-for-signal", not_yet()),
+        ],
+    );
+    assert_eq!(
+        live,
+        Some(vec![
+            Live::Let(Some("order:id".into())),
+            Live::Let(Some("order:total".into())),
+        ]),
+        "full `order` map should not be captured at the suspension"
+    );
+    assert_eq!(values(&taken), vec![json!("ord-9"), json!(99)]);
+    assert!(
+        !taken.to_string().contains("huge_blob"),
+        "snapshot must not contain unused fields: {taken}"
+    );
+}
+
+#[test]
+fn pure_map_bindings_and_nested_static_paths_are_auto_narrowed_in_snapshots() {
+    let (taken, live) = suspend(
+        "(defn run [data]
+           (let [order (store/get-order {:id 1})
+                 meta  (assoc (:raw data) :tag \"v2\")
+                 _     (wf/wait-for-signal)]
+             {:cid (:id (:customer order))
+              :zip (get-in order [:customer :address :zip])
+              :tag (:tag meta)
+              :mid (get-in meta [:nested :id])}))",
+        json!({
+            "raw": {
+                "nested": {"id": "m-7", "secret_blob": "q".repeat(2048)},
+                "unused_top": "r".repeat(2048)
+            }
+        }),
+        &[
+            (
+                "store/get-order",
+                Answer::Value(json!({
+                    "customer": {
+                        "id": "cust-3",
+                        "address": {"zip": "00-001", "notes": "n".repeat(2048)},
+                        "history": "h".repeat(2048)
+                    },
+                    "huge_blob": "x".repeat(4096)
+                })),
+            ),
+            ("runtara.core/wait-for-signal", not_yet()),
+        ],
+    );
+    assert_eq!(
+        live,
+        Some(vec![
+            Live::Let(Some("order:customer.address.zip".into())),
+            Live::Let(Some("order:customer.id".into())),
+            Live::Let(Some("meta:nested.id".into())),
+            Live::Let(Some("meta:tag".into())),
+        ]),
+        "pure map bindings and nested static paths should be auto-narrowed"
+    );
+    assert_eq!(
+        values(&taken),
+        vec![json!("00-001"), json!("cust-3"), json!("m-7"), json!("v2")]
+    );
+    let snap = taken.to_string();
+    for forbidden in ["huge_blob", "history", "notes", "secret_blob", "unused_top"] {
+        assert!(
+            !snap.contains(forbidden),
+            "snapshot must not contain unused field `{forbidden}`: {snap}"
+        );
+    }
+}
+
+#[test]
 fn every_site_outside_a_parallel_form_has_a_live_map() {
     let compiled = compile(
         "(defn run [data]

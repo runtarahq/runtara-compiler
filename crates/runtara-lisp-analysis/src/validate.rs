@@ -20,6 +20,8 @@ use runtara_lisp::pure_expr::{PureExprIr, PureExprOp};
 use runtara_lisp::pure_value::{RValue, decode_literal, encode};
 use runtara_lisp::span::{Diagnostic, FixKind, NodeId, Span, Spanned};
 
+use crate::suggest::{format_did_you_mean, suggest};
+
 /// Classifier telling validation how an embedder's form handles a call, if at all.
 pub type FormClassifier = dyn Fn(&EffectCallExpr) -> Option<FormKind>;
 
@@ -39,6 +41,9 @@ pub struct ValidationOptions<'a> {
     ///   arity, and required inputs are still checked against `effects`.
     /// - `None`: a plain effect call.
     pub forms: Option<&'a FormClassifier>,
+    /// Also run Event-Horizon and snapshot advisory lints (`W084`, `W099`, `W101`–`W107`).
+    /// Defaults to `false` so existing callers checking for correctness diagnostics are unaffected.
+    pub horizon_lints: bool,
 }
 
 /// Validate a parsed `LispWorkflow`, optionally checking its calls against the declared
@@ -71,6 +76,12 @@ pub fn validate_workflow_with(wf: &LispWorkflow, options: &ValidationOptions) ->
     v.validate();
     v.diagnostics
         .extend(crate::boundary_lints::boundary_lints(wf));
+    v.diagnostics
+        .extend(crate::types::check_workflow_types(wf, options));
+    if options.horizon_lints {
+        v.diagnostics
+            .extend(crate::horizon_lints::horizon_lints(wf, options));
+    }
     v.diagnostics
 }
 
@@ -471,20 +482,40 @@ impl<'a> Validator<'a> {
                 }
                 let span = ids.span(node_id).unwrap_or(self.wf.body.span);
                 let declared: Vec<&str> = self.wf.variables.keys().map(String::as_str).collect();
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "L043",
-                        format!("The variable `{name}` is not declared"),
-                        span,
-                    )
-                    .with_hint(if declared.is_empty() {
-                        format!("declare it: `(def config {{:variables {{:{name} {{:type :string :value ...}}}}}})`")
-                    } else {
-                        format!("declared variables: {}", declared.join(", "))
-                    })
-                    .with_param("variable", name.as_str())
-                    .with_fix(FixKind::DeclareVariable),
+                let suggestions = suggest(
+                    name,
+                    declared
+                        .iter()
+                        .copied()
+                        .chain(self.options.runtime_variables.iter().copied()),
                 );
+                let base_hint = if declared.is_empty() {
+                    format!(
+                        "declare it: `(def config {{:variables {{:{name} {{:type :string :value ...}}}}}})`"
+                    )
+                } else {
+                    format!("declared variables: {}", declared.join(", "))
+                };
+                let hint = match format_did_you_mean(&suggestions) {
+                    Some(dym) => format!("{dym}; {base_hint}"),
+                    None => base_hint,
+                };
+                let mut diag = Diagnostic::error(
+                    "L043",
+                    format!("The variable `{name}` is not declared"),
+                    span,
+                )
+                .with_hint(hint)
+                .with_param("variable", name.as_str())
+                .with_fix(if suggestions.is_empty() {
+                    FixKind::DeclareVariable
+                } else {
+                    FixKind::RenameReference
+                });
+                if !suggestions.is_empty() {
+                    diag = diag.with_param("didYouMean", suggestions);
+                }
+                self.diagnostics.push(diag);
             }
         }
     }
@@ -517,15 +548,25 @@ impl<'a> Validator<'a> {
                     })
                 })
             {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E020",
-                        format!("Nothing is installed that provides `{}`", req.namespace),
-                        req.span,
-                    )
-                    .with_hint("check its spelling, or that what provides it is installed")
-                    .with_param("namespace", req.namespace.as_str()),
-                );
+                let suggestions =
+                    suggest(&req.namespace, effects.iter().map(|d| d.name.namespace()));
+                let hint = match format_did_you_mean(&suggestions) {
+                    Some(dym) => dym,
+                    None => "check its spelling, or that what provides it is installed".into(),
+                };
+                let mut diag = Diagnostic::error(
+                    "E020",
+                    format!("Nothing is installed that provides `{}`", req.namespace),
+                    req.span,
+                )
+                .with_hint(hint)
+                .with_param("namespace", req.namespace.as_str());
+                if !suggestions.is_empty() {
+                    diag = diag
+                        .with_param("didYouMean", suggestions)
+                        .with_fix(FixKind::RenameReference);
+                }
+                self.diagnostics.push(diag);
             }
         }
     }
@@ -635,16 +676,25 @@ impl<'a> Validator<'a> {
         if let LetPattern::Keys { keys, .. } = &cond.param {
             for k in keys {
                 if !siblings.contains(&k.node) {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "L031",
-                            format!("There is no input field `{}` beside this one", k.node),
-                            k.span,
-                        )
-                        .with_hint("reference a sibling field declared in the same schema map")
-                        .with_param("field", k.node.as_str())
-                        .with_param("on", "form"),
-                    );
+                    let suggestions = suggest(&k.node, siblings.iter().map(String::as_str));
+                    let hint = match format_did_you_mean(&suggestions) {
+                        Some(dym) => dym,
+                        None => "reference a sibling field declared in the same schema map".into(),
+                    };
+                    let mut diag = Diagnostic::error(
+                        "L031",
+                        format!("There is no input field `{}` beside this one", k.node),
+                        k.span,
+                    )
+                    .with_hint(hint)
+                    .with_param("field", k.node.as_str())
+                    .with_param("on", "form");
+                    if !suggestions.is_empty() {
+                        diag = diag
+                            .with_param("didYouMean", suggestions)
+                            .with_fix(FixKind::RenameReference);
+                    }
+                    self.diagnostics.push(diag);
                 }
             }
         }
@@ -687,7 +737,8 @@ impl<'a> Validator<'a> {
         match &expr.node {
             Expr::Var(name) => {
                 if !env.contains(name) {
-                    let hint = if let Some((param, _)) = form_param {
+                    let suggestions = suggest(name, env.iter().map(String::as_str));
+                    let base_hint = if let Some((param, _)) = form_param {
                         let display = if param.starts_with("__arg") {
                             "form"
                         } else {
@@ -700,15 +751,23 @@ impl<'a> Validator<'a> {
                         "bind variables as parameters of this `defn-` helper or in an enclosing `let`/`fn`"
                             .into()
                     };
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "L031",
-                            format!("Nothing named `{name}` is in scope here"),
-                            expr.span,
-                        )
-                        .with_hint(hint)
-                        .with_param("name", name.as_str()),
-                    );
+                    let hint = match format_did_you_mean(&suggestions) {
+                        Some(dym) => format!("{dym}; {base_hint}"),
+                        None => base_hint,
+                    };
+                    let mut diag = Diagnostic::error(
+                        "L031",
+                        format!("Nothing named `{name}` is in scope here"),
+                        expr.span,
+                    )
+                    .with_hint(hint)
+                    .with_param("name", name.as_str());
+                    if !suggestions.is_empty() {
+                        diag = diag
+                            .with_param("didYouMean", suggestions)
+                            .with_fix(FixKind::RenameReference);
+                    }
+                    self.diagnostics.push(diag);
                 }
             }
             Expr::KeywordLookup {
@@ -721,16 +780,25 @@ impl<'a> Validator<'a> {
                     && name == param
                     && !siblings.contains(key)
                 {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "L031",
-                            format!("There is no input field `{key}` beside this one"),
-                            expr.span,
-                        )
-                        .with_hint("reference a sibling field declared in the same schema map")
-                        .with_param("field", key.as_str())
-                        .with_param("on", param),
-                    );
+                    let suggestions = suggest(key, siblings.iter().map(String::as_str));
+                    let hint = match format_did_you_mean(&suggestions) {
+                        Some(dym) => dym,
+                        None => "reference a sibling field declared in the same schema map".into(),
+                    };
+                    let mut diag = Diagnostic::error(
+                        "L031",
+                        format!("There is no input field `{key}` beside this one"),
+                        expr.span,
+                    )
+                    .with_hint(hint)
+                    .with_param("field", key.as_str())
+                    .with_param("on", param);
+                    if !suggestions.is_empty() {
+                        diag = diag
+                            .with_param("didYouMean", suggestions)
+                            .with_fix(FixKind::RenameReference);
+                    }
+                    self.diagnostics.push(diag);
                 }
                 self.check_pure_paths(target, env, form_param);
                 if let Some(def) = default {
@@ -1030,17 +1098,30 @@ impl<'a> Validator<'a> {
             | Expr::Keyword(_) => {}
             Expr::Var(name) => {
                 if !env.contains(name) {
-                    self.diagnostics.push(
-                        Diagnostic::error(
-                            "L031",
-                            format!("Nothing named `{name}` is in scope here"),
-                            expr.span,
-                        )
-                        .with_hint(
-                            "bind `data`/`variables`/`run` in `(defn run [data {:keys [variables run]}])` or in an enclosing `let`/`fn`",
-                        )
-                        .with_param("name", name.as_str()),
+                    let suggestions = suggest(
+                        name,
+                        env.iter()
+                            .map(String::as_str)
+                            .chain(self.wf.helpers.iter().map(|h| h.name.node.as_str())),
                     );
+                    let base_hint = "bind `data`/`variables`/`run` in `(defn run [data {:keys [variables run]}])` or in an enclosing `let`/`fn`";
+                    let hint = match format_did_you_mean(&suggestions) {
+                        Some(dym) => format!("{dym}; {base_hint}"),
+                        None => base_hint.to_string(),
+                    };
+                    let mut diag = Diagnostic::error(
+                        "L031",
+                        format!("Nothing named `{name}` is in scope here"),
+                        expr.span,
+                    )
+                    .with_hint(hint)
+                    .with_param("name", name.as_str());
+                    if !suggestions.is_empty() {
+                        diag = diag
+                            .with_param("didYouMean", suggestions)
+                            .with_fix(FixKind::RenameReference);
+                    }
+                    self.diagnostics.push(diag);
                 }
             }
             Expr::Vector(items) | Expr::Set(items) => {
@@ -1364,29 +1445,46 @@ impl<'a> Validator<'a> {
             return;
         };
         if !effects.has_namespace(&call.namespace) {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "E020",
-                    format!("Nothing is installed that provides `{}`", call.namespace),
-                    span,
-                )
-                .with_param("namespace", call.namespace.as_str()),
-            );
+            let suggestions = suggest(&call.namespace, effects.iter().map(|d| d.name.namespace()));
+            let mut diag = Diagnostic::error(
+                "E020",
+                format!("Nothing is installed that provides `{}`", call.namespace),
+                span,
+            )
+            .with_param("namespace", call.namespace.as_str());
+            if let Some(hint) = format_did_you_mean(&suggestions) {
+                diag = diag
+                    .with_hint(hint)
+                    .with_param("didYouMean", suggestions)
+                    .with_fix(FixKind::RenameReference);
+            }
+            self.diagnostics.push(diag);
             return;
         }
         let Some(effect) = effects.get(&call.namespace, &call.member) else {
-            self.diagnostics.push(
-                Diagnostic::error(
-                    "E021",
-                    format!(
-                        "`{}` has no operation named `{}`",
-                        call.namespace, call.member
-                    ),
-                    span,
-                )
-                .with_param("namespace", call.namespace.as_str())
-                .with_param("member", call.member.as_str()),
+            let suggestions = suggest(
+                &call.member,
+                effects
+                    .in_namespace(&call.namespace)
+                    .map(|d| d.name.member()),
             );
+            let mut diag = Diagnostic::error(
+                "E021",
+                format!(
+                    "`{}` has no operation named `{}`",
+                    call.namespace, call.member
+                ),
+                span,
+            )
+            .with_param("namespace", call.namespace.as_str())
+            .with_param("member", call.member.as_str());
+            if let Some(hint) = format_did_you_mean(&suggestions) {
+                diag = diag
+                    .with_hint(hint)
+                    .with_param("didYouMean", suggestions)
+                    .with_fix(FixKind::RenameReference);
+            }
+            self.diagnostics.push(diag);
             return;
         };
 

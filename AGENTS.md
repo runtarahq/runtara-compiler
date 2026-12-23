@@ -82,8 +82,20 @@ update the documentation in the same change.
   `emit_pure.rs` emits pure sub-expressions, patterns, literals, collection
   forms, pure loops, `try`, and `fail`; `emit_sm.rs` emits each
   `CompiledBranch` once as a single `br_table` Wasm function shared by wave
-  lookahead (`mode = 1`) and ordered execution (`mode = 0`). The
-  description gives each site its live map (`Description::live`), and
+  lookahead (`mode = 1`) and ordered execution (`mode = 0`); when a
+  sequential `Each` step's return value is provably discarded
+  (`Group::result_used == false`), `sm.rs` elides its `EachResults` buffer
+  so snapshots remain O(1), and `narrow_live_fields` automatically hoists
+  1–4 hop static keyword projections (`(:id (:customer x))`,
+  `(get-in x [:customer :id])`) off effect results and pure map bindings so
+  unused fields are omitted from snapshots. `horizon.rs` runs Event-Horizon
+  and snapshot diagnostics (`W101`, `W103`, `W104`, `W106`, `W108`, `W109`)
+  and builds `HorizonPlan` (including `SnapshotBudget`) directly over the
+  verified `CompiledProgram` IR without a Wasm runtime module; `upgrade.rs` diffs two `Description`s, `Tables`, or
+  workflow sources (`diff_descriptions`, `diff_tables`, `diff_workflows`)
+  against durability key templates, provenance, `OrderTables`, and
+  `Description::build`. The description gives each site its live map
+  (`Description::live`), and
   gives each branch a map from capturable `pc` to its live values
   (`Description::branches`). Under a plug, at a suspension (or when
   `Hook::checkpoint` triggers in ordered execution), each open branch takes
@@ -152,7 +164,11 @@ update the documentation in the same change.
   language_cases` rewrites the changed results; review the diff.
 - `crates/runtara-lisp-analysis` is what an editor and an embedder need
   beyond the language: the formatter, comments as notes, splice, validation
-  against effect declarations, data flow, lints and the reference text.
+  against effect declarations (including fuzzy `didYouMean` suggestions in
+  `suggest.rs`, cross-step occurrence/refinement typing over
+  `EffectSignature::output` and `:inputs`/`:outputs` schemas in `types.rs`,
+  and opt-in Event-Horizon/snapshot lints in `horizon_lints.rs`), data flow,
+  lints and the reference text.
   It checks what is the language's. A setting of the embedder's, in the
   header or in a call's options, is the embedder's to check. Its
   `parse_workflow` attaches comments as notes; `runtara-lisp`'s does not.

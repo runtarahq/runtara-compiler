@@ -62,6 +62,15 @@ pub struct CompiledProgram {
     pub max_path_depth: u32,
 }
 
+/// Record of a binding automatically narrowed before downstream suspensions by hoisting
+/// static keyword field projections right after the binding was produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrowedSlot {
+    pub binding: String,
+    pub fields: Vec<String>,
+    pub eliminated_sites: u32,
+}
+
 /// One compiled stackless branch.
 #[derive(Debug, Clone)]
 pub struct CompiledBranch {
@@ -78,6 +87,8 @@ pub struct CompiledBranch {
     pub slot_names: Vec<Live>,
     /// Maximum branch-local path depth (`path_entries.len()`).
     pub max_local_path_depth: u32,
+    /// Bindings automatically narrowed by [`narrow_live_fields`].
+    pub narrowed_slots: Vec<NarrowedSlot>,
 }
 
 /// One coarse basic block in a [`CompiledBranch`].
@@ -214,18 +225,20 @@ pub enum Term {
     },
     EachInit {
         depth: u32,
-        count_slot: SlotId,
+        items_slot: SlotId,
+        count_slot: Option<SlotId>,
         body_pc: StateId,
         done_pc: StateId,
     },
     EachNext {
         depth: u32,
-        count_slot: SlotId,
+        items_slot: SlotId,
+        count_slot: Option<SlotId>,
         body_pc: StateId,
         done_pc: StateId,
     },
     EachExitErr {
-        buf: BufferId,
+        buf: Option<BufferId>,
         depth: u32,
         next_err: Option<StateId>,
     },
@@ -436,10 +449,12 @@ pub fn lower_to_branches(
     }
     ctx.tables.check_keys().map_err(CompileError::Tables)?;
 
-    // Run backward liveness on every branch, populate `tables.branches`, `site_live`,
-    // `branch_live`, and compute `max_path_depth`.
+    // Run backward liveness on every branch, automatically narrow effect-result bindings
+    // that are only ever projected via 1–4 static keyword lookups across suspensions, then
+    // populate `tables.branches`, `site_live`, `branch_live`, and `max_path_depth`.
     for branch in &mut ctx.branches {
         compute_branch_liveness(branch);
+        narrow_live_fields(branch);
     }
 
     let mut branch_live = Vec::with_capacity(ctx.branches.len());
@@ -782,6 +797,7 @@ impl<'d> LowerCtx<'d> {
             blocks: Vec::new(),
             slot_names,
             max_local_path_depth: 0,
+            narrowed_slots: Vec::new(),
         });
         id
     }
@@ -800,6 +816,7 @@ impl<'d> LowerCtx<'d> {
             blocks: bctx.blocks,
             slot_names: bctx.slot_names,
             max_local_path_depth: bctx.max_local_path_depth,
+            narrowed_slots: Vec::new(),
         };
     }
 
@@ -2464,10 +2481,17 @@ impl<'d> LowerCtx<'d> {
             };
         }
 
-        // Sequential Each
+        // Sequential Each. When the enclosing step's result is provably discarded
+        // (`result_used == false`), elide the result buffer so snapshots stay O(1).
+        let discard_results = !self.tables.groups[owner as usize].result_used;
         let items_slot = bctx.alloc_slot(Live::EachItems);
-        let count_slot = bctx.alloc_slot(Live::Let(None));
-        let buf = bctx.alloc_buffer();
+        let buffered = if discard_results {
+            None
+        } else {
+            let count_slot = bctx.alloc_slot(Live::Let(None));
+            let buf = bctx.alloc_buffer();
+            Some((buf, count_slot))
+        };
         let item_slot = bctx.alloc_slot(Live::Let((item != "_").then(|| item.to_string())));
         let index_slot = index
             .filter(|n| *n != "_")
@@ -2481,37 +2505,54 @@ impl<'d> LowerCtx<'d> {
                 dst: items_slot,
             },
         );
-        bctx.push_op(
-            cur,
-            PureOp::InitEachBuffer {
-                buf,
-                items_slot,
-                count_dst: count_slot,
-            },
-        );
+        if let Some((buf, count_slot)) = buffered {
+            bctx.push_op(
+                cur,
+                PureOp::InitEachBuffer {
+                    buf,
+                    items_slot,
+                    count_dst: count_slot,
+                },
+            );
+        }
 
         let done_pc = bctx.alloc_block_cur(outer_err_pc);
-        bctx.push_op(
-            done_pc,
-            PureOp::EachFinish {
-                buf,
-                count_slot,
-                dst,
-            },
-        );
+        if let Some((buf, count_slot)) = buffered {
+            bctx.push_op(
+                done_pc,
+                PureOp::EachFinish {
+                    buf,
+                    count_slot,
+                    dst,
+                },
+            );
+        } else {
+            bctx.push_op(
+                done_pc,
+                PureOp::EvalPure {
+                    dst,
+                    reads: Vec::new(),
+                    expr: Box::new(GExpr::Lit { value: Value::Null }),
+                    bound_locals: Vec::new(),
+                    fail_ids: Vec::new(),
+                },
+            );
+        }
 
         bctx.enter_path(Entry::Pass(owner));
-        bctx.active_buffers.push(BufferLive {
-            buf,
-            items_slot,
-            count_slot,
-            at_depth: depth,
-        });
+        if let Some((buf, count_slot)) = buffered {
+            bctx.active_buffers.push(BufferLive {
+                buf,
+                items_slot,
+                count_slot,
+                at_depth: depth,
+            });
+        }
         let each_exit_err_pc = bctx.alloc_block_cur(outer_err_pc);
         bctx.set_term(
             each_exit_err_pc,
             Term::EachExitErr {
-                buf,
+                buf: buffered.map(|(buf, _)| buf),
                 depth,
                 next_err: outer_err_pc,
             },
@@ -2521,7 +2562,8 @@ impl<'d> LowerCtx<'d> {
             cur,
             Term::EachInit {
                 depth,
-                count_slot,
+                items_slot,
+                count_slot: buffered.map(|(_, count_slot)| count_slot),
                 body_pc,
                 done_pc,
             },
@@ -2546,24 +2588,29 @@ impl<'d> LowerCtx<'d> {
         }
         let body_res = self.lower_tail(bctx, body, body_pc, Some(each_exit_err_pc));
         bctx.bound.truncate(saved_bound);
-        bctx.active_buffers.pop();
+        if buffered.is_some() {
+            bctx.active_buffers.pop();
+        }
         bctx.leave_path();
 
         match body_res {
             TailResult::Value { slot, block } => {
-                bctx.push_op(
-                    block,
-                    PureOp::EachStoreResult {
-                        buf,
-                        depth,
-                        val_slot: slot,
-                    },
-                );
+                if let Some((buf, _)) = buffered {
+                    bctx.push_op(
+                        block,
+                        PureOp::EachStoreResult {
+                            buf,
+                            depth,
+                            val_slot: slot,
+                        },
+                    );
+                }
                 bctx.set_term(
                     block,
                     Term::EachNext {
                         depth,
-                        count_slot,
+                        items_slot,
+                        count_slot: buffered.map(|(_, count_slot)| count_slot),
                         body_pc,
                         done_pc,
                     },
@@ -2990,8 +3037,21 @@ fn term_reads(term: &Term) -> Vec<SlotId> {
         | Term::Catch { .. } => Vec::new(),
         Term::Branch { cond, .. } => vec![*cond],
         Term::BranchIfZero { val, .. } => vec![*val],
-        Term::EachInit { count_slot, .. } | Term::EachNext { count_slot, .. } => {
-            vec![*count_slot]
+        Term::EachInit {
+            items_slot,
+            count_slot,
+            ..
+        }
+        | Term::EachNext {
+            items_slot,
+            count_slot,
+            ..
+        } => {
+            let mut out = vec![*items_slot];
+            if let Some(c) = count_slot {
+                out.push(*c);
+            }
+            out
         }
         Term::Effect {
             input_slot,
@@ -3144,6 +3204,733 @@ fn compute_branch_liveness(branch: &mut CompiledBranch) {
     }
     for (blk, live) in branch.blocks.iter_mut().zip(live_in) {
         blk.live_in = live.into_iter().collect();
+    }
+}
+
+const MAX_AUTO_NARROW_FIELDS: usize = 4;
+const MAX_AUTO_NARROW_PATH_DEPTH: usize = 4;
+
+enum NarrowDefSite {
+    /// Post-effect / post-group join block (insert projections at start of `join_pc`, moving all
+    /// existing ops/term into `rest_pc`).
+    JoinBlock {
+        join_pc: StateId,
+        own_exit_pc: Option<StateId>,
+    },
+    /// Single `PureOp::EvalPure { dst: slot, .. }` inside `def_pc` at `op_idx` (keep
+    /// `ops[..=op_idx]`, append projections, move `ops[op_idx + 1..]` and `term` into `rest_pc`).
+    PureOp { def_pc: StateId, op_idx: usize },
+}
+
+fn build_block_preds(branch: &CompiledBranch) -> Vec<Vec<StateId>> {
+    let mut preds = vec![Vec::new(); branch.blocks.len()];
+    for (pc_idx, blk) in branch.blocks.iter().enumerate() {
+        let pc = pc_idx as StateId;
+        for (succ, _) in term_succs(&blk.term) {
+            preds[succ as usize].push(pc);
+        }
+        if !is_unwind_term(&blk.term)
+            && let Some(epc) = blk.err_pc
+        {
+            preds[epc as usize].push(pc);
+        }
+    }
+    for p in &mut preds {
+        p.sort_unstable();
+        p.dedup();
+    }
+    preds
+}
+
+/// Automatic compiler-side field narrowing: when a named effect-result slot is live across at
+/// least one downstream suspension point (`Effect`, `ForkPar`, `ForkEach`) and EVERY downstream
+/// use of that slot is a 2-argument static keyword lookup `(:k x)` / `(get x :k)` for 1–4
+/// distinct fields, hoist those infallible `get` projections into a split join block right after
+/// the effect completes and replace downstream lookups with the projected narrow slots.
+///
+/// Because `get` with a string key is total (never fails on any value, returning `nil` for
+/// non-maps/missing keys), hoisting these projections preserves exact runtime semantics while
+/// dropping the full object from all downstream snapshots.
+fn narrow_live_fields(branch: &mut CompiledBranch) {
+    let initial_slots = branch.num_slots;
+    let mut fork_dsts: HashSet<SlotId> = HashSet::new();
+    for blk in &branch.blocks {
+        match blk.term {
+            Term::ForkPar { dst, .. } | Term::ForkEach { dst, .. } => {
+                fork_dsts.insert(dst);
+            }
+            _ => {}
+        }
+    }
+
+    let mut preds = build_block_preds(branch);
+
+    for slot in branch.num_params..initial_slots {
+        let Some(Live::Let(Some(name))) = branch.slot_names.get(slot as usize).cloned() else {
+            continue;
+        };
+        if name.starts_with('#') || name.starts_with("__futures_") || name == "_" {
+            continue;
+        }
+
+        // Find all blocks that write `slot`.
+        let mut writers: Vec<StateId> = Vec::new();
+        for (pc_idx, blk) in branch.blocks.iter().enumerate() {
+            let writes_in_ops = blk.ops.iter().any(|op| op_writes(op).contains(&slot));
+            let writes_in_term = term_succs(&blk.term)
+                .into_iter()
+                .any(|(_, defs)| defs.contains(&slot));
+            if writes_in_ops || writes_in_term {
+                writers.push(pc_idx as StateId);
+            }
+        }
+
+        // Identify the single dominating definition site (`NarrowDefSite`).
+        let def_site = match writers.as_slice() {
+            // Pattern A: plugged `EnterGroup` join (`ok_assign` + `skip_pc` -> `after_group_pc`).
+            [w1, w2] => {
+                let check_pair = |ok_pc: StateId, skip_pc: StateId| -> Option<(StateId, StateId)> {
+                    let ok_blk = &branch.blocks[ok_pc as usize];
+                    let skip_blk = &branch.blocks[skip_pc as usize];
+                    let Term::ExitGroupOk {
+                        val_slot,
+                        next: ok_next,
+                        ..
+                    } = ok_blk.term
+                    else {
+                        return None;
+                    };
+                    if val_slot != slot {
+                        return None;
+                    }
+                    // Ensure `ok_blk` is copying a non-ForkPar result into `slot`.
+                    let body_src = match ok_blk.ops.as_slice() {
+                        [PureOp::Assign { dst, src }] if *dst == slot => *src,
+                        _ => return None,
+                    };
+                    if fork_dsts.contains(&body_src) {
+                        return None;
+                    }
+                    let Term::Jump { next: skip_next } = skip_blk.term else {
+                        return None;
+                    };
+                    if skip_next != ok_next {
+                        return None;
+                    }
+                    if !matches!(
+                        skip_blk.ops.as_slice(),
+                        [PureOp::Assign { dst, .. }] if *dst == slot
+                    ) {
+                        return None;
+                    }
+                    Some((ok_next, ok_pc))
+                };
+                if let Some((join_pc, ok_pc)) =
+                    check_pair(*w1, *w2).or_else(|| check_pair(*w2, *w1))
+                {
+                    let mut expected = vec![*w1, *w2];
+                    expected.sort_unstable();
+                    if preds[join_pc as usize] != expected {
+                        continue;
+                    }
+                    NarrowDefSite::JoinBlock {
+                        join_pc,
+                        own_exit_pc: Some(ok_pc),
+                    }
+                } else {
+                    continue;
+                }
+            }
+            // Pattern B: unplugged direct `Term::Effect { dst: slot, next }`, OR
+            // Pattern C: single `PureOp::EvalPure { dst: slot, .. }` in `writer_pc`.
+            [writer_pc] => {
+                let blk = &branch.blocks[*writer_pc as usize];
+                let op_write_indices: Vec<usize> = blk
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, op)| op_writes(op).contains(&slot).then_some(idx))
+                    .collect();
+                let term_writes = term_succs(&blk.term)
+                    .into_iter()
+                    .any(|(_, defs)| defs.contains(&slot));
+
+                if op_write_indices.is_empty() && term_writes {
+                    let Term::Effect { dst, next, .. } = blk.term else {
+                        continue;
+                    };
+                    if dst != slot || preds[next as usize] != vec![*writer_pc] {
+                        continue;
+                    }
+                    NarrowDefSite::JoinBlock {
+                        join_pc: next,
+                        own_exit_pc: None,
+                    }
+                } else if !term_writes
+                    && let [op_idx] = op_write_indices.as_slice()
+                    && matches!(blk.ops[*op_idx], PureOp::EvalPure { dst, .. } if dst == slot)
+                    && !blk.ops[..=*op_idx]
+                        .iter()
+                        .any(|op| op_reads(op).contains(&slot))
+                {
+                    NarrowDefSite::PureOp {
+                        def_pc: *writer_pc,
+                        op_idx: *op_idx,
+                    }
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+
+        let (split_pc, own_exit_pc) = match def_site {
+            NarrowDefSite::JoinBlock {
+                join_pc,
+                own_exit_pc,
+            } => (join_pc, own_exit_pc),
+            NarrowDefSite::PureOp { def_pc, .. } => (def_pc, None),
+        };
+
+        // Safety: `split_pc`'s `err_pc` must not read `slot` (it cannot in valid lexical scope,
+        // checked explicitly here for verifier soundness).
+        if let Some(epc) = branch.blocks[split_pc as usize].err_pc
+            && branch.blocks[epc as usize].live_in.contains(&slot)
+        {
+            continue;
+        }
+
+        // Only narrow if `slot` would actually be live at >= 1 capturable suspension block.
+        let eliminated_sites = branch
+            .blocks
+            .iter()
+            .filter(|blk| {
+                blk.live_in.contains(&slot)
+                    && matches!(
+                        blk.term,
+                        Term::Effect { .. } | Term::ForkPar { .. } | Term::ForkEach { .. }
+                    )
+            })
+            .count() as u32;
+        if eliminated_sites == 0 {
+            continue;
+        }
+
+        // Verify EVERY use of `slot` across the entire branch is an unshadowed 2-arg static
+        // keyword lookup chain (`(:k x)`, `(:a (:b x))`, `(get-in x [:a :b])`) inside `EvalPure`.
+        let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
+        let mut can_narrow = true;
+        for (pc_idx, blk) in branch.blocks.iter().enumerate() {
+            let pc = pc_idx as StateId;
+            if Some(pc) != own_exit_pc && term_reads(&blk.term).contains(&slot) {
+                can_narrow = false;
+                break;
+            }
+            for bl in &blk.live_buffers_in {
+                if bl.items_slot == slot || bl.count_slot == slot {
+                    can_narrow = false;
+                    break;
+                }
+            }
+            if !can_narrow {
+                break;
+            }
+            for op in &blk.ops {
+                if !op_reads(op).contains(&slot) {
+                    continue;
+                }
+                match op {
+                    PureOp::EvalPure {
+                        expr, bound_locals, ..
+                    } => {
+                        let target_names: HashSet<&str> = bound_locals
+                            .iter()
+                            .filter(|(_, s)| *s == slot)
+                            .map(|(n, _)| n.as_str())
+                            .collect();
+                        if target_names.is_empty() {
+                            can_narrow = false;
+                            break;
+                        }
+                        let mut shadowed = HashSet::new();
+                        if !collect_narrowable_gexpr_paths(
+                            expr,
+                            &target_names,
+                            &mut shadowed,
+                            &mut paths,
+                        ) {
+                            can_narrow = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        can_narrow = false;
+                        break;
+                    }
+                }
+            }
+            if !can_narrow {
+                break;
+            }
+        }
+
+        if !can_narrow || paths.is_empty() || paths.len() > MAX_AUTO_NARROW_FIELDS {
+            continue;
+        }
+
+        // Allocate fresh narrow slots, one per projected static path.
+        let mut path_map: BTreeMap<Vec<String>, (SlotId, String)> = BTreeMap::new();
+        let mut field_labels: Vec<String> = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let label = path.join(".");
+            let proj_slot = branch.slot_names.len() as SlotId;
+            branch
+                .slot_names
+                .push(Live::Let(Some(format!("{name}:{label}"))));
+            branch.num_slots += 1;
+            let local_name = format!("#narrow_{slot}_{proj_slot}");
+            path_map.insert(path.clone(), (proj_slot, local_name));
+            field_labels.push(label);
+        }
+
+        // Split `split_pc` in place:
+        // - For `JoinBlock`, all original ops & term move to `rest_pc`; `split_pc` runs only the
+        //   projections and jumps to `rest_pc`.
+        // - For `PureOp { def_pc, op_idx }`, `ops[..=op_idx]` stay in `split_pc` followed by the
+        //   projections, while `ops[op_idx + 1..]` and `term` move to `rest_pc`.
+        let rest_pc = branch.blocks.len() as StateId;
+        let orig_blk = &mut branch.blocks[split_pc as usize];
+        let moved_ops = match def_site {
+            NarrowDefSite::JoinBlock { .. } => std::mem::take(&mut orig_blk.ops),
+            NarrowDefSite::PureOp { op_idx, .. } => orig_blk.ops.split_off(op_idx + 1),
+        };
+        let rest_blk = Block {
+            ops: moved_ops,
+            term: std::mem::replace(&mut orig_blk.term, Term::Jump { next: rest_pc }),
+            err_pc: orig_blk.err_pc,
+            open_groups: orig_blk.open_groups.clone(),
+            path_entries: orig_blk.path_entries.clone(),
+            deadline_depth: orig_blk.deadline_depth,
+            live_in: Vec::new(),
+            live_buffers_in: orig_blk.live_buffers_in.clone(),
+        };
+        for (path, &(proj_slot, _)) in &path_map {
+            let mut proj_expr = GExpr::Local {
+                name: "#narrow_src".to_string(),
+            };
+            for seg in path {
+                proj_expr = GExpr::Call {
+                    op: PureExprOp::Get,
+                    args: vec![
+                        proj_expr,
+                        GExpr::Lit {
+                            value: Value::String(seg.clone()),
+                        },
+                    ],
+                };
+            }
+            orig_blk.ops.push(PureOp::EvalPure {
+                dst: proj_slot,
+                reads: vec![slot],
+                expr: Box::new(proj_expr),
+                bound_locals: vec![("#narrow_src".to_string(), slot)],
+                fail_ids: Vec::new(),
+            });
+        }
+        branch.blocks.push(rest_blk);
+
+        // Rewrite every downstream `PureOp::EvalPure` reading `slot` (skipping `split_pc`).
+        for (pc_idx, blk) in branch.blocks.iter_mut().enumerate() {
+            if pc_idx as StateId == split_pc {
+                continue;
+            }
+            for op in &mut blk.ops {
+                if let PureOp::EvalPure {
+                    reads,
+                    expr,
+                    bound_locals,
+                    ..
+                } = op
+                    && reads.contains(&slot)
+                {
+                    let target_names: HashSet<String> = bound_locals
+                        .iter()
+                        .filter(|(_, s)| *s == slot)
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    let mut shadowed = HashSet::new();
+                    let mut used_paths: BTreeSet<Vec<String>> = BTreeSet::new();
+                    rewrite_narrowed_gexpr(
+                        expr,
+                        &target_names,
+                        &path_map,
+                        &mut shadowed,
+                        &mut used_paths,
+                    );
+                    reads.retain(|&s| s != slot);
+                    bound_locals.retain(|(_, s)| *s != slot);
+                    for p in used_paths {
+                        let (proj_slot, ref local_name) = path_map[&p];
+                        if !reads.contains(&proj_slot) {
+                            reads.push(proj_slot);
+                        }
+                        bound_locals.push((local_name.clone(), proj_slot));
+                    }
+                    reads.sort_unstable();
+                    reads.dedup();
+                }
+            }
+        }
+
+        branch.narrowed_slots.push(NarrowedSlot {
+            binding: name,
+            fields: field_labels,
+            eliminated_sites,
+        });
+
+        // Recompute liveness and predecessors for any remaining candidates.
+        compute_branch_liveness(branch);
+        preds = build_block_preds(branch);
+    }
+}
+
+/// Extract a static keyword access path of length `1..=MAX_AUTO_NARROW_PATH_DEPTH` rooted at an
+/// unshadowed local in `targets`, supporting chained 2-arg `get` (`(:id (:customer order))`) and
+/// 2-arg `get-in` (`(get-in order [:customer :id])`).
+fn extract_static_path(
+    expr: &GExpr,
+    targets: &HashSet<&str>,
+    shadowed: &HashSet<String>,
+) -> Option<Vec<String>> {
+    match expr {
+        GExpr::Call {
+            op: PureExprOp::Get,
+            args,
+        } if args.len() == 2 => {
+            let key = static_get_key(&args[1])?.to_string();
+            if let GExpr::Local { name } = &args[0]
+                && targets.contains(name.as_str())
+                && !shadowed.contains(name)
+            {
+                return Some(vec![key]);
+            }
+            let mut prefix = extract_static_path(&args[0], targets, shadowed)?;
+            if prefix.len() >= MAX_AUTO_NARROW_PATH_DEPTH {
+                return None;
+            }
+            prefix.push(key);
+            Some(prefix)
+        }
+        GExpr::Call {
+            op: PureExprOp::GetIn,
+            args,
+        } if args.len() == 2 => {
+            let GExpr::Vector { items } = &args[1] else {
+                return None;
+            };
+            if items.is_empty() || items.len() > MAX_AUTO_NARROW_PATH_DEPTH {
+                return None;
+            }
+            let segs: Option<Vec<String>> = items
+                .iter()
+                .map(|it| static_get_key(it).map(str::to_string))
+                .collect();
+            let segs = segs?;
+            if let GExpr::Local { name } = &args[0]
+                && targets.contains(name.as_str())
+                && !shadowed.contains(name)
+            {
+                return Some(segs);
+            }
+            let mut prefix = extract_static_path(&args[0], targets, shadowed)?;
+            if prefix.len() + segs.len() > MAX_AUTO_NARROW_PATH_DEPTH {
+                return None;
+            }
+            prefix.extend(segs);
+            Some(prefix)
+        }
+        _ => None,
+    }
+}
+
+fn static_get_key(expr: &GExpr) -> Option<&str> {
+    match expr {
+        GExpr::Lit {
+            value: Value::String(s),
+        }
+        | GExpr::Kw { name: s } => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn collect_pattern_bound_names(pattern: &GPattern, out: &mut Vec<String>) {
+    match pattern {
+        GPattern::Wildcard => {}
+        GPattern::Ident { name } => out.push(name.clone()),
+        GPattern::Keys { keys, as_name, .. } => {
+            out.extend(keys.iter().cloned());
+            if let Some(a) = as_name {
+                out.push(a.clone());
+            }
+        }
+        GPattern::Vector {
+            items,
+            rest,
+            as_name,
+        } => {
+            for i in items {
+                collect_pattern_bound_names(i, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_bound_names(r, out);
+            }
+            if let Some(a) = as_name {
+                out.push(a.clone());
+            }
+        }
+    }
+}
+
+fn collect_narrowable_gexpr_pattern_defaults(
+    pattern: &GPattern,
+    targets: &HashSet<&str>,
+    shadowed: &mut HashSet<String>,
+    paths: &mut BTreeSet<Vec<String>>,
+) -> bool {
+    match pattern {
+        GPattern::Wildcard | GPattern::Ident { .. } => true,
+        GPattern::Keys { defaults, .. } => defaults
+            .values()
+            .all(|d| collect_narrowable_gexpr_paths(d, targets, shadowed, paths)),
+        GPattern::Vector { items, rest, .. } => {
+            items
+                .iter()
+                .all(|i| collect_narrowable_gexpr_pattern_defaults(i, targets, shadowed, paths))
+                && rest.as_deref().is_none_or(|r| {
+                    collect_narrowable_gexpr_pattern_defaults(r, targets, shadowed, paths)
+                })
+        }
+    }
+}
+
+/// Returns `true` iff every unshadowed occurrence of any name in `targets` inside `expr` is the
+/// root of a 2-arg static keyword path (`get` chain or `get-in`), collecting those paths.
+fn collect_narrowable_gexpr_paths(
+    expr: &GExpr,
+    targets: &HashSet<&str>,
+    shadowed: &mut HashSet<String>,
+    paths: &mut BTreeSet<Vec<String>>,
+) -> bool {
+    if let Some(path) = extract_static_path(expr, targets, shadowed) {
+        paths.insert(path);
+        return true;
+    }
+    match expr {
+        GExpr::Lit { .. } | GExpr::Kw { .. } | GExpr::Big { .. } | GExpr::Ref { .. } => true,
+        GExpr::Local { name } => shadowed.contains(name) || !targets.contains(name.as_str()),
+        GExpr::Call { args, .. } | GExpr::Fail { args, .. } | GExpr::Recur { args } => args
+            .iter()
+            .all(|a| collect_narrowable_gexpr_paths(a, targets, shadowed, paths)),
+        GExpr::Vector { items } | GExpr::Set { items } => items
+            .iter()
+            .all(|i| collect_narrowable_gexpr_paths(i, targets, shadowed, paths)),
+        GExpr::Entries { entries } => entries.iter().all(|(k, v)| {
+            collect_narrowable_gexpr_paths(k, targets, shadowed, paths)
+                && collect_narrowable_gexpr_paths(v, targets, shadowed, paths)
+        }),
+        GExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_narrowable_gexpr_paths(cond, targets, shadowed, paths)
+                && collect_narrowable_gexpr_paths(then_branch, targets, shadowed, paths)
+                && else_branch
+                    .as_deref()
+                    .is_none_or(|e| collect_narrowable_gexpr_paths(e, targets, shadowed, paths))
+        }
+        GExpr::Let { bindings, body } | GExpr::Loop { bindings, body, .. } => {
+            let mut newly_shadowed = Vec::new();
+            let mut ok = true;
+            for b in bindings {
+                if !collect_narrowable_gexpr_paths(&b.value, targets, shadowed, paths)
+                    || !collect_narrowable_gexpr_pattern_defaults(
+                        &b.pattern, targets, shadowed, paths,
+                    )
+                {
+                    ok = false;
+                    break;
+                }
+                let mut names = Vec::new();
+                collect_pattern_bound_names(&b.pattern, &mut names);
+                for n in names {
+                    if shadowed.insert(n.clone()) {
+                        newly_shadowed.push(n);
+                    }
+                }
+            }
+            if ok {
+                ok = collect_narrowable_gexpr_paths(body, targets, shadowed, paths);
+            }
+            for n in newly_shadowed {
+                shadowed.remove(&n);
+            }
+            ok
+        }
+        GExpr::Coll {
+            params,
+            body,
+            collection,
+            init,
+            ..
+        } => {
+            if !collect_narrowable_gexpr_paths(collection, targets, shadowed, paths) {
+                return false;
+            }
+            if let Some(init_expr) = init
+                && !collect_narrowable_gexpr_paths(init_expr, targets, shadowed, paths)
+            {
+                return false;
+            }
+            let mut newly_shadowed = Vec::new();
+            for p in params {
+                if shadowed.insert(p.clone()) {
+                    newly_shadowed.push(p.clone());
+                }
+            }
+            let ok = collect_narrowable_gexpr_paths(body, targets, shadowed, paths);
+            for n in newly_shadowed {
+                shadowed.remove(&n);
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_narrowed_pattern_defaults(
+    pattern: &mut GPattern,
+    targets: &HashSet<String>,
+    path_map: &BTreeMap<Vec<String>, (SlotId, String)>,
+    shadowed: &mut HashSet<String>,
+    used_paths: &mut BTreeSet<Vec<String>>,
+) {
+    match pattern {
+        GPattern::Wildcard | GPattern::Ident { .. } => {}
+        GPattern::Keys { defaults, .. } => {
+            for d in defaults.values_mut() {
+                rewrite_narrowed_gexpr(d, targets, path_map, shadowed, used_paths);
+            }
+        }
+        GPattern::Vector { items, rest, .. } => {
+            for i in items {
+                rewrite_narrowed_pattern_defaults(i, targets, path_map, shadowed, used_paths);
+            }
+            if let Some(r) = rest {
+                rewrite_narrowed_pattern_defaults(r, targets, path_map, shadowed, used_paths);
+            }
+        }
+    }
+}
+
+fn rewrite_narrowed_gexpr(
+    expr: &mut GExpr,
+    targets: &HashSet<String>,
+    path_map: &BTreeMap<Vec<String>, (SlotId, String)>,
+    shadowed: &mut HashSet<String>,
+    used_paths: &mut BTreeSet<Vec<String>>,
+) {
+    let target_refs: HashSet<&str> = targets.iter().map(String::as_str).collect();
+    if let Some(path) = extract_static_path(expr, &target_refs, shadowed)
+        && let Some((_, local_name)) = path_map.get(&path)
+    {
+        used_paths.insert(path);
+        *expr = GExpr::Local {
+            name: local_name.clone(),
+        };
+        return;
+    }
+
+    match expr {
+        GExpr::Lit { .. }
+        | GExpr::Kw { .. }
+        | GExpr::Big { .. }
+        | GExpr::Ref { .. }
+        | GExpr::Local { .. } => {}
+        GExpr::Call { args, .. } | GExpr::Fail { args, .. } | GExpr::Recur { args } => {
+            for a in args {
+                rewrite_narrowed_gexpr(a, targets, path_map, shadowed, used_paths);
+            }
+        }
+        GExpr::Vector { items } | GExpr::Set { items } => {
+            for i in items {
+                rewrite_narrowed_gexpr(i, targets, path_map, shadowed, used_paths);
+            }
+        }
+        GExpr::Entries { entries } => {
+            for (k, v) in entries {
+                rewrite_narrowed_gexpr(k, targets, path_map, shadowed, used_paths);
+                rewrite_narrowed_gexpr(v, targets, path_map, shadowed, used_paths);
+            }
+        }
+        GExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            rewrite_narrowed_gexpr(cond, targets, path_map, shadowed, used_paths);
+            rewrite_narrowed_gexpr(then_branch, targets, path_map, shadowed, used_paths);
+            if let Some(el) = else_branch {
+                rewrite_narrowed_gexpr(el, targets, path_map, shadowed, used_paths);
+            }
+        }
+        GExpr::Let { bindings, body } | GExpr::Loop { bindings, body, .. } => {
+            let mut newly_shadowed = Vec::new();
+            for b in bindings {
+                rewrite_narrowed_gexpr(&mut b.value, targets, path_map, shadowed, used_paths);
+                rewrite_narrowed_pattern_defaults(
+                    &mut b.pattern,
+                    targets,
+                    path_map,
+                    shadowed,
+                    used_paths,
+                );
+                let mut names = Vec::new();
+                collect_pattern_bound_names(&b.pattern, &mut names);
+                for n in names {
+                    if shadowed.insert(n.clone()) {
+                        newly_shadowed.push(n);
+                    }
+                }
+            }
+            rewrite_narrowed_gexpr(body, targets, path_map, shadowed, used_paths);
+            for n in newly_shadowed {
+                shadowed.remove(&n);
+            }
+        }
+        GExpr::Coll {
+            params,
+            body,
+            collection,
+            init,
+            ..
+        } => {
+            rewrite_narrowed_gexpr(collection, targets, path_map, shadowed, used_paths);
+            if let Some(init_expr) = init {
+                rewrite_narrowed_gexpr(init_expr, targets, path_map, shadowed, used_paths);
+            }
+            let mut newly_shadowed = Vec::new();
+            for p in params {
+                if shadowed.insert(p.clone()) {
+                    newly_shadowed.push(p.clone());
+                }
+            }
+            rewrite_narrowed_gexpr(body, targets, path_map, shadowed, used_paths);
+            for n in newly_shadowed {
+                shadowed.remove(&n);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -3488,12 +4275,12 @@ fn verify_branch(
                 }
                 PureOp::EachBindItem { depth, .. } => {
                     if (*depth as usize) >= blk.path_entries.len()
-                        || !active_bufs.values().any(|&d| d == *depth)
+                        || !matches!(blk.path_entries[*depth as usize], Entry::Pass(_))
                     {
                         return Err(err(
                             Some(bid),
                             Some(pc),
-                            format!("EachBindItem at depth {depth} has no active buffer"),
+                            format!("EachBindItem at depth {depth} has no active pass entry"),
                         ));
                     }
                 }
@@ -3810,15 +4597,23 @@ fn verify_branch(
             }
             Term::EachInit {
                 depth,
+                items_slot,
+                count_slot,
                 body_pc,
                 done_pc,
-                ..
             } => {
                 if *depth as usize != blk.path_entries.len() {
                     return Err(err(
                         Some(bid),
                         Some(pc),
                         "EachInit depth != path_entries.len()",
+                    ));
+                }
+                if *items_slot >= branch.num_slots || !avail.contains(items_slot) {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        format!("EachInit items_slot {items_slot} unavailable"),
                     ));
                 }
                 let owner = if program.has_plug {
@@ -3842,8 +4637,16 @@ fn verify_branch(
                         }
                     }
                 };
-                if !cur_bufs.iter().any(|&(_, d)| d == *depth) {
+                let has_buf = cur_bufs.iter().any(|&(_, d)| d == *depth);
+                if count_slot.is_some() && !has_buf {
                     return Err(err(Some(bid), Some(pc), "EachInit has no buffer at depth"));
+                }
+                if count_slot.is_none() && has_buf {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        "bufferless EachInit has unexpected active buffer at depth",
+                    ));
                 }
                 let mut next_path = blk.path_entries.clone();
                 next_path.push(Entry::Pass(owner));
@@ -3871,17 +4674,33 @@ fn verify_branch(
             }
             Term::EachNext {
                 depth,
+                items_slot,
+                count_slot,
                 body_pc,
                 done_pc,
-                ..
             } => {
                 if (*depth as usize) + 1 != blk.path_entries.len()
                     || !matches!(blk.path_entries[*depth as usize], Entry::Pass(_))
                 {
                     return Err(err(Some(bid), Some(pc), "EachNext depth invalid"));
                 }
-                if !cur_bufs.iter().any(|&(_, d)| d == *depth) {
+                if *items_slot >= branch.num_slots || !avail.contains(items_slot) {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        format!("EachNext items_slot {items_slot} unavailable"),
+                    ));
+                }
+                let has_buf = cur_bufs.iter().any(|&(_, d)| d == *depth);
+                if count_slot.is_some() && !has_buf {
                     return Err(err(Some(bid), Some(pc), "EachNext has no buffer at depth"));
+                }
+                if count_slot.is_none() && has_buf {
+                    return Err(err(
+                        Some(bid),
+                        Some(pc),
+                        "bufferless EachNext has unexpected active buffer at depth",
+                    ));
                 }
                 check_edge(
                     *body_pc,
@@ -3916,19 +4735,33 @@ fn verify_branch(
                 {
                     return Err(err(Some(bid), Some(pc), "EachExitErr depth invalid"));
                 }
-                if active_bufs.get(buf) != Some(depth) {
-                    return Err(err(
-                        Some(bid),
-                        Some(pc),
-                        "EachExitErr buffer not active at depth",
-                    ));
-                }
+                let popped_bufs: Vec<_> = match buf {
+                    Some(buf) => {
+                        if active_bufs.get(buf) != Some(depth) {
+                            return Err(err(
+                                Some(bid),
+                                Some(pc),
+                                "EachExitErr buffer not active at depth",
+                            ));
+                        }
+                        cur_bufs
+                            .iter()
+                            .copied()
+                            .filter(|&(b, _)| b != *buf)
+                            .collect()
+                    }
+                    None => {
+                        if cur_bufs.iter().any(|&(_, d)| d == *depth) {
+                            return Err(err(
+                                Some(bid),
+                                Some(pc),
+                                "bufferless EachExitErr has unexpected active buffer at depth",
+                            ));
+                        }
+                        cur_bufs.clone()
+                    }
+                };
                 let popped_path = &blk.path_entries[..blk.path_entries.len() - 1];
-                let popped_bufs: Vec<_> = cur_bufs
-                    .iter()
-                    .copied()
-                    .filter(|&(b, _)| b != *buf)
-                    .collect();
                 check_err_target(
                     *next_err,
                     &blk.open_groups,

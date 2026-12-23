@@ -1872,17 +1872,10 @@ fn prefix_metadata_on_effects_and_futures_compiles_and_runs() {
             },
             signature: EffectSignature {
                 inputs: vec![
-                    EffectInput {
-                        name: "url".into(),
-                        data_type: None,
-                        required: true,
-                    },
-                    EffectInput {
-                        name: "body".into(),
-                        data_type: None,
-                        required: true,
-                    },
+                    EffectInput::new("url", None, true),
+                    EffectInput::new("body", None, true),
                 ],
+                output: Default::default(),
             },
             positional: vec!["url".into(), "body".into()],
             kind: None,

@@ -82,11 +82,7 @@ fn decl(
 ) -> EffectDeclaration {
     let mut sig = EffectSignature::default();
     for req in required {
-        sig.inputs.push(EffectInput {
-            name: (*req).to_string(),
-            data_type: None,
-            required: true,
-        });
+        sig.inputs.push(EffectInput::new(*req, None, true));
     }
     EffectDeclaration {
         name: EffectName::parse(name).expect("valid effect name"),

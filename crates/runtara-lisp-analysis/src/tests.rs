@@ -42,8 +42,18 @@ fn sample_effects() -> EffectDeclarations {
     start["startsRun"] = json!({"targetInput": "workflowId", "labelInput": "runLabel"});
     serde_json::from_value(json!([
         effect("crm/get-order", json!([required("id")])),
-        effect("warehouse/reserve", json!([required("sku")])),
-        effect("http/http-request", json!([required("url")])),
+        effect(
+            "warehouse/reserve",
+            json!([
+                required("sku"),
+                {"name": "orderIdx", "dataType": "integer"},
+                {"name": "lineIdx", "dataType": "integer"}
+            ]),
+        ),
+        effect(
+            "http/http-request",
+            json!([required("url"), {"name": "body"}])
+        ),
         park,
         start,
         effect("memory/load-memory", json!([])),
@@ -75,6 +85,7 @@ fn validate_workflow(wf: &LispWorkflow, effects: Option<&EffectDeclarations>) ->
             effects,
             runtime_variables: RUNTIME_VARIABLES,
             forms: None,
+            ..ValidationOptions::default()
         },
     )
 }
@@ -2682,6 +2693,100 @@ fn every_diagnostic_carries_only_the_params_listed_for_its_code() {
         "(ns t) (defn run [data] {:a})",
     ] {
         check(vec![parse_workflow(bad).unwrap_err()]);
+    }
+
+    // Exercise schema/type/suggestion diagnostics (E025-E033, W083) and horizon lints
+    // (W084, W099, W101-W107) to confirm every emitted param key is listed in DIAGNOSTIC_PARAMS.
+    let rich_effects: EffectDeclarations = serde_json::from_value(json!([
+        {
+            "name": "api/fetch",
+            "imports": {"call": {"module": "effects", "name": "api/fetch"}},
+            "signature": {
+                "inputs": [
+                    {"name": "url", "dataType": "string", "required": true},
+                    {"name": "method", "dataType": "string", "enumValues": ["GET", "POST"]},
+                    {"name": "count", "dataType": "integer"},
+                    {"name": "payload", "dataType": "object", "schema": {
+                        "type": "object",
+                        "fields": {"name": {"type": "string"}}
+                    }}
+                ],
+                "output": {
+                    "type": "object",
+                    "fields": {
+                        "statusCode": {"type": "integer"},
+                        "body": {"type": "string", "nullable": true},
+                        "mode": {"type": "string", "enumValues": ["fast", "slow"]},
+                        "tags": {"type": "array", "items": {"type": "string"}}
+                    }
+                }
+            }
+        },
+        {
+            "name": "api/slow",
+            "imports": {
+                "call": {"module": "effects", "name": "api/slow"},
+                "start": {"module": "effects", "name": "api/slow_start"}
+            },
+            "signature": {
+                "inputs": [],
+                "output": {"type": "object", "fields": {"ok": {"type": "boolean"}}}
+            }
+        }
+    ]))
+    .unwrap();
+    let rich_options = ValidationOptions {
+        effects: Some(&rich_effects),
+        horizon_lints: true,
+        ..ValidationOptions::default()
+    };
+    let mut seen_codes = std::collections::BTreeSet::new();
+    let mut check_rich = |src: &str| {
+        let wf = parse_workflow(src).expect("valid syntax");
+        let diags = validate_workflow_with(&wf, &rich_options);
+        for d in diags {
+            for key in d.params.keys() {
+                assert!(listed(&d.code).contains(&key.as_str()), "{d:?}");
+                seen += 1;
+            }
+            if d.code.starts_with('E') {
+                assert_eq!(d.severity, DiagnosticSeverity::Error, "{d:?}");
+            } else if d.code.starts_with('W') {
+                assert_eq!(d.severity, DiagnosticSeverity::Warning, "{d:?}");
+            }
+            seen_codes.insert(d.code);
+        }
+    };
+    for snippet in [
+        // E025, E026, E027, E028, E031, E032, E033, E034
+        "(ns t (:require [api :as api])) (defn run [data] (api/fetch {:url nil :urll \"x\" :id \"bad\" :method \"PUT\" :count \"nan\" :payload {:nmae 1}}))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [res (api/fetch {:url \"https://x\"}) _ (+ 1 (:status_code res)) _ (case (:mode res) \"fastest\" 1) _ (str (:body res))] (api/fetch {:url (:body res)})))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [res (api/fetch {:url \"https://x\"})] (:foo (:statusCode res))))",
+        "(ns t) (defn run [data] (+ \"bad\" 1))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [res (api/fetch {:url \"https://x\"})] (if (= (:statusCode res) \"200\") 1 2)))",
+        // E029, E030, W083
+        "(ns t) (def config {:inputs {:orderId {:type :string :required true}} :outputs {:done {:type :boolean :required true}}}) (defn run [data] (let [_ (:order_id data)] {:extra 1}))",
+        // W084, W099, W101, W102, W103, W104, W105, W106, W107
+        "(ns t (:require [api :as api])) (defn run [data] ^{:timeout-ms 1000} (loop [i 0] (if (< i 1) (let [_ (api/slow {})] (recur (inc i))) i)))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [f (future (api/slow {}))] (when (:ok data) @f)))",
+        "(ns t (:require [api :as api])) (defn run [data] (loop [i 0 acc []] (if (< i 3) (let [r (api/slow {})] (recur (inc i) (conj acc r))) acc)))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [res (mapv (fn [x] (api/fetch {:url x})) (:items data))] :done))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [big (api/fetch {:url \"https://x\"}) _ (api/slow {}) _ (api/slow {})] (:statusCode big)))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [a (future (api/fetch {:url \"https://a\"})) b (future (api/fetch {:url \"https://b\"}))] [@a @b]))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [a (future (api/slow {})) x (+ 1 2) b (future (api/slow {}))] [@a x @b]))",
+        "(ns t (:require [api :as api])) (defn run [data] (pmap (fn [x] (api/fetch {:url x})) (:items data)))",
+        "(ns t (:require [api :as api])) (defn run [data] (let [bad (/ 1.0 0.0) _ (api/slow {})] bad))",
+    ] {
+        check_rich(snippet);
+    }
+    for required_code in [
+        "E025", "E026", "E027", "E028", "E029", "E030", "E031", "E032", "E033", "E034", "E035",
+        "W083", "W084", "W088", "W099", "W101", "W102", "W103", "W104", "W105", "W106", "W107",
+    ] {
+        assert!(
+            seen_codes.contains(required_code),
+            "expected {required_code} to be exercised; seen: {seen_codes:?}"
+        );
     }
     assert!(seen > 10, "only {seen} params were seen");
 }

@@ -217,6 +217,10 @@ pub enum FixKind {
     RemoveDelimiter,
     /// Give the map's last key a value, or remove the key.
     CompleteMap,
+    /// Move a misplaced step option key from an effect's input map into `^{...}` metadata.
+    MoveToMetadata,
+    /// Replace a misspelled name or key with `params.didYouMean[0]`.
+    RenameReference,
 }
 
 /// A span-annotated error or warning emitted by the lexer, parser, or validator.
@@ -255,21 +259,53 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     ("L005", &["open", "close", "found"]),
     ("L006", &["key"]),
     // Validation.
-    ("E020", &["namespace"]),
-    ("E021", &["namespace", "member"]),
+    ("E020", &["namespace", "didYouMean"]),
+    ("E021", &["namespace", "member", "didYouMean"]),
     ("E022", &["effect", "input"]),
     ("E023", &["effect", "takes", "given"]),
     ("E024", &["effect"]),
+    ("E025", &["effect", "input"]),
+    ("E026", &["effect", "input", "didYouMean"]),
+    ("E027", &["effect", "option"]),
+    (
+        "E028",
+        &["effect", "input", "expected", "found", "didYouMean"],
+    ),
+    ("E029", &["field", "path", "didYouMean"]),
+    ("E030", &["field", "reason", "expected", "found"]),
+    ("E031", &["field", "targetType", "didYouMean"]),
+    ("E032", &["effect", "input", "binding"]),
+    ("E033", &["value", "allowed", "didYouMean"]),
+    ("E034", &["op", "expected", "found"]),
+    (
+        "E035",
+        &["op", "left", "right", "reason", "allowed", "didYouMean"],
+    ),
     ("E137", &["variable"]),
     ("E147", &["what", "value"]),
     ("E150", &["variable", "type"]),
     ("E152", &["id"]),
     ("E153", &["id", "reason"]),
     ("L030", &["field", "what"]),
-    ("L031", &["name", "field", "on"]),
+    ("L031", &["name", "field", "on", "didYouMean"]),
     ("L033", &["branch"]),
     ("L042", &["field", "what"]),
-    ("L043", &["variable"]),
+    ("L043", &["variable", "didYouMean"]),
+    // Output & Event-Horizon / snapshot warnings.
+    ("W083", &["field", "reason", "didYouMean"]),
+    ("W084", &[]),
+    ("W088", &["branch", "reason"]),
+    // Event-Horizon & snapshot advisory lints.
+    ("W099", &["future"]),
+    ("W101", &["binding", "op"]),
+    ("W102", &["stepId", "binding"]),
+    ("W103", &["binding", "fields", "siteCount"]),
+    ("W104", &["form", "effects"]),
+    ("W105", &["branch", "reason"]),
+    ("W106", &["limit", "maxWaveTickets"]),
+    ("W107", &["binding"]),
+    ("W108", &["stepId", "depth", "bufferCount"]),
+    ("W109", &["pc", "liveSlots", "threshold"]),
 ];
 
 impl Diagnostic {

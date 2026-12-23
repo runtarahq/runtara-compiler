@@ -1548,6 +1548,194 @@ fn script() -> impl Strategy<Value = Vec<(&'static str, Answer)>> {
         })
 }
 
+#[test]
+fn discarded_sequential_each_restores_and_unwinds_like_replay() {
+    let program = "(defn run [data]
+      (let [caught (try
+                     (fn []
+                       (let [_ (mapv (fn [id] (store/get-order {:id id})) (:ids data))]
+                         :ok))
+                     (fn [e]
+                       (let [_ (wf/wait-for-signal)]
+                         (:code e))))]
+        caught))";
+    let compiled = ready(program);
+    for (label, ids, script, expected) in [
+        ("empty collection", json!([]), vec![], json!("ok")),
+        (
+            "suspend mid-way and succeed",
+            json!([1, 2, 3]),
+            vec![
+                ("store/get-order", Answer::Value(json!({"ok": 1}))),
+                ("store/get-order", Answer::NotYet(json!("later"))),
+                ("store/get-order", Answer::Value(json!({"ok": 2}))),
+                ("store/get-order", Answer::NotYet(json!("later2"))),
+                ("store/get-order", Answer::Value(json!({"ok": 3}))),
+            ],
+            json!("ok"),
+        ),
+        (
+            "suspend then fail inside try and suspend in handler",
+            json!([1, 2, 3]),
+            vec![
+                ("store/get-order", Answer::Value(json!({"ok": 1}))),
+                ("store/get-order", Answer::NotYet(json!("later"))),
+                ("store/get-order", Answer::Error(json!({"code": "BOOM"}))),
+                ("runtara.core/wait-for-signal", Answer::NotYet(json!("sig"))),
+                ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ],
+            json!("BOOM"),
+        ),
+    ] {
+        let data = json!({"ids": ids});
+        let replayed = drive(&compiled, &data, &script, Keeps::None, Crash::Never);
+        assert_eq!(replayed.ended, Ended::Value(expected), "{label}");
+        for (keeps, crash) in [
+            (Keeps::Every, Crash::Never),
+            (Keeps::OneIn(2), Crash::Never),
+            (Keeps::Every, Crash::EveryRun(1)),
+        ] {
+            let driven = drive(&compiled, &data, &script, keeps, crash);
+            assert_eq!(driven.ended, replayed.ended, "{label} {keeps:?} {crash:?}");
+            assert_eq!(driven.calls, replayed.calls, "{label} {keeps:?} {crash:?}");
+        }
+    }
+}
+
+#[test]
+fn auto_narrowed_effect_fields_restore_identically_to_replay() {
+    let program = "(defn run [data]
+      (let [order (store/get-order {:id 1})
+            _     (wf/wait-for-signal)
+            res   (try
+                    (fn []
+                      (let [m ^{:id \"sig2\"} (wf/wait-for-signal)]
+                        {:id (:id order) :total (:total order) :sig (:ok m)}))
+                    (fn [e]
+                      {:err (:code e) :id (:id order)}))]
+        res))";
+    let compiled = ready(program);
+    for (label, order_val, sig2_ans, expected) in [
+        (
+            "map with unused huge fields",
+            json!({"id": "ord-1", "total": 42, "huge": "z".repeat(2048)}),
+            Answer::Value(json!({"ok": true})),
+            json!({"id": "ord-1", "total": 42, "sig": true}),
+        ),
+        (
+            "map with missing key and nil value",
+            json!({"id": null}),
+            Answer::Value(json!({"ok": false})),
+            json!({"id": null, "total": null, "sig": false}),
+        ),
+        (
+            "non-map return value (total get yields nil)",
+            json!(12345),
+            Answer::Value(json!({"ok": true})),
+            json!({"id": null, "total": null, "sig": true}),
+        ),
+        (
+            "error unwind reads auto-narrowed slot inside try handler",
+            json!({"id": "ord-err", "total": 10, "huge": "ignored"}),
+            Answer::Error(json!({"code": "FAIL"})),
+            json!({"err": "FAIL", "id": "ord-err"}),
+        ),
+    ] {
+        let script = vec![
+            ("store/get-order", Answer::NotYet(json!("w0"))),
+            ("store/get-order", Answer::Value(order_val)),
+            ("runtara.core/wait-for-signal", Answer::NotYet(json!("w1"))),
+            ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ("runtara.core/wait-for-signal", Answer::NotYet(json!("w2"))),
+            ("runtara.core/wait-for-signal", sig2_ans),
+        ];
+        let replayed = drive(&compiled, &json!({}), &script, Keeps::None, Crash::Never);
+        assert_eq!(replayed.ended, Ended::Value(expected), "{label}");
+        for (keeps, crash) in [
+            (Keeps::Every, Crash::Never),
+            (Keeps::OneIn(2), Crash::Never),
+            (Keeps::Every, Crash::EveryRun(1)),
+        ] {
+            let driven = drive(&compiled, &json!({}), &script, keeps, crash);
+            assert_eq!(driven.ended, replayed.ended, "{label} {keeps:?} {crash:?}");
+            assert_eq!(driven.calls, replayed.calls, "{label} {keeps:?} {crash:?}");
+        }
+    }
+}
+
+#[test]
+fn auto_narrowed_pure_bindings_and_nested_paths_restore_identically_to_replay() {
+    let program = "(defn run [data]
+      (let [order (store/get-order {:id 1})
+            meta  (assoc (:raw data) :tag \"ok\")
+            _     (wf/wait-for-signal)
+            res   (try
+                    (fn []
+                      (let [m ^{:id \"sig2\"} (wf/wait-for-signal)]
+                        {:cid (:id (:customer order))
+                         :zip (get-in order [:customer :address :zip])
+                         :tag (:tag meta)
+                         :mid (get-in meta [:nested :id])
+                         :sig (:ok m)}))
+                    (fn [e]
+                      {:err (:code e)
+                       :cid (:id (:customer order))
+                       :mid (get-in meta [:nested :id])}))]
+        res))";
+    let compiled = ready(program);
+    for (label, raw_data, order_val, sig2_ans, expected) in [
+        (
+            "nested maps with unused blobs",
+            json!({"nested": {"id": "m-1", "huge": "a".repeat(1024)}, "drop": "b".repeat(1024)}),
+            json!({"customer": {"id": "c-1", "address": {"zip": "12345", "drop": "c".repeat(1024)}}}),
+            Answer::Value(json!({"ok": true})),
+            json!({"cid": "c-1", "zip": "12345", "tag": "ok", "mid": "m-1", "sig": true}),
+        ),
+        (
+            "missing intermediate map yields nil at every depth",
+            json!({}),
+            json!({"customer": null}),
+            Answer::Value(json!({"ok": false})),
+            json!({"cid": null, "zip": null, "tag": "ok", "mid": null, "sig": false}),
+        ),
+        (
+            "non-map intermediate yields nil",
+            json!({"nested": 42}),
+            json!({"customer": "not-a-map"}),
+            Answer::Value(json!({"ok": true})),
+            json!({"cid": null, "zip": null, "tag": "ok", "mid": null, "sig": true}),
+        ),
+        (
+            "error unwind reads nested narrowed slots inside try handler",
+            json!({"nested": {"id": "m-err"}}),
+            json!({"customer": {"id": "c-err"}}),
+            Answer::Error(json!({"code": "BOOM"})),
+            json!({"err": "BOOM", "cid": "c-err", "mid": "m-err"}),
+        ),
+    ] {
+        let data = json!({"raw": raw_data});
+        let script = vec![
+            ("store/get-order", Answer::NotYet(json!("w0"))),
+            ("store/get-order", Answer::Value(order_val)),
+            ("runtara.core/wait-for-signal", Answer::NotYet(json!("w1"))),
+            ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ("runtara.core/wait-for-signal", Answer::NotYet(json!("w2"))),
+            ("runtara.core/wait-for-signal", sig2_ans),
+        ];
+        let replayed = drive(&compiled, &data, &script, Keeps::None, Crash::Never);
+        assert_eq!(replayed.ended, Ended::Value(expected), "{label}");
+        for (keeps, crash) in [
+            (Keeps::Every, Crash::Never),
+            (Keeps::OneIn(2), Crash::Never),
+            (Keeps::Every, Crash::EveryRun(1)),
+        ] {
+            let driven = drive(&compiled, &data, &script, keeps, crash);
+            assert_eq!(driven.ended, replayed.ended, "{label} {keeps:?} {crash:?}");
+            assert_eq!(driven.calls, replayed.calls, "{label} {keeps:?} {crash:?}");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, ..ProptestConfig::default() })]
 
