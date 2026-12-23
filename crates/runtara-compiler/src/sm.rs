@@ -3208,6 +3208,19 @@ fn compute_branch_liveness(branch: &mut CompiledBranch) {
 }
 
 const MAX_AUTO_NARROW_FIELDS: usize = 4;
+const MAX_AUTO_NARROW_PATH_DEPTH: usize = 4;
+
+enum NarrowDefSite {
+    /// Post-effect / post-group join block (insert projections at start of `join_pc`, moving all
+    /// existing ops/term into `rest_pc`).
+    JoinBlock {
+        join_pc: StateId,
+        own_exit_pc: Option<StateId>,
+    },
+    /// Single `PureOp::EvalPure { dst: slot, .. }` inside `def_pc` at `op_idx` (keep
+    /// `ops[..=op_idx]`, append projections, move `ops[op_idx + 1..]` and `term` into `rest_pc`).
+    PureOp { def_pc: StateId, op_idx: usize },
+}
 
 fn build_block_preds(branch: &CompiledBranch) -> Vec<Vec<StateId>> {
     let mut preds = vec![Vec::new(); branch.blocks.len()];
@@ -3272,9 +3285,8 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
             }
         }
 
-        // Identify the single dominating post-effect join block (`def_join_pc`) and any
-        // `ok_assign` block whose `ExitGroupOk { val_slot: slot }` is part of the step's own exit.
-        let (def_join_pc, own_exit_pc) = match writers.as_slice() {
+        // Identify the single dominating definition site (`NarrowDefSite`).
+        let def_site = match writers.as_slice() {
             // Pattern A: plugged `EnterGroup` join (`ok_assign` + `skip_pc` -> `after_group_pc`).
             [w1, w2] => {
                 let check_pair = |ok_pc: StateId, skip_pc: StateId| -> Option<(StateId, StateId)> {
@@ -3321,31 +3333,68 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
                     if preds[join_pc as usize] != expected {
                         continue;
                     }
-                    (join_pc, Some(ok_pc))
+                    NarrowDefSite::JoinBlock {
+                        join_pc,
+                        own_exit_pc: Some(ok_pc),
+                    }
                 } else {
                     continue;
                 }
             }
-            // Pattern B: unplugged direct `Term::Effect { dst: slot, next }`.
-            [eff_pc] => {
-                let eff_blk = &branch.blocks[*eff_pc as usize];
-                let Term::Effect { dst, next, .. } = eff_blk.term else {
-                    continue;
-                };
-                if dst != slot || eff_blk.ops.iter().any(|op| op_writes(op).contains(&slot)) {
+            // Pattern B: unplugged direct `Term::Effect { dst: slot, next }`, OR
+            // Pattern C: single `PureOp::EvalPure { dst: slot, .. }` in `writer_pc`.
+            [writer_pc] => {
+                let blk = &branch.blocks[*writer_pc as usize];
+                let op_write_indices: Vec<usize> = blk
+                    .ops
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, op)| op_writes(op).contains(&slot).then_some(idx))
+                    .collect();
+                let term_writes = term_succs(&blk.term)
+                    .into_iter()
+                    .any(|(_, defs)| defs.contains(&slot));
+
+                if op_write_indices.is_empty() && term_writes {
+                    let Term::Effect { dst, next, .. } = blk.term else {
+                        continue;
+                    };
+                    if dst != slot || preds[next as usize] != vec![*writer_pc] {
+                        continue;
+                    }
+                    NarrowDefSite::JoinBlock {
+                        join_pc: next,
+                        own_exit_pc: None,
+                    }
+                } else if !term_writes
+                    && let [op_idx] = op_write_indices.as_slice()
+                    && matches!(blk.ops[*op_idx], PureOp::EvalPure { dst, .. } if dst == slot)
+                    && !blk.ops[..=*op_idx]
+                        .iter()
+                        .any(|op| op_reads(op).contains(&slot))
+                {
+                    NarrowDefSite::PureOp {
+                        def_pc: *writer_pc,
+                        op_idx: *op_idx,
+                    }
+                } else {
                     continue;
                 }
-                if preds[next as usize] != vec![*eff_pc] {
-                    continue;
-                }
-                (next, None)
             }
             _ => continue,
         };
 
-        // Safety: `def_join_pc`'s `err_pc` must not read `slot` (it cannot in valid lexical scope,
+        let (split_pc, own_exit_pc) = match def_site {
+            NarrowDefSite::JoinBlock {
+                join_pc,
+                own_exit_pc,
+            } => (join_pc, own_exit_pc),
+            NarrowDefSite::PureOp { def_pc, .. } => (def_pc, None),
+        };
+
+        // Safety: `split_pc`'s `err_pc` must not read `slot` (it cannot in valid lexical scope,
         // checked explicitly here for verifier soundness).
-        if let Some(epc) = branch.blocks[def_join_pc as usize].err_pc
+        if let Some(epc) = branch.blocks[split_pc as usize].err_pc
             && branch.blocks[epc as usize].live_in.contains(&slot)
         {
             continue;
@@ -3368,8 +3417,8 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
         }
 
         // Verify EVERY use of `slot` across the entire branch is an unshadowed 2-arg static
-        // keyword lookup inside `PureOp::EvalPure`.
-        let mut fields = BTreeSet::new();
+        // keyword lookup chain (`(:k x)`, `(:a (:b x))`, `(get-in x [:a :b])`) inside `EvalPure`.
+        let mut paths: BTreeSet<Vec<String>> = BTreeSet::new();
         let mut can_narrow = true;
         for (pc_idx, blk) in branch.blocks.iter().enumerate() {
             let pc = pc_idx as StateId;
@@ -3404,11 +3453,11 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
                             break;
                         }
                         let mut shadowed = HashSet::new();
-                        if !collect_narrowable_gexpr_fields(
+                        if !collect_narrowable_gexpr_paths(
                             expr,
                             &target_names,
                             &mut shadowed,
-                            &mut fields,
+                            &mut paths,
                         ) {
                             can_narrow = false;
                             break;
@@ -3425,28 +3474,38 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
             }
         }
 
-        if !can_narrow || fields.is_empty() || fields.len() > MAX_AUTO_NARROW_FIELDS {
+        if !can_narrow || paths.is_empty() || paths.len() > MAX_AUTO_NARROW_FIELDS {
             continue;
         }
 
-        // Allocate fresh narrow slots, one per projected field.
-        let mut field_map: BTreeMap<String, (SlotId, String)> = BTreeMap::new();
-        for key in &fields {
+        // Allocate fresh narrow slots, one per projected static path.
+        let mut path_map: BTreeMap<Vec<String>, (SlotId, String)> = BTreeMap::new();
+        let mut field_labels: Vec<String> = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let label = path.join(".");
             let proj_slot = branch.slot_names.len() as SlotId;
             branch
                 .slot_names
-                .push(Live::Let(Some(format!("{name}:{key}"))));
+                .push(Live::Let(Some(format!("{name}:{label}"))));
             branch.num_slots += 1;
             let local_name = format!("#narrow_{slot}_{proj_slot}");
-            field_map.insert(key.clone(), (proj_slot, local_name));
+            path_map.insert(path.clone(), (proj_slot, local_name));
+            field_labels.push(label);
         }
 
-        // Split `def_join_pc` in place: `def_join_pc` runs the infallible `get` projections and
-        // jumps to `rest_pc`, which receives `def_join_pc`'s original ops and terminator.
+        // Split `split_pc` in place:
+        // - For `JoinBlock`, all original ops & term move to `rest_pc`; `split_pc` runs only the
+        //   projections and jumps to `rest_pc`.
+        // - For `PureOp { def_pc, op_idx }`, `ops[..=op_idx]` stay in `split_pc` followed by the
+        //   projections, while `ops[op_idx + 1..]` and `term` move to `rest_pc`.
         let rest_pc = branch.blocks.len() as StateId;
-        let orig_blk = &mut branch.blocks[def_join_pc as usize];
+        let orig_blk = &mut branch.blocks[split_pc as usize];
+        let moved_ops = match def_site {
+            NarrowDefSite::JoinBlock { .. } => std::mem::take(&mut orig_blk.ops),
+            NarrowDefSite::PureOp { op_idx, .. } => orig_blk.ops.split_off(op_idx + 1),
+        };
         let rest_blk = Block {
-            ops: std::mem::take(&mut orig_blk.ops),
+            ops: moved_ops,
             term: std::mem::replace(&mut orig_blk.term, Term::Jump { next: rest_pc }),
             err_pc: orig_blk.err_pc,
             open_groups: orig_blk.open_groups.clone(),
@@ -3455,30 +3514,34 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
             live_in: Vec::new(),
             live_buffers_in: orig_blk.live_buffers_in.clone(),
         };
-        for (key, &(proj_slot, _)) in &field_map {
+        for (path, &(proj_slot, _)) in &path_map {
+            let mut proj_expr = GExpr::Local {
+                name: "#narrow_src".to_string(),
+            };
+            for seg in path {
+                proj_expr = GExpr::Call {
+                    op: PureExprOp::Get,
+                    args: vec![
+                        proj_expr,
+                        GExpr::Lit {
+                            value: Value::String(seg.clone()),
+                        },
+                    ],
+                };
+            }
             orig_blk.ops.push(PureOp::EvalPure {
                 dst: proj_slot,
                 reads: vec![slot],
-                expr: Box::new(GExpr::Call {
-                    op: PureExprOp::Get,
-                    args: vec![
-                        GExpr::Local {
-                            name: "#narrow_src".to_string(),
-                        },
-                        GExpr::Lit {
-                            value: Value::String(key.clone()),
-                        },
-                    ],
-                }),
+                expr: Box::new(proj_expr),
                 bound_locals: vec![("#narrow_src".to_string(), slot)],
                 fail_ids: Vec::new(),
             });
         }
         branch.blocks.push(rest_blk);
 
-        // Rewrite every downstream `PureOp::EvalPure` reading `slot` (skipping `def_join_pc`).
+        // Rewrite every downstream `PureOp::EvalPure` reading `slot` (skipping `split_pc`).
         for (pc_idx, blk) in branch.blocks.iter_mut().enumerate() {
-            if pc_idx as StateId == def_join_pc {
+            if pc_idx as StateId == split_pc {
                 continue;
             }
             for op in &mut blk.ops {
@@ -3496,18 +3559,18 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
                         .map(|(n, _)| n.clone())
                         .collect();
                     let mut shadowed = HashSet::new();
-                    let mut used_keys = BTreeSet::new();
+                    let mut used_paths: BTreeSet<Vec<String>> = BTreeSet::new();
                     rewrite_narrowed_gexpr(
                         expr,
                         &target_names,
-                        &field_map,
+                        &path_map,
                         &mut shadowed,
-                        &mut used_keys,
+                        &mut used_paths,
                     );
                     reads.retain(|&s| s != slot);
                     bound_locals.retain(|(_, s)| *s != slot);
-                    for k in used_keys {
-                        let (proj_slot, ref local_name) = field_map[&k];
+                    for p in used_paths {
+                        let (proj_slot, ref local_name) = path_map[&p];
                         if !reads.contains(&proj_slot) {
                             reads.push(proj_slot);
                         }
@@ -3521,13 +3584,72 @@ fn narrow_live_fields(branch: &mut CompiledBranch) {
 
         branch.narrowed_slots.push(NarrowedSlot {
             binding: name,
-            fields: fields.into_iter().collect(),
+            fields: field_labels,
             eliminated_sites,
         });
 
         // Recompute liveness and predecessors for any remaining candidates.
         compute_branch_liveness(branch);
         preds = build_block_preds(branch);
+    }
+}
+
+/// Extract a static keyword access path of length `1..=MAX_AUTO_NARROW_PATH_DEPTH` rooted at an
+/// unshadowed local in `targets`, supporting chained 2-arg `get` (`(:id (:customer order))`) and
+/// 2-arg `get-in` (`(get-in order [:customer :id])`).
+fn extract_static_path(
+    expr: &GExpr,
+    targets: &HashSet<&str>,
+    shadowed: &HashSet<String>,
+) -> Option<Vec<String>> {
+    match expr {
+        GExpr::Call {
+            op: PureExprOp::Get,
+            args,
+        } if args.len() == 2 => {
+            let key = static_get_key(&args[1])?.to_string();
+            if let GExpr::Local { name } = &args[0]
+                && targets.contains(name.as_str())
+                && !shadowed.contains(name)
+            {
+                return Some(vec![key]);
+            }
+            let mut prefix = extract_static_path(&args[0], targets, shadowed)?;
+            if prefix.len() >= MAX_AUTO_NARROW_PATH_DEPTH {
+                return None;
+            }
+            prefix.push(key);
+            Some(prefix)
+        }
+        GExpr::Call {
+            op: PureExprOp::GetIn,
+            args,
+        } if args.len() == 2 => {
+            let GExpr::Vector { items } = &args[1] else {
+                return None;
+            };
+            if items.is_empty() || items.len() > MAX_AUTO_NARROW_PATH_DEPTH {
+                return None;
+            }
+            let segs: Option<Vec<String>> = items
+                .iter()
+                .map(|it| static_get_key(it).map(str::to_string))
+                .collect();
+            let segs = segs?;
+            if let GExpr::Local { name } = &args[0]
+                && targets.contains(name.as_str())
+                && !shadowed.contains(name)
+            {
+                return Some(segs);
+            }
+            let mut prefix = extract_static_path(&args[0], targets, shadowed)?;
+            if prefix.len() + segs.len() > MAX_AUTO_NARROW_PATH_DEPTH {
+                return None;
+            }
+            prefix.extend(segs);
+            Some(prefix)
+        }
+        _ => None,
     }
 }
 
@@ -3573,81 +3695,67 @@ fn collect_narrowable_gexpr_pattern_defaults(
     pattern: &GPattern,
     targets: &HashSet<&str>,
     shadowed: &mut HashSet<String>,
-    fields: &mut BTreeSet<String>,
+    paths: &mut BTreeSet<Vec<String>>,
 ) -> bool {
     match pattern {
         GPattern::Wildcard | GPattern::Ident { .. } => true,
         GPattern::Keys { defaults, .. } => defaults
             .values()
-            .all(|d| collect_narrowable_gexpr_fields(d, targets, shadowed, fields)),
+            .all(|d| collect_narrowable_gexpr_paths(d, targets, shadowed, paths)),
         GPattern::Vector { items, rest, .. } => {
             items
                 .iter()
-                .all(|i| collect_narrowable_gexpr_pattern_defaults(i, targets, shadowed, fields))
+                .all(|i| collect_narrowable_gexpr_pattern_defaults(i, targets, shadowed, paths))
                 && rest.as_deref().is_none_or(|r| {
-                    collect_narrowable_gexpr_pattern_defaults(r, targets, shadowed, fields)
+                    collect_narrowable_gexpr_pattern_defaults(r, targets, shadowed, paths)
                 })
         }
     }
 }
 
 /// Returns `true` iff every unshadowed occurrence of any name in `targets` inside `expr` is the
-/// target of a 2-argument `PureExprOp::Get` with a static string/keyword key, collecting those
-/// keys into `fields`.
-fn collect_narrowable_gexpr_fields(
+/// root of a 2-arg static keyword path (`get` chain or `get-in`), collecting those paths.
+fn collect_narrowable_gexpr_paths(
     expr: &GExpr,
     targets: &HashSet<&str>,
     shadowed: &mut HashSet<String>,
-    fields: &mut BTreeSet<String>,
+    paths: &mut BTreeSet<Vec<String>>,
 ) -> bool {
+    if let Some(path) = extract_static_path(expr, targets, shadowed) {
+        paths.insert(path);
+        return true;
+    }
     match expr {
         GExpr::Lit { .. } | GExpr::Kw { .. } | GExpr::Big { .. } | GExpr::Ref { .. } => true,
         GExpr::Local { name } => shadowed.contains(name) || !targets.contains(name.as_str()),
-        GExpr::Call {
-            op: PureExprOp::Get,
-            args,
-        } if args.len() == 2 => {
-            if let GExpr::Local { name } = &args[0]
-                && targets.contains(name.as_str())
-                && !shadowed.contains(name)
-            {
-                if let Some(k) = static_get_key(&args[1]) {
-                    fields.insert(k.to_string());
-                    return true;
-                }
-                return false;
-            }
-            args.iter()
-                .all(|a| collect_narrowable_gexpr_fields(a, targets, shadowed, fields))
-        }
         GExpr::Call { args, .. } | GExpr::Fail { args, .. } | GExpr::Recur { args } => args
             .iter()
-            .all(|a| collect_narrowable_gexpr_fields(a, targets, shadowed, fields)),
+            .all(|a| collect_narrowable_gexpr_paths(a, targets, shadowed, paths)),
         GExpr::Vector { items } | GExpr::Set { items } => items
             .iter()
-            .all(|i| collect_narrowable_gexpr_fields(i, targets, shadowed, fields)),
+            .all(|i| collect_narrowable_gexpr_paths(i, targets, shadowed, paths)),
         GExpr::Entries { entries } => entries.iter().all(|(k, v)| {
-            collect_narrowable_gexpr_fields(k, targets, shadowed, fields)
-                && collect_narrowable_gexpr_fields(v, targets, shadowed, fields)
+            collect_narrowable_gexpr_paths(k, targets, shadowed, paths)
+                && collect_narrowable_gexpr_paths(v, targets, shadowed, paths)
         }),
         GExpr::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            collect_narrowable_gexpr_fields(cond, targets, shadowed, fields)
-                && collect_narrowable_gexpr_fields(then_branch, targets, shadowed, fields)
+            collect_narrowable_gexpr_paths(cond, targets, shadowed, paths)
+                && collect_narrowable_gexpr_paths(then_branch, targets, shadowed, paths)
                 && else_branch
                     .as_deref()
-                    .is_none_or(|e| collect_narrowable_gexpr_fields(e, targets, shadowed, fields))
+                    .is_none_or(|e| collect_narrowable_gexpr_paths(e, targets, shadowed, paths))
         }
         GExpr::Let { bindings, body } | GExpr::Loop { bindings, body, .. } => {
             let mut newly_shadowed = Vec::new();
             let mut ok = true;
             for b in bindings {
-                if !collect_narrowable_gexpr_fields(&b.value, targets, shadowed, fields)
+                if !collect_narrowable_gexpr_paths(&b.value, targets, shadowed, paths)
                     || !collect_narrowable_gexpr_pattern_defaults(
-                        &b.pattern, targets, shadowed, fields,
+                        &b.pattern, targets, shadowed, paths,
                     )
                 {
                     ok = false;
@@ -3662,7 +3770,7 @@ fn collect_narrowable_gexpr_fields(
                 }
             }
             if ok {
-                ok = collect_narrowable_gexpr_fields(body, targets, shadowed, fields);
+                ok = collect_narrowable_gexpr_paths(body, targets, shadowed, paths);
             }
             for n in newly_shadowed {
                 shadowed.remove(&n);
@@ -3676,11 +3784,11 @@ fn collect_narrowable_gexpr_fields(
             init,
             ..
         } => {
-            if !collect_narrowable_gexpr_fields(collection, targets, shadowed, fields) {
+            if !collect_narrowable_gexpr_paths(collection, targets, shadowed, paths) {
                 return false;
             }
             if let Some(init_expr) = init
-                && !collect_narrowable_gexpr_fields(init_expr, targets, shadowed, fields)
+                && !collect_narrowable_gexpr_paths(init_expr, targets, shadowed, paths)
             {
                 return false;
             }
@@ -3690,7 +3798,7 @@ fn collect_narrowable_gexpr_fields(
                     newly_shadowed.push(p.clone());
                 }
             }
-            let ok = collect_narrowable_gexpr_fields(body, targets, shadowed, fields);
+            let ok = collect_narrowable_gexpr_paths(body, targets, shadowed, paths);
             for n in newly_shadowed {
                 shadowed.remove(&n);
             }
@@ -3703,23 +3811,23 @@ fn collect_narrowable_gexpr_fields(
 fn rewrite_narrowed_pattern_defaults(
     pattern: &mut GPattern,
     targets: &HashSet<String>,
-    field_map: &BTreeMap<String, (SlotId, String)>,
+    path_map: &BTreeMap<Vec<String>, (SlotId, String)>,
     shadowed: &mut HashSet<String>,
-    used_keys: &mut BTreeSet<String>,
+    used_paths: &mut BTreeSet<Vec<String>>,
 ) {
     match pattern {
         GPattern::Wildcard | GPattern::Ident { .. } => {}
         GPattern::Keys { defaults, .. } => {
             for d in defaults.values_mut() {
-                rewrite_narrowed_gexpr(d, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_gexpr(d, targets, path_map, shadowed, used_paths);
             }
         }
         GPattern::Vector { items, rest, .. } => {
             for i in items {
-                rewrite_narrowed_pattern_defaults(i, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_pattern_defaults(i, targets, path_map, shadowed, used_paths);
             }
             if let Some(r) = rest {
-                rewrite_narrowed_pattern_defaults(r, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_pattern_defaults(r, targets, path_map, shadowed, used_paths);
             }
         }
     }
@@ -3728,22 +3836,15 @@ fn rewrite_narrowed_pattern_defaults(
 fn rewrite_narrowed_gexpr(
     expr: &mut GExpr,
     targets: &HashSet<String>,
-    field_map: &BTreeMap<String, (SlotId, String)>,
+    path_map: &BTreeMap<Vec<String>, (SlotId, String)>,
     shadowed: &mut HashSet<String>,
-    used_keys: &mut BTreeSet<String>,
+    used_paths: &mut BTreeSet<Vec<String>>,
 ) {
-    if let GExpr::Call {
-        op: PureExprOp::Get,
-        args,
-    } = expr
-        && args.len() == 2
-        && let GExpr::Local { name } = &args[0]
-        && targets.contains(name)
-        && !shadowed.contains(name)
-        && let Some(k) = static_get_key(&args[1])
-        && let Some((_, local_name)) = field_map.get(k)
+    let target_refs: HashSet<&str> = targets.iter().map(String::as_str).collect();
+    if let Some(path) = extract_static_path(expr, &target_refs, shadowed)
+        && let Some((_, local_name)) = path_map.get(&path)
     {
-        used_keys.insert(k.to_string());
+        used_paths.insert(path);
         *expr = GExpr::Local {
             name: local_name.clone(),
         };
@@ -3758,18 +3859,18 @@ fn rewrite_narrowed_gexpr(
         | GExpr::Local { .. } => {}
         GExpr::Call { args, .. } | GExpr::Fail { args, .. } | GExpr::Recur { args } => {
             for a in args {
-                rewrite_narrowed_gexpr(a, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_gexpr(a, targets, path_map, shadowed, used_paths);
             }
         }
         GExpr::Vector { items } | GExpr::Set { items } => {
             for i in items {
-                rewrite_narrowed_gexpr(i, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_gexpr(i, targets, path_map, shadowed, used_paths);
             }
         }
         GExpr::Entries { entries } => {
             for (k, v) in entries {
-                rewrite_narrowed_gexpr(k, targets, field_map, shadowed, used_keys);
-                rewrite_narrowed_gexpr(v, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_gexpr(k, targets, path_map, shadowed, used_paths);
+                rewrite_narrowed_gexpr(v, targets, path_map, shadowed, used_paths);
             }
         }
         GExpr::If {
@@ -3777,22 +3878,22 @@ fn rewrite_narrowed_gexpr(
             then_branch,
             else_branch,
         } => {
-            rewrite_narrowed_gexpr(cond, targets, field_map, shadowed, used_keys);
-            rewrite_narrowed_gexpr(then_branch, targets, field_map, shadowed, used_keys);
+            rewrite_narrowed_gexpr(cond, targets, path_map, shadowed, used_paths);
+            rewrite_narrowed_gexpr(then_branch, targets, path_map, shadowed, used_paths);
             if let Some(el) = else_branch {
-                rewrite_narrowed_gexpr(el, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_gexpr(el, targets, path_map, shadowed, used_paths);
             }
         }
         GExpr::Let { bindings, body } | GExpr::Loop { bindings, body, .. } => {
             let mut newly_shadowed = Vec::new();
             for b in bindings {
-                rewrite_narrowed_gexpr(&mut b.value, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_gexpr(&mut b.value, targets, path_map, shadowed, used_paths);
                 rewrite_narrowed_pattern_defaults(
                     &mut b.pattern,
                     targets,
-                    field_map,
+                    path_map,
                     shadowed,
-                    used_keys,
+                    used_paths,
                 );
                 let mut names = Vec::new();
                 collect_pattern_bound_names(&b.pattern, &mut names);
@@ -3802,7 +3903,7 @@ fn rewrite_narrowed_gexpr(
                     }
                 }
             }
-            rewrite_narrowed_gexpr(body, targets, field_map, shadowed, used_keys);
+            rewrite_narrowed_gexpr(body, targets, path_map, shadowed, used_paths);
             for n in newly_shadowed {
                 shadowed.remove(&n);
             }
@@ -3814,9 +3915,9 @@ fn rewrite_narrowed_gexpr(
             init,
             ..
         } => {
-            rewrite_narrowed_gexpr(collection, targets, field_map, shadowed, used_keys);
+            rewrite_narrowed_gexpr(collection, targets, path_map, shadowed, used_paths);
             if let Some(init_expr) = init {
-                rewrite_narrowed_gexpr(init_expr, targets, field_map, shadowed, used_keys);
+                rewrite_narrowed_gexpr(init_expr, targets, path_map, shadowed, used_paths);
             }
             let mut newly_shadowed = Vec::new();
             for p in params {
@@ -3824,7 +3925,7 @@ fn rewrite_narrowed_gexpr(
                     newly_shadowed.push(p.clone());
                 }
             }
-            rewrite_narrowed_gexpr(body, targets, field_map, shadowed, used_keys);
+            rewrite_narrowed_gexpr(body, targets, path_map, shadowed, used_paths);
             for n in newly_shadowed {
                 shadowed.remove(&n);
             }

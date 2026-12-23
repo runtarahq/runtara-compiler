@@ -960,7 +960,6 @@ fn nested_object_array_schemas_pure_op_types_and_loop_recur_fixpoint_are_checked
 
 #[test]
 fn scope_at_reports_typed_bindings_origins_and_loop_context() {
-    use runtara_lisp::node_ids::NodeIdMap;
     use runtara_lisp_analysis::{BindingOrigin, scope_at};
 
     let decls = typed_effects();
@@ -980,7 +979,6 @@ fn scope_at_reports_typed_bindings_origins_and_loop_context() {
           i))
       :unpaid)))"#;
     let wf = parse_workflow(src).unwrap();
-    let ids = NodeIdMap::build(&wf);
     let opts = ValidationOptions {
         effects: Some(&decls),
         ..ValidationOptions::default()
@@ -1001,14 +999,8 @@ fn scope_at_reports_typed_bindings_origins_and_loop_context() {
     assert_eq!(at_order.helpers[0].name, "fmt-id");
     assert!(at_order.variables.contains_key("apiKey"));
 
-    // 2. At the outer `if` node: `order` is in scope as `StepOutput` with full output fields!
-    let if_id = ids
-        .expr_node_ids
-        .values()
-        .find(|id| id.starts_with("if"))
-        .unwrap()
-        .clone();
-    let at_if = scope_at(&wf, Some(&if_id), &opts);
+    // 2. At the outer `if` node (`if-1`): `order` is in scope as `StepOutput` with full output fields!
+    let at_if = scope_at(&wf, Some("if-1"), &opts);
     assert!(at_if.found);
     let order_binding = at_if
         .bindings
@@ -1048,4 +1040,78 @@ fn scope_at_reports_typed_bindings_origins_and_loop_context() {
         serde_json::to_value(&at_loop_if).unwrap()["inLoop"],
         json!(true)
     );
+}
+
+#[test]
+fn impossible_comparisons_and_dead_branches_are_detected_in_if_when_and_cond() {
+    let decls = typed_effects();
+
+    // 1. Disjoint type comparison `(= (:status_code resp) "200")` -> E035 (Error) + W088 (dead `then`).
+    let disjoint = workflow(
+        "[http :as http]",
+        "{:name \"x\"}",
+        "(let [resp (http/http-request {:url \"https://example.com\"})]
+           (if (= (:status_code resp) \"200\") :ok :fail))",
+    );
+    let diags = validate_workflow(&parse_workflow(&disjoint).unwrap(), Some(&decls));
+    assert!(
+        diags.iter().any(|d| d.code == "E035"
+            && d.severity == DiagnosticSeverity::Error
+            && d.params["reason"] == json!("disjoint-types")
+            && d.params["left"] == json!("integer")
+            && d.params["right"] == json!("string")),
+        "{diags:#?}"
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "W088"
+            && d.severity == DiagnosticSeverity::Warning
+            && d.params["branch"] == json!("then")),
+        "{diags:#?}"
+    );
+
+    // 2. Integer vs double `(= (:status_code resp) 200.0)` is VALID (`equiv` compares numbers by value!).
+    let num_eq_ok = workflow(
+        "[http :as http]",
+        "{:name \"x\"}",
+        "(let [resp (http/http-request {:url \"https://example.com\"})]
+           (if (= (:status_code resp) 200.0) :ok :fail))",
+    );
+    assert!(validate_workflow(&parse_workflow(&num_eq_ok).unwrap(), Some(&decls)).is_empty());
+
+    // 3. Impossible enum comparison in `if` / `cond` -> E035 with `didYouMean` + W088.
+    let bad_enum_if = workflow(
+        "[store :as store]",
+        "{:name \"x\"}",
+        "(let [order (store/get-order {:id \"1\"})]
+           (cond
+             (= (:status order) \"paid\") :done
+             (= (:status order) \"paid\") :duplicate
+             (= (:status order) \"padi\") :typo
+             :else :other))",
+    );
+    let diags = validate_workflow(&parse_workflow(&bad_enum_if).unwrap(), Some(&decls));
+    assert!(
+        diags.iter().any(|d| d.code == "E035"
+            && d.severity == DiagnosticSeverity::Error
+            && d.params["reason"] == json!("impossible-enum")
+            && d.params["didYouMean"] == json!(["paid"])),
+        "{diags:#?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "W088" && d.params["reason"] == json!("contradicts-prior-branch")),
+        "expected duplicate cond arm to trigger W088: {diags:#?}"
+    );
+
+    // 4. Disjoint type predicate `(when (string? (:status_code resp)) ...)` -> W088.
+    let dead_pred = workflow(
+        "[http :as http]",
+        "{:name \"x\"}",
+        "(let [resp (http/http-request {:url \"https://example.com\"})]
+           (when (string? (:status_code resp)) :never))",
+    );
+    let diags = validate_workflow(&parse_workflow(&dead_pred).unwrap(), Some(&decls));
+    assert_eq!(codes(&diags), ["W088"], "{diags:#?}");
+    assert_eq!(diags[0].params["reason"], json!("disjoint-type-predicate"));
 }

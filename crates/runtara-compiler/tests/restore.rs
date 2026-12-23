@@ -1663,6 +1663,79 @@ fn auto_narrowed_effect_fields_restore_identically_to_replay() {
     }
 }
 
+#[test]
+fn auto_narrowed_pure_bindings_and_nested_paths_restore_identically_to_replay() {
+    let program = "(defn run [data]
+      (let [order (store/get-order {:id 1})
+            meta  (assoc (:raw data) :tag \"ok\")
+            _     (wf/wait-for-signal)
+            res   (try
+                    (fn []
+                      (let [m ^{:id \"sig2\"} (wf/wait-for-signal)]
+                        {:cid (:id (:customer order))
+                         :zip (get-in order [:customer :address :zip])
+                         :tag (:tag meta)
+                         :mid (get-in meta [:nested :id])
+                         :sig (:ok m)}))
+                    (fn [e]
+                      {:err (:code e)
+                       :cid (:id (:customer order))
+                       :mid (get-in meta [:nested :id])}))]
+        res))";
+    let compiled = ready(program);
+    for (label, raw_data, order_val, sig2_ans, expected) in [
+        (
+            "nested maps with unused blobs",
+            json!({"nested": {"id": "m-1", "huge": "a".repeat(1024)}, "drop": "b".repeat(1024)}),
+            json!({"customer": {"id": "c-1", "address": {"zip": "12345", "drop": "c".repeat(1024)}}}),
+            Answer::Value(json!({"ok": true})),
+            json!({"cid": "c-1", "zip": "12345", "tag": "ok", "mid": "m-1", "sig": true}),
+        ),
+        (
+            "missing intermediate map yields nil at every depth",
+            json!({}),
+            json!({"customer": null}),
+            Answer::Value(json!({"ok": false})),
+            json!({"cid": null, "zip": null, "tag": "ok", "mid": null, "sig": false}),
+        ),
+        (
+            "non-map intermediate yields nil",
+            json!({"nested": 42}),
+            json!({"customer": "not-a-map"}),
+            Answer::Value(json!({"ok": true})),
+            json!({"cid": null, "zip": null, "tag": "ok", "mid": null, "sig": true}),
+        ),
+        (
+            "error unwind reads nested narrowed slots inside try handler",
+            json!({"nested": {"id": "m-err"}}),
+            json!({"customer": {"id": "c-err"}}),
+            Answer::Error(json!({"code": "BOOM"})),
+            json!({"err": "BOOM", "cid": "c-err", "mid": "m-err"}),
+        ),
+    ] {
+        let data = json!({"raw": raw_data});
+        let script = vec![
+            ("store/get-order", Answer::NotYet(json!("w0"))),
+            ("store/get-order", Answer::Value(order_val)),
+            ("runtara.core/wait-for-signal", Answer::NotYet(json!("w1"))),
+            ("runtara.core/wait-for-signal", Answer::Value(json!({}))),
+            ("runtara.core/wait-for-signal", Answer::NotYet(json!("w2"))),
+            ("runtara.core/wait-for-signal", sig2_ans),
+        ];
+        let replayed = drive(&compiled, &data, &script, Keeps::None, Crash::Never);
+        assert_eq!(replayed.ended, Ended::Value(expected), "{label}");
+        for (keeps, crash) in [
+            (Keeps::Every, Crash::Never),
+            (Keeps::OneIn(2), Crash::Never),
+            (Keeps::Every, Crash::EveryRun(1)),
+        ] {
+            let driven = drive(&compiled, &data, &script, keeps, crash);
+            assert_eq!(driven.ended, replayed.ended, "{label} {keeps:?} {crash:?}");
+            assert_eq!(driven.calls, replayed.calls, "{label} {keeps:?} {crash:?}");
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 96, failure_persistence: None, ..ProptestConfig::default() })]
 

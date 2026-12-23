@@ -85,9 +85,13 @@ update the documentation in the same change.
   lookahead (`mode = 1`) and ordered execution (`mode = 0`); when a
   sequential `Each` step's return value is provably discarded
   (`Group::result_used == false`), `sm.rs` elides its `EachResults` buffer
-  so snapshots remain O(1). `horizon.rs` runs Event-Horizon and snapshot
-  diagnostics directly over the verified `CompiledProgram` IR without a Wasm
-  runtime module; `upgrade.rs` diffs two `Description`s, `Tables`, or
+  so snapshots remain O(1), and `narrow_live_fields` automatically hoists
+  1–4 hop static keyword projections (`(:id (:customer x))`,
+  `(get-in x [:customer :id])`) off effect results and pure map bindings so
+  unused fields are omitted from snapshots. `horizon.rs` runs Event-Horizon
+  and snapshot diagnostics (`W101`, `W103`, `W104`, `W106`, `W108`, `W109`)
+  and builds `HorizonPlan` (including `SnapshotBudget`) directly over the
+  verified `CompiledProgram` IR without a Wasm runtime module; `upgrade.rs` diffs two `Description`s, `Tables`, or
   workflow sources (`diff_descriptions`, `diff_tables`, `diff_workflows`)
   against durability key templates, provenance, `OrderTables`, and
   `Description::build`. The description gives each site its live map

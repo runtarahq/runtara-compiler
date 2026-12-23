@@ -14,6 +14,7 @@ use runtara_lisp::pure_expr::PureExprOp;
 use runtara_lisp::span::{Diagnostic, Span};
 use runtara_lisp::{EffectDeclarations, parse_workflow};
 use runtara_lisp_forms::{Forms, GExpr, lower_workflow_with};
+use runtara_lisp_rt::tables::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,6 +23,10 @@ use crate::workflow::{CompileError, Live};
 
 /// Maximum active wave tickets in `runtara-lisp-rt` before wave lookahead stops early.
 pub const MAX_WAVE_TICKETS: u32 = 512;
+
+/// Default live-slot threshold at a suspension point above which `W109` warns about
+/// snapshot live-state size.
+pub const HIGH_LIVE_SLOT_THRESHOLD: usize = 12;
 
 /// Complete static Event-Horizon & snapshot execution plan for a workflow, without linking Wasm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,10 +42,51 @@ pub struct HorizonPlan {
     pub waves: Vec<WaveGroupPlan>,
     /// Sequential `Each` (`mapv`) steps and whether their result buffer was elided.
     pub each_buffers: Vec<EachBufferPlan>,
-    /// Effect-result bindings automatically narrowed by the compiler before suspensions.
+    /// Bindings automatically narrowed by the compiler before suspensions.
     pub narrowed_bindings: Vec<NarrowedBindingPlan>,
-    /// Exact post-`sm` Event-Horizon & snapshot diagnostics (`W101`, `W103`, `W104`, `W106`).
+    /// Snapshot growth budget summary (peak live slots/buffers, nested buffers, high live-slot sites).
+    pub budget: SnapshotBudget,
+    /// Exact post-`sm` Event-Horizon & snapshot diagnostics (`W101`, `W103`, `W104`, `W106`, `W108`, `W109`).
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Static snapshot size and growth budget summary for a [`HorizonPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotBudget {
+    /// Peak number of live non-parameter slots at any suspension/checkpoint point.
+    pub max_live_slots: usize,
+    /// Peak number of live sequential `EachResults` buffers at any suspension/checkpoint point.
+    pub max_live_buffers: usize,
+    /// Live-slot threshold used to flag high live-slot suspension points (`W109`).
+    pub high_live_slot_threshold: usize,
+    /// Suspension sites with nested `EachResults` buffers (inside a loop or outer `Each`).
+    pub nested_buffer_sites: Vec<NestedBufferSite>,
+    /// Suspension sites whose live non-parameter slot count meets or exceeds `high_live_slot_threshold`.
+    pub high_live_slot_sites: Vec<HighLiveSlotSite>,
+}
+
+/// One suspension site where an `EachResults` buffer is live inside an enclosing loop or `Each`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedBufferSite {
+    pub branch: u32,
+    pub pc: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub depth: usize,
+    pub buffer_count: usize,
+}
+
+/// One suspension site with a high number of live slots (`>= HIGH_LIVE_SLOT_THRESHOLD`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighLiveSlotSite {
+    pub branch: u32,
+    pub pc: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    pub live_slots: usize,
 }
 
 /// Summary of one compiled branch in a [`HorizonPlan`].
@@ -310,6 +356,8 @@ pub fn inspect_program_plan(
         });
     }
 
+    let budget = compute_snapshot_budget(program, &branches);
+
     HorizonPlan {
         ahead_enabled: program.ahead,
         max_path_depth: program.max_path_depth,
@@ -317,6 +365,7 @@ pub fn inspect_program_plan(
         waves,
         each_buffers,
         narrowed_bindings,
+        budget,
         diagnostics,
     }
 }
@@ -346,6 +395,7 @@ pub fn analyze_program(
     let has_any_start =
         effects.is_some_and(|decls| decls.iter().any(|d| d.imports.start.is_some()));
     let branch_startable = compute_branch_startable(program, effects);
+    let enclosing_passes = compute_branch_enclosing_passes(program);
 
     for branch in &program.branches {
         check_loop_accumulation(program, branch, &mut diagnostics);
@@ -358,9 +408,284 @@ pub fn analyze_program(
             &branch_startable,
             &mut diagnostics,
         );
+        check_snapshot_budget_for_branch(
+            program,
+            branch,
+            enclosing_passes[branch.id as usize],
+            &mut diagnostics,
+        );
     }
 
     diagnostics
+}
+
+fn compute_branch_enclosing_passes(program: &CompiledProgram) -> Vec<usize> {
+    let mut enclosing = vec![0usize; program.branches.len()];
+    // Branches are lowered top-down (parent before child), iterate to fixpoint for safety.
+    loop {
+        let mut changed = false;
+        for (b_idx, branch) in program.branches.iter().enumerate() {
+            let base = enclosing[b_idx];
+            for blk in &branch.blocks {
+                let blk_passes = base
+                    + blk
+                        .path_entries
+                        .iter()
+                        .filter(|e| matches!(e, Entry::Pass(_)))
+                        .count();
+                match &blk.term {
+                    Term::ForkPar { children, .. } => {
+                        for c in children {
+                            let cid = c.branch as usize;
+                            if blk_passes > enclosing[cid] {
+                                enclosing[cid] = blk_passes;
+                                changed = true;
+                            }
+                        }
+                    }
+                    Term::ForkEach { branch: cb, .. } => {
+                        let cid = *cb as usize;
+                        let child_passes = blk_passes + 1;
+                        if child_passes > enclosing[cid] {
+                            enclosing[cid] = child_passes;
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    enclosing
+}
+
+fn is_capturable_suspension_term(program: &CompiledProgram, term: &Term) -> bool {
+    match term {
+        Term::Effect { site, .. } => !program
+            .synthetic_sites
+            .get(*site as usize)
+            .copied()
+            .unwrap_or(false),
+        Term::ForkPar { .. } | Term::ForkEach { .. } => true,
+        _ => false,
+    }
+}
+
+fn suspension_step_id_and_span(
+    program: &CompiledProgram,
+    branch: &CompiledBranch,
+    blk: &crate::sm::Block,
+) -> (Option<String>, Span) {
+    let group_step_id = |gid: u32| -> Option<String> {
+        program
+            .tables
+            .groups
+            .get(gid as usize)
+            .map(|g| g.step_id.clone())
+    };
+    let group_span =
+        |gid: u32| -> Option<Span> { program.step_spans.get(gid as usize).copied().flatten() };
+    match &blk.term {
+        Term::Effect { site, .. } => {
+            let gid = program
+                .tables
+                .sites
+                .get(*site as usize)
+                .and_then(|m| m.group)
+                .or_else(|| blk.open_groups.first().copied())
+                .or(branch.group);
+            let span = program
+                .site_spans
+                .get(*site as usize)
+                .copied()
+                .flatten()
+                .or_else(|| gid.and_then(group_span))
+                .unwrap_or_default();
+            (gid.and_then(group_step_id), span)
+        }
+        Term::ForkPar { step_groups, .. } => {
+            let gid = step_groups
+                .first()
+                .copied()
+                .or_else(|| blk.open_groups.first().copied())
+                .or(branch.group);
+            (
+                gid.and_then(group_step_id),
+                gid.and_then(group_span).unwrap_or_default(),
+            )
+        }
+        Term::ForkEach { each_group, .. } => (
+            group_step_id(*each_group),
+            group_span(*each_group).unwrap_or_default(),
+        ),
+        _ => {
+            let gid = blk.open_groups.first().copied().or(branch.group);
+            (
+                gid.and_then(group_step_id),
+                gid.and_then(group_span).unwrap_or_default(),
+            )
+        }
+    }
+}
+
+fn compute_snapshot_budget(program: &CompiledProgram, branches: &[BranchPlan]) -> SnapshotBudget {
+    let enclosing_passes = compute_branch_enclosing_passes(program);
+    let mut max_live_slots = 0usize;
+    let mut max_live_buffers = 0usize;
+    for bp in branches {
+        for sp in &bp.suspension_points {
+            max_live_slots = max_live_slots.max(sp.live_slot_count);
+            max_live_buffers = max_live_buffers.max(sp.live_buffer_count);
+        }
+    }
+
+    let mut nested_buffer_sites = Vec::new();
+    let mut high_live_slot_sites = Vec::new();
+    for branch in &program.branches {
+        let base_passes = enclosing_passes[branch.id as usize];
+        let mut reported_nested_bufs: BTreeSet<u32> = BTreeSet::new();
+        for (pc_idx, blk) in branch.blocks.iter().enumerate() {
+            if !is_capturable_suspension_term(program, &blk.term) {
+                continue;
+            }
+            let pc = pc_idx as u32;
+            let (step_id, _) = suspension_step_id_and_span(program, branch, blk);
+
+            if let Some(innermost_buf) = blk.live_buffers_in.last() {
+                let has_nested = blk.live_buffers_in.len() >= 2
+                    || blk.live_buffers_in.iter().any(|b| {
+                        let prefix_len = (b.at_depth as usize).min(blk.path_entries.len());
+                        base_passes
+                            + blk.path_entries[..prefix_len]
+                                .iter()
+                                .filter(|e| matches!(e, Entry::Pass(_)))
+                                .count()
+                            >= 1
+                    });
+                if has_nested && reported_nested_bufs.insert(innermost_buf.buf) {
+                    let depth = base_passes
+                        + blk
+                            .path_entries
+                            .iter()
+                            .filter(|e| matches!(e, Entry::Pass(_)))
+                            .count();
+                    nested_buffer_sites.push(NestedBufferSite {
+                        branch: branch.id,
+                        pc,
+                        step_id: step_id.clone(),
+                        depth,
+                        buffer_count: blk.live_buffers_in.len(),
+                    });
+                }
+            }
+
+            let live_slots = blk
+                .live_in
+                .iter()
+                .filter(|&&s| s >= branch.num_params)
+                .count();
+            if live_slots >= HIGH_LIVE_SLOT_THRESHOLD {
+                high_live_slot_sites.push(HighLiveSlotSite {
+                    branch: branch.id,
+                    pc,
+                    step_id,
+                    live_slots,
+                });
+            }
+        }
+    }
+
+    SnapshotBudget {
+        max_live_slots,
+        max_live_buffers,
+        high_live_slot_threshold: HIGH_LIVE_SLOT_THRESHOLD,
+        nested_buffer_sites,
+        high_live_slot_sites,
+    }
+}
+
+/// W108 & W109: flag nested `EachResults` buffers inside loops / outer `Each` forms
+/// (O(N×M) snapshot growth) and high live-slot suspension points.
+fn check_snapshot_budget_for_branch(
+    program: &CompiledProgram,
+    branch: &CompiledBranch,
+    base_passes: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut reported_nested_bufs: BTreeSet<u32> = BTreeSet::new();
+    for (pc_idx, blk) in branch.blocks.iter().enumerate() {
+        if !is_capturable_suspension_term(program, &blk.term) {
+            continue;
+        }
+        let pc = pc_idx as u32;
+        let (step_id, span) = suspension_step_id_and_span(program, branch, blk);
+
+        if let Some(innermost_buf) = blk.live_buffers_in.last() {
+            let has_nested = blk.live_buffers_in.len() >= 2
+                || blk.live_buffers_in.iter().any(|b| {
+                    let prefix_len = (b.at_depth as usize).min(blk.path_entries.len());
+                    base_passes
+                        + blk.path_entries[..prefix_len]
+                            .iter()
+                            .filter(|e| matches!(e, Entry::Pass(_)))
+                            .count()
+                        >= 1
+                });
+            if has_nested && reported_nested_bufs.insert(innermost_buf.buf) {
+                let depth = base_passes
+                    + blk
+                        .path_entries
+                        .iter()
+                        .filter(|e| matches!(e, Entry::Pass(_)))
+                        .count();
+                let buf_count = blk.live_buffers_in.len();
+                let step_label = step_id
+                    .clone()
+                    .unwrap_or_else(|| format!("branch-{}:pc-{pc}", branch.id));
+                diagnostics.push(
+                    Diagnostic::warning(
+                        "W108",
+                        format!(
+                            "nested mapping buffer at `{step_label}` (loop/mapping depth {depth}, {buf_count} live result buffer(s)) can cause O(N×M) snapshot growth"
+                        ),
+                        span,
+                    )
+                    .with_hint(
+                        "discard unused inner mapping results (bind to `_`), reduce/aggregate incrementally, or move inner fan-out to a bounded step",
+                    )
+                    .with_param("stepId", step_label.as_str())
+                    .with_param("depth", depth as u64)
+                    .with_param("bufferCount", buf_count as u64),
+                );
+            }
+        }
+
+        let live_slots = blk
+            .live_in
+            .iter()
+            .filter(|&&s| s >= branch.num_params)
+            .count();
+        if live_slots >= HIGH_LIVE_SLOT_THRESHOLD {
+            diagnostics.push(
+                Diagnostic::warning(
+                    "W109",
+                    format!(
+                        "suspension point pc {pc} carries {live_slots} live slots (threshold {HIGH_LIVE_SLOT_THRESHOLD}), increasing snapshot size"
+                    ),
+                    span,
+                )
+                .with_hint(
+                    "narrow large bindings early or group related fields into a smaller derived map before suspending",
+                )
+                .with_param("pc", pc as u64)
+                .with_param("liveSlots", live_slots as u64)
+                .with_param("threshold", HIGH_LIVE_SLOT_THRESHOLD as u64),
+            );
+        }
+    }
 }
 
 fn compute_branch_startable(
@@ -1276,25 +1601,28 @@ mod tests {
         );
 
         // Automatic compiler field narrowing eliminates W103 for 2-arg static keyword reads on
-        // effect results...
+        // effect results, pure map bindings, and nested static paths...
         let auto_narrowed = run_horizon(
             "(let [order (store/get-order {:id 1})
+                   purem (assoc (:raw data) :tag \"x\")
                    _     (sync/log {:m 1})
                    _     (mail/send {:m 2})]
-               (:id order))",
+               {:id (:id order)
+                :cid (:id (:customer order))
+                :pid (get-in purem [:meta :id])})",
         );
         assert!(
             !auto_narrowed.iter().any(|d| d.code == "W103"),
-            "compiler should auto-narrow `order`: {auto_narrowed:#?}"
+            "compiler should auto-narrow effect results, pure map bindings, and nested paths: {auto_narrowed:#?}"
         );
 
-        // ...while non-auto-narrowed bindings (e.g. a pure binding or 3-arg `get` with default)
-        // still report W103 on exact sm.rs live_in.
+        // ...while non-auto-narrowed bindings (e.g. 3-arg `get` with default, which distinguishes
+        // missing key from `nil`) still report W103 on exact sm.rs live_in.
         let w103 = run_horizon(
             "(let [order (assoc (:raw data) :tag \"x\")
                    _     (sync/log {:m 1})
                    _     (mail/send {:m 2})]
-               (:id order))",
+               (get order :id \"fallback\"))",
         );
         assert!(
             w103.iter().any(|d| d.code == "W103"
@@ -1364,5 +1692,111 @@ mod tests {
         let json = serde_json::to_value(&plan).unwrap();
         assert_eq!(json["aheadEnabled"], json!(true));
         assert!(json["narrowedBindings"].is_array());
+        assert!(json["budget"]["maxLiveSlots"].is_u64());
+    }
+
+    #[test]
+    fn snapshot_budget_flags_nested_each_buffers_and_high_live_slots() {
+        // 1. Nested sequential `mapv` inside `mapv` (both results kept) -> W108.
+        let nested_mapv = "(ns t (:require [sync :as sync]))
+(defn run [data]
+  ^{:id \"outer\"}
+  (mapv (fn [x]
+          ^{:id \"inner\"}
+          (mapv (fn [y] (sync/log {:x x :y y})) (:ys data)))
+        (:xs data)))";
+        let plan_nested = inspect_horizon_plan(nested_mapv, &effects(), &NoForms).unwrap();
+        assert!(
+            plan_nested.diagnostics.iter().any(|d| d.code == "W108"
+                && d.params["depth"] == json!(2)
+                && d.params["bufferCount"] == json!(2)),
+            "expected W108 on nested mapv: {:#?}",
+            plan_nested.diagnostics
+        );
+        assert_eq!(plan_nested.budget.max_live_buffers, 2);
+        assert_eq!(plan_nested.budget.nested_buffer_sites.len(), 1);
+
+        // 2. Kept sequential `mapv` inside `loop` -> W108.
+        let mapv_in_loop = "(ns t (:require [sync :as sync]))
+(defn run [data]
+  (loop [i 0 out []]
+    (if (< i 3)
+      (let [batch (mapv (fn [x] (sync/log {:i i :x x})) (:xs data))]
+        (recur (inc i) batch))
+      out)))";
+        let plan_loop = inspect_horizon_plan(mapv_in_loop, &effects(), &NoForms).unwrap();
+        assert!(
+            plan_loop.diagnostics.iter().any(|d| d.code == "W108"
+                && d.params["depth"] == json!(2)
+                && d.params["bufferCount"] == json!(1)),
+            "expected W108 on mapv inside loop: {:#?}",
+            plan_loop.diagnostics
+        );
+        assert_eq!(plan_loop.budget.nested_buffer_sites.len(), 1);
+
+        // 3. Discarded inner `mapv` inside `mapv` or `loop` -> buffer elided -> NO W108!
+        let elided_inner = "(ns t (:require [sync :as sync]))
+(defn run [data]
+  ^{:id \"outer\"}
+  (mapv (fn [x]
+          (let [_ ^{:id \"inner\"} (mapv (fn [y] (sync/log {:x x :y y})) (:ys data))]
+            x))
+        (:xs data)))";
+        let plan_elided = inspect_horizon_plan(elided_inner, &effects(), &NoForms).unwrap();
+        assert!(
+            !plan_elided.diagnostics.iter().any(|d| d.code == "W108"),
+            "elided inner mapv should not trigger W108: {:#?}",
+            plan_elided.diagnostics
+        );
+        assert!(plan_elided.budget.nested_buffer_sites.is_empty());
+
+        // 4. High live-slot suspension point (>= HIGH_LIVE_SLOT_THRESHOLD live slots) -> W109.
+        let high_slots = "(ns t (:require [store :as store] [sync :as sync]))
+(defn run [data]
+  (let [v0  (store/get-order {:id 0})
+        v1  (store/get-order {:id 1})
+        v2  (store/get-order {:id 2})
+        v3  (store/get-order {:id 3})
+        v4  (store/get-order {:id 4})
+        v5  (store/get-order {:id 5})
+        v6  (store/get-order {:id 6})
+        v7  (store/get-order {:id 7})
+        v8  (store/get-order {:id 8})
+        v9  (store/get-order {:id 9})
+        v10 (store/get-order {:id 10})
+        v11 (store/get-order {:id 11})
+        _   (sync/log {:m \"suspend\"})]
+    [v0 v1 v2 v3 v4 v5 v6 v7 v8 v9 v10 v11]))";
+        let plan_high = inspect_horizon_plan(high_slots, &effects(), &NoForms).unwrap();
+        assert!(
+            plan_high.diagnostics.iter().any(|d| d.code == "W109"
+                && d.params["liveSlots"].as_u64().unwrap() >= HIGH_LIVE_SLOT_THRESHOLD as u64
+                && d.params["threshold"] == json!(HIGH_LIVE_SLOT_THRESHOLD)),
+            "expected W109 on high live-slot suspension: {:#?}",
+            plan_high.diagnostics
+        );
+        assert!(plan_high.budget.max_live_slots >= HIGH_LIVE_SLOT_THRESHOLD);
+        assert!(!plan_high.budget.high_live_slot_sites.is_empty());
+
+        // Verify all emitted diagnostics strictly conform to DIAGNOSTIC_PARAMS.
+        for diag in plan_nested
+            .diagnostics
+            .iter()
+            .chain(plan_loop.diagnostics.iter())
+            .chain(plan_high.diagnostics.iter())
+        {
+            let allowed = runtara_lisp::span::DIAGNOSTIC_PARAMS
+                .iter()
+                .find(|(code, _)| *code == diag.code)
+                .map(|(_, ps)| *ps)
+                .unwrap_or(&[]);
+            for key in diag.params.keys() {
+                assert!(
+                    allowed.contains(&key.as_str()),
+                    "unexpected param `{key}` on {} (allowed: {allowed:?})",
+                    diag.code
+                );
+            }
+        }
     }
 }

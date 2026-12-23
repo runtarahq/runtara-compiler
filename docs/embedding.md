@@ -218,10 +218,11 @@ place: which construct a canvas shows at a span is the canvas's to say.
 
 Beyond default validation (which includes cross-step schema/occurrence
 typing with nested object/array input checking, pure-operator type checking
-`E034`, 2-pass loop `recur` fixpoint typing, misplaced step-option detection
-`E027`, unknown input/field checks `E026`/`E029`/`E031`, strict workflow
-`:outputs` checks `E030` plus extra-key warning `W083`), two additive
-static analyses are available:
+`E034`, impossible equality/enum comparison checks `E035` and dead-branch
+warnings `W088`, 2-pass loop `recur` fixpoint typing, misplaced step-option
+detection `E027`, unknown input/field checks `E026`/`E029`/`E031`, strict
+workflow `:outputs` checks `E030` plus extra-key warning `W083`), three
+additive static analyses are available:
 
 - **Event-Horizon & snapshot lints & Horizon Plan**: enable
   `ValidationOptions::horizon_lints = true` (or call
@@ -229,8 +230,11 @@ static analyses are available:
   `W099`, `W101`–`W107`), or call
   `runtara_compiler::horizon::analyze_workflow` / `analyze_program` /
   `inspect_horizon_plan` for exact post-`Forms`/post-`sm` liveness,
-  wave-parallelism, elided buffer, and auto-narrowed slot reports without
-  linking a Wasm runtime module.
+  wave-parallelism, elided buffer, auto-narrowed slot (effect results, pure
+  map bindings, and nested static keyword paths), and snapshot growth budget
+  reports (`HorizonPlan::budget`, `W108` nested `EachResults` buffers,
+  `W109` high live-slot suspension points) without linking a Wasm runtime
+  module.
 - **Typed scope & multi-error parse recovery**: call
   `runtara_lisp_analysis::scope_at` to inspect every in-scope binding and its
   inferred `EffectType` schema at any workflow node id, and

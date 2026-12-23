@@ -277,6 +277,10 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     ("E032", &["effect", "input", "binding"]),
     ("E033", &["value", "allowed", "didYouMean"]),
     ("E034", &["op", "expected", "found"]),
+    (
+        "E035",
+        &["op", "left", "right", "reason", "allowed", "didYouMean"],
+    ),
     ("E137", &["variable"]),
     ("E147", &["what", "value"]),
     ("E150", &["variable", "type"]),
@@ -290,6 +294,7 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     // Output & Event-Horizon / snapshot warnings.
     ("W083", &["field", "reason", "didYouMean"]),
     ("W084", &[]),
+    ("W088", &["branch", "reason"]),
     // Event-Horizon & snapshot advisory lints.
     ("W099", &["future"]),
     ("W101", &["binding", "op"]),
@@ -299,6 +304,8 @@ pub const DIAGNOSTIC_PARAMS: &[(&str, &[&str])] = &[
     ("W105", &["branch", "reason"]),
     ("W106", &["limit", "maxWaveTickets"]),
     ("W107", &["binding"]),
+    ("W108", &["stepId", "depth", "bufferCount"]),
+    ("W109", &["pc", "liveSlots", "threshold"]),
 ];
 
 impl Diagnostic {

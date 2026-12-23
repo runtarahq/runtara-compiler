@@ -1051,6 +1051,15 @@ impl<'a> TypeChecker<'a> {
                 else_branch,
             } => {
                 self.infer(cond, env);
+                if self.emit
+                    && let Some((always, reason)) = self.eval_static_cond(cond, env)
+                {
+                    if !always {
+                        self.emit_dead_branch(then_branch.span, "then", reason);
+                    } else if let Some(el) = else_branch {
+                        self.emit_dead_branch(el.span, "else", reason);
+                    }
+                }
                 let (then_env, else_env) = narrow_from_cond(&cond.node, env);
                 let t = self.infer(then_branch, &then_env);
                 let e = else_branch
@@ -1065,6 +1074,15 @@ impl<'a> TypeChecker<'a> {
                 else_branch,
             } => {
                 self.infer(cond, env);
+                if self.emit
+                    && let Some((always, reason)) = self.eval_static_cond(cond, env)
+                {
+                    if always {
+                        self.emit_dead_branch(then_branch.span, "then", reason);
+                    } else if let Some(el) = else_branch {
+                        self.emit_dead_branch(el.span, "else", reason);
+                    }
+                }
                 let (else_env, then_env) = narrow_from_cond(&cond.node, env);
                 let t = self.infer(then_branch, &then_env);
                 let e = else_branch
@@ -1075,12 +1093,22 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::When { cond, body } => {
                 self.infer(cond, env);
+                if self.emit
+                    && let Some((false, reason)) = self.eval_static_cond(cond, env)
+                {
+                    self.emit_dead_branch(body.span, "then", reason);
+                }
                 let (then_env, _) = narrow_from_cond(&cond.node, env);
                 let t = self.infer(body, &then_env);
                 StaticType::nullable(t)
             }
             Expr::WhenNot { cond, body } => {
                 self.infer(cond, env);
+                if self.emit
+                    && let Some((true, reason)) = self.eval_static_cond(cond, env)
+                {
+                    self.emit_dead_branch(body.span, "then", reason);
+                }
                 let (_, then_env) = narrow_from_cond(&cond.node, env);
                 let t = self.infer(body, &then_env);
                 StaticType::nullable(t)
@@ -1190,8 +1218,21 @@ impl<'a> TypeChecker<'a> {
             Expr::Cond { arms, else_branch } => {
                 let mut cur_env = env.clone();
                 let mut joined: Option<StaticType> = None;
+                let mut prior_always_true: Option<&'static str> = None;
                 for (test, arm) in arms {
                     self.infer(test, &cur_env);
+                    if self.emit {
+                        if let Some(reason) = prior_always_true {
+                            self.emit_dead_branch(arm.span, "arm", reason);
+                        } else if let Some((always, reason)) = self.eval_static_cond(test, &cur_env)
+                        {
+                            if !always {
+                                self.emit_dead_branch(arm.span, "arm", reason);
+                            } else {
+                                prior_always_true = Some(reason);
+                            }
+                        }
+                    }
                     let (then_env, next_env) = narrow_from_cond(&test.node, &cur_env);
                     let arm_ty = self.infer(arm, &then_env);
                     joined = Some(match joined {
@@ -1201,6 +1242,11 @@ impl<'a> TypeChecker<'a> {
                     cur_env = next_env;
                 }
                 if let Some(el) = else_branch {
+                    if self.emit
+                        && let Some(reason) = prior_always_true
+                    {
+                        self.emit_dead_branch(el.span, "else", reason);
+                    }
                     let el_ty = self.infer(el, &cur_env);
                     joined = Some(match joined {
                         Some(prev) => StaticType::join(prev, el_ty),
@@ -1586,7 +1632,7 @@ impl<'a> TypeChecker<'a> {
         span: Span,
     ) -> StaticType {
         if self.emit {
-            self.check_pure_op_args(op, args, arg_tys);
+            self.check_pure_op_args(op, args, arg_tys, span);
         }
         match op {
             PureOp::Str
@@ -2458,7 +2504,13 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    fn check_pure_op_args(&mut self, op: PureOp, args: &[Spanned<Expr>], arg_tys: &[StaticType]) {
+    fn check_pure_op_args(
+        &mut self,
+        op: PureOp,
+        args: &[Spanned<Expr>],
+        arg_tys: &[StaticType],
+        span: Span,
+    ) {
         let op_name = pure_op_display_name(op);
         let mut check_arg = |idx: usize,
                              expected: &'static str,
@@ -2670,7 +2722,206 @@ impl<'a> TypeChecker<'a> {
                     }
                 }
             }
+            PureOp::Eq | PureOp::Ne => {
+                self.check_equality_comparison(op, args, arg_tys, span);
+            }
             _ => {}
+        }
+    }
+
+    fn emit_dead_branch(&mut self, span: Span, branch: &'static str, reason: &'static str) {
+        self.diagnostics.push(
+            Diagnostic::warning(
+                "W088",
+                format!("This `{branch}` branch is unreachable ({reason})"),
+                span,
+            )
+            .with_param("branch", branch)
+            .with_param("reason", reason),
+        );
+    }
+
+    /// Check `=` / `not=` for provably impossible comparisons:
+    /// 1. Disjoint non-null runtime equivalence classes (e.g. `integer` vs `string`).
+    /// 2. Comparing a known multi-value string enum against an impossible literal.
+    fn check_equality_comparison(
+        &mut self,
+        op: PureOp,
+        args: &[Spanned<Expr>],
+        arg_tys: &[StaticType],
+        span: Span,
+    ) {
+        let op_name = if op == PureOp::Eq { "=" } else { "not=" };
+        let always_result = if op == PureOp::Eq { "false" } else { "true" };
+        for pair in args.windows(2).zip(arg_tys.windows(2)) {
+            let ([a_expr, b_expr], [a_ty, b_ty]) = pair else {
+                continue;
+            };
+            if let Some((left_name, right_name)) = disjoint_eq_types(a_ty, b_ty) {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E035",
+                        format!(
+                            "`{op_name}` compares `{left_name}` with `{right_name}`, which is always `{always_result}`"
+                        ),
+                        span,
+                    )
+                    .with_param("op", op_name)
+                    .with_param("left", left_name)
+                    .with_param("right", right_name)
+                    .with_param("reason", "disjoint-types"),
+                );
+                continue;
+            }
+            if let Some((lit, lit_span, allowed)) = impossible_enum_eq(a_expr, a_ty, b_expr, b_ty) {
+                let suggestions = suggest(lit, allowed.iter().map(String::as_str));
+                let mut diag = Diagnostic::error(
+                    "E035",
+                    format!(
+                        "`{op_name}` compares against `\"{lit}\"`, which is not one of the enum values ({})",
+                        allowed.join(", ")
+                    ),
+                    lit_span,
+                )
+                .with_param("op", op_name)
+                .with_param("left", "enum")
+                .with_param("right", lit)
+                .with_param("reason", "impossible-enum")
+                .with_param("allowed", allowed);
+                if let Some(hint) = format_did_you_mean(&suggestions) {
+                    diag = diag
+                        .with_hint(hint)
+                        .with_param("didYouMean", suggestions)
+                        .with_fix(FixKind::RenameReference);
+                }
+                self.diagnostics.push(diag);
+            }
+        }
+    }
+
+    /// Statically evaluate a condition expression when its boolean outcome is provable from
+    /// inferred types or active [`FieldFact`]s in `env`.
+    fn eval_static_cond(
+        &mut self,
+        cond: &Spanned<Expr>,
+        env: &TypeEnv,
+    ) -> Option<(bool, &'static str)> {
+        let prev_emit = self.emit;
+        let prev_probe = self.probe.take();
+        self.emit = false;
+        let res = self.eval_static_cond_inner(cond, env);
+        self.emit = prev_emit;
+        self.probe = prev_probe;
+        res
+    }
+
+    fn eval_static_cond_inner(
+        &mut self,
+        cond: &Spanned<Expr>,
+        env: &TypeEnv,
+    ) -> Option<(bool, &'static str)> {
+        let Expr::PureCall { op, args } = &cond.node else {
+            return None;
+        };
+        match op {
+            PureOp::Not if args.len() == 1 => self
+                .eval_static_cond_inner(&args[0], env)
+                .map(|(v, reason)| (!v, reason)),
+            PureOp::Eq | PureOp::Ne if args.len() == 2 => {
+                let a_ty = self.infer(&args[0], env);
+                let b_ty = self.infer(&args[1], env);
+                if disjoint_eq_types(&a_ty, &b_ty).is_some() {
+                    return Some((*op == PureOp::Ne, "disjoint-types"));
+                }
+                if impossible_enum_eq(&args[0], &a_ty, &args[1], &b_ty).is_some() {
+                    return Some((*op == PureOp::Ne, "impossible-enum"));
+                }
+                // Check against active `FieldFact`s from enclosing `if` / prior `cond` arms.
+                let pair = match (&args[0].node, &args[1].node) {
+                    (
+                        Expr::KeywordLookup {
+                            key,
+                            target,
+                            default: None,
+                        },
+                        other,
+                    )
+                    | (
+                        other,
+                        Expr::KeywordLookup {
+                            key,
+                            target,
+                            default: None,
+                        },
+                    ) => {
+                        if let Expr::Var(var) = &target.node
+                            && let Some(lit) = expr_to_json_literal(other)
+                        {
+                            Some((var.as_str(), key.as_str(), lit))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((var, key, lit)) = pair {
+                    for fact in &env.facts {
+                        if fact.target_var == var && fact.field == key {
+                            if fact.equals {
+                                if fact.value == lit {
+                                    return Some((*op == PureOp::Eq, "implied-by-prior-branch"));
+                                } else {
+                                    return Some((*op == PureOp::Ne, "contradicts-prior-branch"));
+                                }
+                            } else if fact.value == lit {
+                                return Some((*op == PureOp::Ne, "contradicts-prior-branch"));
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            PureOp::StringPred
+            | PureOp::NumberPred
+            | PureOp::IntegerPred
+            | PureOp::IntPred
+            | PureOp::DoublePred
+            | PureOp::BooleanPred
+            | PureOp::MapPred
+            | PureOp::VectorPred
+            | PureOp::SetPred
+            | PureOp::CollPred
+                if args.len() == 1 =>
+            {
+                let ty = self.infer(&args[0], env);
+                if ty == StaticType::Any || ty == StaticType::Null || ty.is_nullable() {
+                    return None;
+                }
+                let can_match = match op {
+                    PureOp::StringPred => matches!(ty, StaticType::String { .. }),
+                    PureOp::NumberPred | PureOp::DoublePred => {
+                        matches!(ty, StaticType::Integer | StaticType::Number)
+                    }
+                    PureOp::IntegerPred | PureOp::IntPred => {
+                        matches!(ty, StaticType::Integer | StaticType::Number)
+                    }
+                    PureOp::BooleanPred => matches!(ty, StaticType::Boolean),
+                    PureOp::MapPred => matches!(ty, StaticType::Object { .. }),
+                    PureOp::VectorPred => matches!(ty, StaticType::Array { .. }),
+                    PureOp::SetPred => matches!(ty, StaticType::Set),
+                    PureOp::CollPred => matches!(
+                        ty,
+                        StaticType::Array { .. } | StaticType::Object { .. } | StaticType::Set
+                    ),
+                    _ => true,
+                };
+                if !can_match {
+                    Some((false, "disjoint-type-predicate"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
     }
 
@@ -3195,4 +3446,81 @@ fn tail_expr_span(expr: &Spanned<Expr>) -> Span {
         Expr::Do(items) => items.last().map(tail_expr_span).unwrap_or(expr.span),
         _ => expr.span,
     }
+}
+
+/// Runtime equivalence class for `=`/`not=` (mirrors `runtara_lisp_rt::value::equiv`:
+/// `Integer` and `Number` share one class because `(= 1 1.0)` holds).
+fn equiv_class(ty: &StaticType) -> Option<u8> {
+    match ty {
+        StaticType::Boolean => Some(0),
+        StaticType::Integer | StaticType::Number => Some(1),
+        StaticType::String { .. } => Some(2),
+        StaticType::Array { .. } => Some(3),
+        StaticType::Set => Some(4),
+        StaticType::Object { .. } => Some(5),
+        StaticType::Any | StaticType::Null | StaticType::Nullable(_) => None,
+    }
+}
+
+/// Returns `Some((left_name, right_name))` iff `a` and `b` can never be `equiv` at runtime
+/// due to disjoint non-null types. Skips `Any` and direct `Null` comparisons (so defensive
+/// `(= x nil)` checks are not rejected as errors).
+fn disjoint_eq_types(a: &StaticType, b: &StaticType) -> Option<(&'static str, &'static str)> {
+    if matches!(a, StaticType::Any | StaticType::Null)
+        || matches!(b, StaticType::Any | StaticType::Null)
+    {
+        return None;
+    }
+    if a.is_nullable() && b.is_nullable() {
+        // Both sides can be `nil`, so `(= nil nil)` can hold.
+        return None;
+    }
+    let base_a = match a {
+        StaticType::Nullable(inner) => inner.as_ref(),
+        other => other,
+    };
+    let base_b = match b {
+        StaticType::Nullable(inner) => inner.as_ref(),
+        other => other,
+    };
+    let (ca, cb) = (equiv_class(base_a)?, equiv_class(base_b)?);
+    if ca != cb {
+        Some((base_a.display_name(), base_b.display_name()))
+    } else {
+        None
+    }
+}
+
+/// Returns `Some((literal, literal_span, allowed_values))` iff one side is a known multi-value
+/// string enum and the other side is a string/keyword literal not in `allowed_values`.
+fn impossible_enum_eq<'a>(
+    a_expr: &'a Spanned<Expr>,
+    a_ty: &'a StaticType,
+    b_expr: &'a Spanned<Expr>,
+    b_ty: &'a StaticType,
+) -> Option<(&'a str, Span, Vec<String>)> {
+    let check = |enum_ty: &StaticType,
+                 lit_expr: &'a Spanned<Expr>|
+     -> Option<(&'a str, Span, Vec<String>)> {
+        let base = match enum_ty {
+            StaticType::Nullable(inner) => inner.as_ref(),
+            other => other,
+        };
+        let StaticType::String {
+            enum_values: Some(allowed),
+        } = base
+        else {
+            return None;
+        };
+        if allowed.len() < 2 {
+            return None;
+        }
+        let lit = literal_string_or_keyword(&lit_expr.node)?;
+        if !allowed.iter().any(|v| v == lit) {
+            Some((lit, lit_expr.span, allowed.clone()))
+        } else {
+            None
+        }
+    };
+    check(a_ty, b_expr).or_else(|| check(b_ty, a_expr))
 }
