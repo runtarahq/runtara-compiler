@@ -596,6 +596,17 @@ impl TypeEnv {
         self.facts.push(fact);
     }
 
+    fn field_type(&self, target_var: &str, field: &str) -> Option<StaticType> {
+        let StaticType::Object {
+            fields: Some(fields),
+            ..
+        } = self.vars.get(target_var)?
+        else {
+            return None;
+        };
+        fields.get(field).map(|entry| entry.ty.clone())
+    }
+
     fn narrow_field_non_null(&mut self, target_var: &str, field: &str) {
         if let Some(StaticType::Object {
             fields: Some(fields),
@@ -995,7 +1006,8 @@ impl<'a> TypeChecker<'a> {
                         }),
                     },
                     CollOp::GroupBy => StaticType::open_object(),
-                    CollOp::Some | CollOp::Every => StaticType::Boolean,
+                    CollOp::Some => StaticType::nullable(body_ty),
+                    CollOp::Every => StaticType::Boolean,
                     CollOp::Reduce { .. } => {
                         if let Some(init_t) = init_ty {
                             StaticType::join(init_t, body_ty)
@@ -3112,12 +3124,17 @@ fn narrow_from_cond(cond: &Expr, env: &TypeEnv) -> (TypeEnv, TypeEnv) {
         } => {
             if let Expr::Var(var) = &target.node {
                 then_env.narrow_field_non_null(var, key);
-                then_env.add_fact(FieldFact {
-                    target_var: var.clone(),
-                    field: key.clone(),
-                    equals: true,
-                    value: Value::Bool(true),
-                });
+                if matches!(
+                    env.field_type(var, key).map(StaticType::strip_nullable),
+                    Some(StaticType::Boolean)
+                ) {
+                    then_env.add_fact(FieldFact {
+                        target_var: var.clone(),
+                        field: key.clone(),
+                        equals: true,
+                        value: Value::Bool(true),
+                    });
+                }
             }
         }
         Expr::PureCall {

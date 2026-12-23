@@ -956,6 +956,20 @@ fn nested_object_array_schemas_pure_op_types_and_loop_recur_fixpoint_are_checked
     let diags = validate_workflow(&parse_workflow(&loop_from_nil).unwrap(), Some(&decls));
     assert_eq!(codes(&diags), ["E031"], "{diags:#?}");
     assert_eq!(diags[0].params["didYouMean"], json!(["order_id"]));
+
+    // 4. `some` returns nullable body type (not boolean), and truthiness narrowing on a non-boolean
+    //    field (`(and (:limit data) (> 10 (:limit data)))`) narrows to non-null without turning it
+    //    into a boolean.
+    let some_and_truthy = workflow(
+        "",
+        "{:name \"x\" :inputs {:items {:type :array :required true} :limit {:type :integer}}}",
+        "(let [found (some (fn [s] (when (= (:name s) \"a\") {:op \"search\" :server s})) (:items data))]
+           {:op (when found (:op found))
+            :server (when found (:connection (:server found)))
+            :over (and (:limit data) (> 10 (:limit data)))})",
+    );
+    let diags = validate_workflow(&parse_workflow(&some_and_truthy).unwrap(), Some(&decls));
+    assert!(diags.is_empty(), "expected no diagnostics: {diags:#?}");
 }
 
 #[test]
